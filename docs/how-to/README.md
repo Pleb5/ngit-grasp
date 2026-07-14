@@ -24,6 +24,17 @@ How-to guides are **recipes** that show you how to solve specific problems or ac
 
 ## Available How-To Guides
 
+### [Migrate Pre-1.2 Deletion Tombstones](migrate-v1.2-deletion-tombstones.md)
+**Problem:** Preserve historical NIP-09 deletion gates when upgrading an existing relay
+**Difficulty:** Advanced
+
+**You'll learn:**
+- Preview historical deletion requests
+- Backfill the 1.2 tombstone database
+- Avoid replaying destructive repository lifecycle actions
+
+---
+
 ### [Configure Nix Flakes](nix-flakes.md)
 **Problem:** Set up reproducible development environment  
 **Difficulty:** Intermediate
