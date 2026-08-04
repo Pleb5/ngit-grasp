@@ -29,13 +29,13 @@
 //! - Notifying WebSocket subscribers
 //! - Removing from purgatory
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use tracing::{debug, info, warn};
 
 use async_trait::async_trait;
-use nostr_sdk::prelude::{Event, SaveEventStatus};
+use nostr_sdk::prelude::{Event, RejectedReason, SaveEventStatus};
 
 use crate::git::authorization::{
     collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
@@ -43,6 +43,7 @@ use crate::git::authorization::{
 };
 use crate::git::{self, oid_exists};
 use crate::nostr::events::RepositoryState;
+use crate::nostr::lifecycle::{LifecycleWriteGuard, RecoveryScope};
 use crate::nostr::SharedDatabase;
 use crate::purgatory::{can_apply_state, Purgatory};
 
@@ -118,6 +119,8 @@ pub struct AlignmentResult {
     pub refs_deleted: usize,
     /// Whether HEAD was set
     pub head_set: bool,
+    /// Ref or HEAD operations that prevented exact alignment.
+    pub errors: Vec<String>,
 }
 
 /// Result of syncing PR refs to owner repositories
@@ -584,10 +587,12 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
 
     // Check if repository exists
     if !repo_path.exists() {
-        debug!(
+        let error = format!(
             "Repository not found at {}, cannot align with state",
             repo_path.display()
         );
+        debug!("{error}");
+        result.errors.push(error);
         return result;
     }
 
@@ -596,6 +601,11 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
         Ok(refs) => refs,
         Err(e) => {
             warn!("Failed to list refs in {}: {}", repo_path.display(), e);
+            result.errors.push(format!(
+                "Failed to list refs in {}: {}",
+                repo_path.display(),
+                e
+            ));
             return result;
         }
     };
@@ -634,6 +644,12 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
                         repo_path.display(),
                         e
                     );
+                    result.errors.push(format!(
+                        "Failed to delete {} from {}: {}",
+                        ref_name,
+                        repo_path.display(),
+                        e
+                    ));
                 }
             }
         }
@@ -654,6 +670,12 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
                 ref_name,
                 repo_path.display()
             );
+            result.errors.push(format!(
+                "Commit {} is unavailable for {} in {}",
+                expected_commit,
+                ref_name,
+                repo_path.display()
+            ));
             continue;
         }
 
@@ -696,6 +718,12 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
                     repo_path.display(),
                     e
                 );
+                result.errors.push(format!(
+                    "Failed to update {} in {}: {}",
+                    ref_name,
+                    repo_path.display(),
+                    e
+                ));
             }
         }
     }
@@ -715,12 +743,32 @@ pub fn align_repository_with_state(repo_path: &Path, state: &RepositoryState) ->
                             head_commit,
                             repo_path.display()
                         );
+                        result.errors.push(format!(
+                            "HEAD commit {} is unavailable in {}",
+                            head_commit,
+                            repo_path.display()
+                        ));
                     }
                     Err(e) => {
                         warn!("Failed to set HEAD in {}: {}", repo_path.display(), e);
+                        result.errors.push(format!(
+                            "Failed to set HEAD in {}: {}",
+                            repo_path.display(),
+                            e
+                        ));
                     }
                 }
+            } else {
+                result.errors.push(format!(
+                    "HEAD {} does not name a branch declared by state event {}",
+                    head_ref, state.event.id
+                ));
             }
+        } else {
+            result.errors.push(format!(
+                "Invalid HEAD {} in state event {}",
+                head_ref, state.event.id
+            ));
         }
     }
 
@@ -794,6 +842,22 @@ pub fn extract_identifier_from_pr_event(event: &Event) -> Option<String> {
     None
 }
 
+fn repository_identifiers_from_event(event: &Event) -> Vec<String> {
+    let mut identifiers = HashSet::new();
+    for tag in event.tags.iter() {
+        let values = tag.as_slice();
+        if values.len() >= 2 && values[0] == "d" {
+            identifiers.insert(values[1].clone());
+        } else if values.len() >= 2 && values[0] == "a" {
+            let parts: Vec<&str> = values[1].splitn(3, ':').collect();
+            if parts.len() == 3 && parts[0] == "30617" {
+                identifiers.insert(parts[2].to_string());
+            }
+        }
+    }
+    identifiers.into_iter().collect()
+}
+
 /// Unified processing of newly available git data.
 ///
 /// This function is called whenever git data becomes available, whether from:
@@ -840,6 +904,30 @@ pub trait PurgatoryPromotionHooks: Send + Sync {
     /// Called immediately before a purgatory announcement is promoted.
     async fn before_announcement_promote(&self, _event: &Event, _identifier: &str) {}
 
+    /// Acquire the repository lifecycle lock for an announcement promotion.
+    async fn lock_announcement_promotion(
+        &self,
+        _event: &Event,
+        _identifier: &str,
+    ) -> Option<LifecycleWriteGuard> {
+        None
+    }
+
+    /// Re-run deletion/vanish admission while the lifecycle lock is held.
+    async fn announcement_promotion_blocked(&self, _event: &Event) -> bool {
+        false
+    }
+
+    /// Acquire lifecycle locks for state or PR promotion scopes.
+    async fn lock_event_promotion(&self, _scopes: &[RecoveryScope]) -> Vec<LifecycleWriteGuard> {
+        Vec::new()
+    }
+
+    /// Re-run deletion/vanish admission while event lifecycle locks are held.
+    async fn event_promotion_blocked(&self, _event: &Event) -> bool {
+        false
+    }
+
     /// Called after an announcement has been saved to the main database.
     async fn after_announcement_saved(&self, _event: &Event) {}
 
@@ -858,20 +946,188 @@ pub enum PurgatorySaveContext {
     Pr,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromotionSaveOutcome {
+    /// The exact event is currently readable from the main database.
+    Durable,
+    /// Persistence may succeed on retry. Keep the event in purgatory.
+    Retryable(String),
+    /// The database definitively rejected this exact event.
+    Rejected(String),
+}
+
 async fn save_promoted_event(
     database: &SharedDatabase,
     event: &Event,
     context: PurgatorySaveContext,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
-) -> anyhow::Result<SaveEventStatus> {
+) -> PromotionSaveOutcome {
     if let Some(hooks) = promotion_hooks {
         hooks.before_event_saved(event, context).await;
     }
 
-    database
-        .save_event(event)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to save promoted event {}: {e}", event.id))
+    let save_result = database.save_event(event).await;
+    let stored_event = database.event_by_id(&event.id).await;
+
+    match stored_event {
+        Ok(Some(stored)) if stored == *event => {
+            if !matches!(save_result, Ok(SaveEventStatus::Success)) {
+                debug!(
+                    event_id = %event.id,
+                    ?save_result,
+                    "Exact promoted event is durable despite non-success save result"
+                );
+            }
+            PromotionSaveOutcome::Durable
+        }
+        Ok(Some(_)) => PromotionSaveOutcome::Retryable(format!(
+            "Database returned a different event for exact ID {}",
+            event.id
+        )),
+        Err(e) => PromotionSaveOutcome::Retryable(format!(
+            "Failed to verify promoted event {} after save: {}",
+            event.id, e
+        )),
+        Ok(None) => match save_result {
+            Err(e) => PromotionSaveOutcome::Retryable(format!(
+                "Failed to save promoted event {}: {}",
+                event.id, e
+            )),
+            Ok(SaveEventStatus::Success) => PromotionSaveOutcome::Retryable(format!(
+                "Database reported success but exact promoted event {} is absent",
+                event.id
+            )),
+            Ok(SaveEventStatus::Rejected(RejectedReason::Duplicate)) => {
+                PromotionSaveOutcome::Retryable(format!(
+                    "Database reported duplicate but exact promoted event {} is absent",
+                    event.id
+                ))
+            }
+            Ok(SaveEventStatus::Rejected(reason)) => PromotionSaveOutcome::Rejected(format!(
+                "Database rejected promoted event {}: {:?}",
+                event.id, reason
+            )),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn promote_purgatory_announcement(
+    owner: &nostr_sdk::prelude::PublicKey,
+    identifier: &str,
+    database: &SharedDatabase,
+    local_relay: Option<&nostr_sdk::local_relay::LocalRelay>,
+    purgatory: &Purgatory,
+    promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
+) -> ProcessResult {
+    let mut result = ProcessResult::default();
+    let Some(entry) = purgatory.find_announcement(owner, identifier) else {
+        return result;
+    };
+    let event = entry.event;
+    let retry_repo_path = entry.repo_path;
+
+    if let Some(hooks) = promotion_hooks {
+        hooks.before_announcement_promote(&event, identifier).await;
+    }
+
+    let lifecycle_guard = match promotion_hooks {
+        Some(hooks) => hooks.lock_announcement_promotion(&event, identifier).await,
+        None => None,
+    };
+
+    // Recovery and lock acquisition both await. Re-check the exact candidate
+    // before persisting so a stale attempt cannot save a replacement that has
+    // already been deleted or superseded in purgatory.
+    if purgatory
+        .find_announcement(owner, identifier)
+        .is_none_or(|current| current.event.id != event.id)
+    {
+        return result;
+    }
+
+    if let Some(hooks) = promotion_hooks {
+        if hooks.announcement_promotion_blocked(&event).await {
+            purgatory.remove_announcement_event(owner, identifier, &event.id);
+            result.errors.push(format!(
+                "Announcement {} is blocked by deletion or vanish semantics",
+                event.id
+            ));
+            return result;
+        }
+    }
+    if !purgatory.mark_promotion_in_flight(event.id, identifier, &retry_repo_path) {
+        return result;
+    }
+
+    match save_promoted_event(
+        database,
+        &event,
+        PurgatorySaveContext::Announcement,
+        promotion_hooks,
+    )
+    .await
+    {
+        PromotionSaveOutcome::Durable => {
+            if !purgatory.remove_announcement_event(owner, identifier, &event.id) {
+                debug!(
+                    identifier = %identifier,
+                    owner = %owner,
+                    event_id = %event.id,
+                    "Announcement changed while promotion was in flight"
+                );
+                return result;
+            }
+
+            drop(lifecycle_guard);
+
+            if let Some(hooks) = promotion_hooks {
+                hooks.after_announcement_saved(&event).await;
+            }
+
+            if let Some(relay) = local_relay {
+                if relay.notify_event(event.clone()) {
+                    debug!(
+                        identifier = %identifier,
+                        event_id = %event.id,
+                        "Broadcast announcement event to WebSocket listeners"
+                    );
+                }
+            }
+
+            result.announcements_released += 1;
+            info!(
+                identifier = %identifier,
+                owner = %owner,
+                event_id = %event.id,
+                "Promoted exact announcement from purgatory to database"
+            );
+        }
+        PromotionSaveOutcome::Retryable(error) => {
+            warn!(
+                identifier = %identifier,
+                owner = %owner,
+                event_id = %event.id,
+                error = %error,
+                "Announcement promotion remains pending"
+            );
+            purgatory.enqueue_promotion_retry(event.id, identifier, &retry_repo_path);
+            result.errors.push(error);
+        }
+        PromotionSaveOutcome::Rejected(error) => {
+            purgatory.remove_announcement_event(owner, identifier, &event.id);
+            warn!(
+                identifier = %identifier,
+                owner = %owner,
+                event_id = %event.id,
+                error = %error,
+                "Announcement promotion was terminally rejected"
+            );
+            result.errors.push(error);
+        }
+    }
+
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -884,6 +1140,9 @@ pub async fn process_newly_available_git_data(
     git_data_path: &Path,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
 ) -> anyhow::Result<ProcessResult> {
+    let _operation_guard = purgatory
+        .track_git_operation()
+        .ok_or_else(|| anyhow::anyhow!("server is shutting down"))?;
     let mut result = ProcessResult::default();
 
     // Extract identifier from repo path
@@ -931,7 +1190,7 @@ pub async fn process_newly_available_git_data(
     result.merge(state_result);
 
     // Process PR events from purgatory
-    let pr_outcome = process_purgatory_pr_events(
+    let pr_result = process_purgatory_pr_events(
         &identifier,
         source_repo_path,
         database,
@@ -941,30 +1200,7 @@ pub async fn process_newly_available_git_data(
         promotion_hooks,
     )
     .await;
-    result.merge(pr_outcome.result);
-
-    // Cross-service mirror (design doc:
-    // docs/explanation/grasp-06-contributor-pr-submission.md, "Cross-service
-    // mirror" section). When the source repo lives under the `/prs/`
-    // subtree (06.md line 12), refs released from purgatory by this push
-    // must be copied into any matching announced repo on this relay so the
-    // PR is fetchable at the maintainer's canonical URL. The reverse
-    // direction is NOT supported — a push to `<owner>/<id>.git` must never
-    // write under `/prs/*`, so this branch is gated on the `/prs/` source
-    // check.
-    if crate::grasp06::paths::is_prs_repo_path(source_repo_path, git_data_path) {
-        for (event, commit) in &pr_outcome.released {
-            mirror_prs_pr_to_announced_repos(
-                source_repo_path,
-                event,
-                commit,
-                database,
-                git_data_path,
-                &mut result,
-            )
-            .await;
-        }
-    }
+    result.merge(pr_result);
 
     if result.released_any() {
         info!(
@@ -1043,6 +1279,132 @@ pub async fn process_repos_populated_by_state_copy(
     aggregate
 }
 
+async fn lock_state_promotion_snapshot(
+    event: &Event,
+    identifier: &str,
+    database: &SharedDatabase,
+    purgatory: &Purgatory,
+    promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
+) -> anyhow::Result<(RepositoryData, Vec<LifecycleWriteGuard>, Vec<String>)> {
+    let Some(hooks) = promotion_hooks else {
+        let repo_data =
+            fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
+        let owners =
+            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &repo_data);
+        return Ok((repo_data, Vec::new(), owners));
+    };
+
+    let mut scopes = BTreeSet::from([RecoveryScope {
+        owner_pubkey_hex: event.pubkey.to_hex(),
+        identifier: identifier.to_string(),
+    }]);
+    loop {
+        let snapshot =
+            fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
+        scopes.extend(
+            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &snapshot)
+                .into_iter()
+                .map(|owner_pubkey_hex| RecoveryScope {
+                    owner_pubkey_hex,
+                    identifier: identifier.to_string(),
+                }),
+        );
+
+        let guards = hooks
+            .lock_event_promotion(&scopes.iter().cloned().collect::<Vec<_>>())
+            .await;
+        let current = fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
+        let owners =
+            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &current);
+        let current_scopes = owners
+            .iter()
+            .cloned()
+            .map(|owner_pubkey_hex| RecoveryScope {
+                owner_pubkey_hex,
+                identifier: identifier.to_string(),
+            })
+            .chain(std::iter::once(RecoveryScope {
+                owner_pubkey_hex: event.pubkey.to_hex(),
+                identifier: identifier.to_string(),
+            }))
+            .collect::<BTreeSet<_>>();
+        if current_scopes.is_subset(&scopes) {
+            return Ok((current, guards, owners));
+        }
+        drop(guards);
+        scopes.extend(current_scopes);
+    }
+}
+
+fn pr_promotion_scopes(
+    event: &Event,
+    identifier: &str,
+    repo_data: &RepositoryData,
+) -> BTreeSet<RecoveryScope> {
+    let identifiers = repository_identifiers_from_event(event);
+    let tagged_owners = extract_tagged_owners_from_pr_events(std::slice::from_ref(event));
+    let mut scopes = identifiers
+        .iter()
+        .flat_map(|identifier| {
+            tagged_owners
+                .iter()
+                .cloned()
+                .map(|owner_pubkey_hex| RecoveryScope {
+                    owner_pubkey_hex,
+                    identifier: identifier.clone(),
+                })
+        })
+        .collect::<BTreeSet<_>>();
+    scopes.extend(identifiers.into_iter().map(|identifier| RecoveryScope {
+        owner_pubkey_hex: event.pubkey.to_hex(),
+        identifier,
+    }));
+    scopes.extend(
+        collect_authorized_maintainers(&repo_data.announcements)
+            .into_iter()
+            .filter(|(_, maintainers)| {
+                maintainers
+                    .iter()
+                    .any(|maintainer| tagged_owners.contains(maintainer))
+            })
+            .map(|(owner_pubkey_hex, _)| RecoveryScope {
+                owner_pubkey_hex,
+                identifier: identifier.to_string(),
+            }),
+    );
+    scopes
+}
+
+async fn lock_pr_promotion_snapshot(
+    event: &Event,
+    identifier: &str,
+    database: &SharedDatabase,
+    promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
+) -> anyhow::Result<(RepositoryData, Vec<LifecycleWriteGuard>)> {
+    let Some(hooks) = promotion_hooks else {
+        return Ok((
+            fetch_repository_data_excluding_purgatory(database, identifier).await?,
+            Vec::new(),
+        ));
+    };
+
+    let mut scopes = BTreeSet::new();
+    loop {
+        let snapshot = fetch_repository_data_excluding_purgatory(database, identifier).await?;
+        scopes.extend(pr_promotion_scopes(event, identifier, &snapshot));
+        let guards = hooks
+            .lock_event_promotion(&scopes.iter().cloned().collect::<Vec<_>>())
+            .await;
+        let current = fetch_repository_data_excluding_purgatory(database, identifier).await?;
+        let current_scopes = pr_promotion_scopes(event, identifier, &current);
+        if current_scopes.is_subset(&scopes) {
+            return Ok((current, guards));
+        }
+        drop(guards);
+        scopes.extend(current_scopes);
+    }
+}
+
 /// Process state events from purgatory that can now be applied.
 ///
 /// This checks if we have all the git OIDs needed to apply each state event.
@@ -1083,26 +1445,6 @@ async fn process_purgatory_state_events(
         "Checking purgatory state events for available git data (processing oldest first)"
     );
 
-    // Fetch repository data once for all state events
-    // IMPORTANT: Use fetch_repository_data_with_purgatory to include announcements
-    // that may still be in purgatory (not yet promoted). This ensures authorization
-    // works correctly even if the announcement promotion happens in the same batch.
-    let mut db_repo_data =
-        match fetch_repository_data_with_purgatory(database, purgatory, identifier).await {
-            Ok(data) => data,
-            Err(e) => {
-                warn!(
-                    identifier = %identifier,
-                    error = %e,
-                    "Failed to fetch repository data for purgatory state events"
-                );
-                result
-                    .errors
-                    .push(format!("Failed to fetch repo data: {}", e));
-                return result;
-            }
-        };
-
     // Process each state event in chronological order
     for entry in &purgatory_states {
         // Check if we have all the git data needed to apply this state event
@@ -1132,13 +1474,51 @@ async fn process_purgatory_state_events(
             }
         };
 
-        // CRITICAL: Check authorization before processing
-        // State events MUST be rejected if author is not in maintainer set
-        let authorized_owners = crate::git::authorization::pubkey_authorised_for_repo_owners(
-            &entry.event.pubkey,
-            &db_repo_data,
-        );
-
+        // Fetch authorization once to discover lifecycle scopes, then refresh
+        // it under those locks. If the graph gained another affected owner
+        // while locks were acquired, retry with the stable union.
+        let (mut db_repo_data, lifecycle_guards, authorized_owners) =
+            match lock_state_promotion_snapshot(
+                &entry.event,
+                identifier,
+                database,
+                purgatory,
+                promotion_hooks,
+            )
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    warn!(
+                        identifier = %identifier,
+                        event_id = %entry.event.id,
+                        error = %e,
+                        "Failed to refresh repository data for state promotion"
+                    );
+                    result.errors.push(format!(
+                        "Failed to refresh repository data for state {}: {}",
+                        entry.event.id, e
+                    ));
+                    continue;
+                }
+            };
+        if !purgatory
+            .find_state(identifier)
+            .iter()
+            .any(|current| current.event.id == entry.event.id)
+        {
+            continue;
+        }
+        if let Some(hooks) = promotion_hooks {
+            if hooks.event_promotion_blocked(&entry.event).await {
+                purgatory.remove_state_event(identifier, &entry.event.id);
+                result.errors.push(format!(
+                    "State event {} is blocked by deletion or vanish semantics",
+                    entry.event.id
+                ));
+                continue;
+            }
+        }
         if authorized_owners.is_empty() {
             warn!(
                 identifier = %identifier,
@@ -1146,7 +1526,6 @@ async fn process_purgatory_state_events(
                 author = %entry.event.pubkey.to_hex(),
                 "Rejecting state event from purgatory: author not in maintainer set"
             );
-            // Remove from purgatory - this event will never be authorized
             purgatory.remove_state_event(identifier, &entry.event.id);
             result.errors.push(format!(
                 "State event {} rejected: author {} not in maintainer set",
@@ -1154,7 +1533,7 @@ async fn process_purgatory_state_events(
                 entry.event.pubkey.to_hex()
             ));
             continue;
-        }
+        };
 
         debug!(
             identifier = %identifier,
@@ -1163,6 +1542,9 @@ async fn process_purgatory_state_events(
             authorized_for_owners = ?authorized_owners,
             "State event author authorized via maintainer set"
         );
+        if !purgatory.mark_promotion_in_flight(entry.event.id, identifier, source_repo_path) {
+            continue;
+        }
 
         // Use unified processing function
         let process_result = crate::git::process::process_state_with_git_data(
@@ -1172,11 +1554,22 @@ async fn process_purgatory_state_events(
             git_data_path,
         );
 
+        let processing_failed = !process_result.errors.is_empty();
         result.repos_synced += process_result.repos_synced;
         result.refs_created += process_result.refs_created;
         result.refs_updated += process_result.refs_updated;
         result.refs_deleted += process_result.refs_deleted;
         result.errors.extend(process_result.errors);
+
+        if processing_failed {
+            purgatory.enqueue_promotion_retry(entry.event.id, identifier, source_repo_path);
+            warn!(
+                identifier = %identifier,
+                event_id = %entry.event.id,
+                "State alignment failed; keeping event in purgatory for retry"
+            );
+            continue;
+        }
 
         // Check whether the database already has the NIP-01-preferred state
         // for this author and coordinate. For equal timestamps, the lower
@@ -1192,7 +1585,6 @@ async fn process_purgatory_state_events(
             // Just remove from purgatory without saving: a newer or NIP-01
             // tie-break-preferred state from the same author already exists.
             purgatory.remove_state_event(identifier, &entry.event.id);
-            result.states_released += 1;
 
             debug!(
                 identifier = %identifier,
@@ -1209,7 +1601,25 @@ async fn process_purgatory_state_events(
             )
             .await
             {
-                Ok(save_status) => {
+                PromotionSaveOutcome::Durable => {
+                    if !db_repo_data
+                        .states
+                        .iter()
+                        .any(|existing| existing.event.id == state.event.id)
+                    {
+                        db_repo_data.states.push(state.clone());
+                    }
+
+                    if !purgatory.remove_state_event(identifier, &entry.event.id) {
+                        debug!(
+                            identifier = %identifier,
+                            event_id = %entry.event.id,
+                            "State event changed while promotion was in flight"
+                        );
+                        continue;
+                    }
+                    drop(lifecycle_guards);
+
                     info!(
                         identifier = %identifier,
                         event_id = %entry.event.id,
@@ -1232,16 +1642,8 @@ async fn process_purgatory_state_events(
                         }
                     }
 
-                    // Remove from purgatory
-                    purgatory.remove_state_event(identifier, &entry.event.id);
                     result.states_released += 1;
-                    if save_status.is_success() {
-                        promoted_states.push(entry.event.clone());
-                    }
-
-                    // Add the newly saved state to db_repo_data so subsequent iterations
-                    // can correctly determine if they're the latest
-                    db_repo_data.states.push(state.clone());
+                    promoted_states.push(entry.event.clone());
 
                     info!(
                         identifier = %identifier,
@@ -1268,67 +1670,52 @@ async fn process_purgatory_state_events(
                             // process_purgatory_announcements called before us.
                             continue;
                         }
-                        let owner = &announcement.event.pubkey;
-                        if let (Some(hooks), Some(entry)) = (
-                            promotion_hooks,
-                            purgatory.find_announcement(owner, identifier),
-                        ) {
-                            hooks
-                                .before_announcement_promote(&entry.event, identifier)
-                                .await;
+                        if !can_apply_state(&state.event, &target_repo_path) {
+                            continue;
                         }
 
-                        if let Some(ann_event) = purgatory.promote_announcement(owner, identifier) {
-                            match save_promoted_event(
+                        result.merge(
+                            promote_purgatory_announcement(
+                                &announcement.event.pubkey,
+                                identifier,
                                 database,
-                                &ann_event,
-                                PurgatorySaveContext::Announcement,
+                                local_relay,
+                                purgatory,
                                 promotion_hooks,
                             )
-                            .await
-                            {
-                                Ok(_) => {
-                                    info!(
-                                        identifier = %identifier,
-                                        owner = %owner,
-                                        event_id = %ann_event.id,
-                                        "Promoted purgatory announcement for owner whose repo received OIDs via state event copy"
-                                    );
-                                    if let Some(hooks) = promotion_hooks {
-                                        hooks.after_announcement_saved(&ann_event).await;
-                                    }
-                                    if let Some(relay) = local_relay {
-                                        relay.notify_event(ann_event.clone());
-                                    }
-                                    result.announcements_released += 1;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        identifier = %identifier,
-                                        owner = %owner,
-                                        event_id = %ann_event.id,
-                                        error = %e,
-                                        "Failed to save promoted announcement to database"
-                                    );
-                                    result.errors.push(format!(
-                                        "Failed to save promoted announcement for owner {}: {}",
-                                        owner, e
-                                    ));
-                                }
-                            }
-                        }
+                            .await,
+                        );
                     }
                 }
-                Err(e) => {
+                PromotionSaveOutcome::Retryable(error) => {
                     warn!(
                         identifier = %identifier,
                         event_id = %entry.event.id,
-                        error = %e,
-                        "Failed to save state event to database"
+                        error = %error,
+                        "State event promotion remains pending"
                     );
-                    result
-                        .errors
-                        .push(format!("Failed to save state event: {}", e));
+                    purgatory.enqueue_promotion_retry(entry.event.id, identifier, source_repo_path);
+                    result.errors.push(error);
+                }
+                PromotionSaveOutcome::Rejected(error) => {
+                    result.merge(
+                        repair_after_rejected_state(
+                            &state,
+                            source_repo_path,
+                            database,
+                            purgatory,
+                            git_data_path,
+                        )
+                        .await,
+                    );
+                    purgatory.remove_state_event(identifier, &entry.event.id);
+                    warn!(
+                        identifier = %identifier,
+                        event_id = %entry.event.id,
+                        error = %error,
+                        "State event promotion was terminally rejected"
+                    );
+                    result.errors.push(error);
                 }
             }
         }
@@ -1339,7 +1726,6 @@ async fn process_purgatory_state_events(
         &promoted_states,
         source_repo_path,
     );
-    result.states_released += removed;
     if removed > 0 {
         info!(
             identifier = %identifier,
@@ -1348,6 +1734,85 @@ async fn process_purgatory_state_events(
         );
     }
 
+    result
+}
+
+async fn repair_after_rejected_state(
+    rejected: &RepositoryState,
+    source_repo_path: &Path,
+    database: &SharedDatabase,
+    purgatory: &Purgatory,
+    git_data_path: &Path,
+) -> ProcessResult {
+    let mut result = ProcessResult::default();
+    let repo_data =
+        match fetch_repository_data_excluding_purgatory(database, &rejected.identifier).await {
+            Ok(repo_data) => repo_data,
+            Err(error) => {
+                result.errors.push(format!(
+                    "Failed to load durable state after rejecting {}: {}",
+                    rejected.event.id, error
+                ));
+                return result;
+            }
+        };
+    let preferred = repo_data
+        .states
+        .iter()
+        .filter(|state| state.event.pubkey == rejected.event.pubkey)
+        .max_by(|left, right| {
+            left.event
+                .created_at
+                .cmp(&right.event.created_at)
+                .then_with(|| right.event.id.cmp(&left.event.id))
+        });
+    let Some(preferred) = preferred else {
+        result.errors.push(format!(
+            "Rejected state {} changed Git refs but no durable replacement is available",
+            rejected.event.id
+        ));
+        return result;
+    };
+    let repair_source = std::iter::once(source_repo_path.to_path_buf())
+        .chain(
+            repo_data
+                .announcements
+                .iter()
+                .map(|announcement| git_data_path.join(announcement.repo_path())),
+        )
+        .find(|repo_path| can_apply_state(&preferred.event, repo_path));
+    let Some(repair_source) = repair_source else {
+        result.errors.push(format!(
+            "Durable replacement state {} cannot be reconstructed from local Git data",
+            preferred.event.id
+        ));
+        return result;
+    };
+
+    let repair = crate::git::process::process_state_with_git_data(
+        preferred,
+        &repair_source,
+        &repo_data,
+        git_data_path,
+    );
+    result.repos_synced += repair.repos_synced;
+    result.refs_created += repair.refs_created;
+    result.refs_updated += repair.refs_updated;
+    result.refs_deleted += repair.refs_deleted;
+    if !repair.errors.is_empty() {
+        purgatory.add_state(
+            preferred.event.clone(),
+            preferred.identifier.clone(),
+            preferred.event.pubkey,
+            false,
+        );
+        purgatory.enqueue_promotion_retry(
+            preferred.event.id,
+            &preferred.identifier,
+            &repair_source,
+        );
+        result.errors.extend(repair.errors);
+    }
     result
 }
 
@@ -1412,21 +1877,6 @@ pub fn is_latest_authorized_state_public(
     is_latest_authorized_state(state, maintainers, db_states)
 }
 
-/// Result of `process_purgatory_pr_events` — counts plus the list of
-/// (event, commit) pairs that were actually released from purgatory.
-///
-/// The released list is consumed by the cross-service mirror branch in
-/// [`process_newly_available_git_data`] so it can copy refs from a `/prs/`
-/// source into matching announced repos. Standard-endpoint callers can
-/// ignore the released list.
-struct PrProcessingOutcome {
-    result: ProcessResult,
-    /// Events that were saved to the DB and removed from purgatory in this
-    /// call, paired with their `c`-tag commit. Other entries (still
-    /// waiting, errored, or placeholders) are not included.
-    released: Vec<(Event, String)>,
-}
-
 /// Process PR events from purgatory that can now be satisfied.
 async fn process_purgatory_pr_events(
     identifier: &str,
@@ -1436,14 +1886,13 @@ async fn process_purgatory_pr_events(
     purgatory: &Purgatory,
     git_data_path: &Path,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
-) -> PrProcessingOutcome {
+) -> ProcessResult {
     let mut result = ProcessResult::default();
-    let mut released: Vec<(Event, String)> = Vec::new();
 
     // Find PR events in purgatory for this identifier
     let purgatory_prs = purgatory.find_prs_for_identifier(identifier);
     if purgatory_prs.is_empty() {
-        return PrProcessingOutcome { result, released };
+        return result;
     }
 
     debug!(
@@ -1451,25 +1900,6 @@ async fn process_purgatory_pr_events(
         purgatory_prs_count = purgatory_prs.len(),
         "Checking purgatory PR events for satisfaction"
     );
-
-    // Fetch repository data for syncing
-    // NOTE: Only fetch from database, NOT purgatory. PR events should only be
-    // released from purgatory when the announcement has been promoted (validated).
-    // This ensures we don't accept PR events for announcements that fail validation.
-    let db_repo_data = match fetch_repository_data_excluding_purgatory(database, identifier).await {
-        Ok(data) => data,
-        Err(e) => {
-            warn!(
-                identifier = %identifier,
-                error = %e,
-                "Failed to fetch repository data for PR events"
-            );
-            result
-                .errors
-                .push(format!("Failed to fetch repo data: {}", e));
-            return PrProcessingOutcome { result, released };
-        }
-    };
 
     for entry in purgatory_prs {
         // Only process entries that have actual events (not placeholders)
@@ -1486,6 +1916,44 @@ async fn process_purgatory_pr_events(
                 commit = %entry.commit,
                 "PR commit not available yet"
             );
+            continue;
+        }
+
+        let (db_repo_data, lifecycle_guards) =
+            match lock_pr_promotion_snapshot(event, identifier, database, promotion_hooks).await {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    warn!(
+                        identifier = %identifier,
+                        event_id = %event.id,
+                        error = %e,
+                        "Failed to refresh repository data for PR promotion"
+                    );
+                    result.errors.push(format!(
+                        "Failed to refresh repository data for PR {}: {}",
+                        event.id, e
+                    ));
+                    continue;
+                }
+            };
+        if purgatory
+            .find_pr(&event.id.to_hex())
+            .and_then(|current| current.event)
+            .is_none_or(|current| current.id != event.id)
+        {
+            continue;
+        }
+        if let Some(hooks) = promotion_hooks {
+            if hooks.event_promotion_blocked(event).await {
+                purgatory.remove_pr_event(&event.id.to_hex(), &event.id);
+                result.errors.push(format!(
+                    "PR event {} is blocked by deletion or vanish semantics",
+                    event.id
+                ));
+                continue;
+            }
+        }
+        if !purgatory.mark_promotion_in_flight(event.id, identifier, source_repo_path) {
             continue;
         }
 
@@ -1506,14 +1974,56 @@ async fn process_purgatory_pr_events(
             &owner_pubkey,
         );
 
+        let processing_failed = !process_result.errors.is_empty();
         result.repos_synced += process_result.repos_synced;
         result.refs_created += process_result.refs_created;
         result.errors.extend(process_result.errors);
 
+        if processing_failed {
+            purgatory.enqueue_promotion_retry(event.id, identifier, source_repo_path);
+            warn!(
+                identifier = %identifier,
+                event_id = %event.id,
+                "PR Git processing failed; keeping event in purgatory for retry"
+            );
+            continue;
+        }
+
+        // `/prs/` events must be mirrored while the same lifecycle guards
+        // protect both the PR and every tagged/authorized destination. A
+        // deletion that wins afterward will remove the event and mirrored refs
+        // together instead of racing a deferred mirror.
+        if crate::grasp06::paths::is_prs_repo_path(source_repo_path, git_data_path) {
+            let errors_before_mirror = result.errors.len();
+            mirror_prs_pr_to_announced_repos(
+                source_repo_path,
+                event,
+                &entry.commit,
+                database,
+                git_data_path,
+                None,
+                &mut result,
+            )
+            .await;
+            if result.errors.len() != errors_before_mirror {
+                purgatory.enqueue_promotion_retry(event.id, identifier, source_repo_path);
+                continue;
+            }
+        }
+
         // Save event to database
         match save_promoted_event(database, event, PurgatorySaveContext::Pr, promotion_hooks).await
         {
-            Ok(_) => {
+            PromotionSaveOutcome::Durable => {
+                let event_id_hex = event.id.to_hex();
+                if !purgatory.remove_pr_event(&event_id_hex, &event.id) {
+                    debug!(
+                        identifier = %identifier,
+                        event_id = %event.id,
+                        "PR event changed while promotion was in flight"
+                    );
+                    continue;
+                }
                 info!(
                     identifier = %identifier,
                     event_id = %event.id,
@@ -1535,11 +2045,7 @@ async fn process_purgatory_pr_events(
                     }
                 }
 
-                // Remove from purgatory
-                let event_id_hex = event.id.to_hex();
-                purgatory.remove_pr(&event_id_hex);
                 result.prs_released += 1;
-                released.push((event.clone(), entry.commit.clone()));
 
                 info!(
                     identifier = %identifier,
@@ -1547,21 +2053,32 @@ async fn process_purgatory_pr_events(
                     "Released PR event from purgatory"
                 );
             }
-            Err(e) => {
+            PromotionSaveOutcome::Retryable(error) => {
                 warn!(
                     identifier = %identifier,
                     event_id = %event.id,
-                    error = %e,
-                    "Failed to save PR event to database"
+                    error = %error,
+                    "PR event promotion remains pending"
                 );
-                result
-                    .errors
-                    .push(format!("Failed to save PR event: {}", e));
+                purgatory.enqueue_promotion_retry(event.id, identifier, source_repo_path);
+                result.errors.push(error);
+            }
+            PromotionSaveOutcome::Rejected(error) => {
+                let event_id_hex = event.id.to_hex();
+                purgatory.remove_pr_event(&event_id_hex, &event.id);
+                warn!(
+                    identifier = %identifier,
+                    event_id = %event.id,
+                    error = %error,
+                    "PR event promotion was terminally rejected"
+                );
+                result.errors.push(error);
             }
         }
+        drop(lifecycle_guards);
     }
 
-    PrProcessingOutcome { result, released }
+    result
 }
 
 /// Process announcements from purgatory that can now be promoted.
@@ -1610,65 +2127,17 @@ async fn process_purgatory_announcements(
         }
     };
 
-    if let (Some(hooks), Some(entry)) = (
-        promotion_hooks,
-        purgatory.find_announcement(&owner, identifier),
-    ) {
-        hooks
-            .before_announcement_promote(&entry.event, identifier)
-            .await;
-    }
-
-    // Check if there's an announcement in purgatory for this owner and identifier
-    let announcement_event = purgatory.promote_announcement(&owner, identifier);
-
-    if let Some(event) = announcement_event {
-        // Save to database
-        match save_promoted_event(
+    result.merge(
+        promote_purgatory_announcement(
+            &owner,
+            identifier,
             database,
-            &event,
-            PurgatorySaveContext::Announcement,
+            local_relay,
+            purgatory,
             promotion_hooks,
         )
-        .await
-        {
-            Ok(_) => {
-                info!(
-                    identifier = %identifier,
-                    event_id = %event.id,
-                    "Promoted announcement from purgatory to database"
-                );
-
-                if let Some(hooks) = promotion_hooks {
-                    hooks.after_announcement_saved(&event).await;
-                }
-
-                // Notify WebSocket subscribers
-                if let Some(relay) = local_relay {
-                    if relay.notify_event(event.clone()) {
-                        debug!(
-                            identifier = %identifier,
-                            event_id = %event.id,
-                            "Broadcast announcement event to WebSocket listeners"
-                        );
-                    }
-                }
-
-                result.announcements_released += 1;
-            }
-            Err(e) => {
-                warn!(
-                    identifier = %identifier,
-                    event_id = %event.id,
-                    error = %e,
-                    "Failed to save announcement to database"
-                );
-                result
-                    .errors
-                    .push(format!("Failed to save announcement: {}", e));
-            }
-        }
-    }
+        .await,
+    );
 
     result
 }
@@ -1698,6 +2167,7 @@ pub(crate) async fn mirror_prs_pr_to_announced_repos(
     commit: &str,
     database: &SharedDatabase,
     git_data_path: &Path,
+    lifecycle_snapshots: Option<&HashMap<String, RepositoryData>>,
     result: &mut ProcessResult,
 ) {
     let event_id = event.id.to_hex();
@@ -1730,17 +2200,26 @@ pub(crate) async fn mirror_prs_pr_to_announced_repos(
 
         // Require an accepted announcement (DB, not purgatory) at this
         // coord. Without it we have no authoritative repo to mirror into.
-        let db_data = match fetch_repository_data_excluding_purgatory(database, identifier).await {
-            Ok(d) => d,
-            Err(e) => {
-                debug!(
-                    event_id = %event_id,
-                    identifier = %identifier,
-                    error = %e,
-                    "Skipping /prs/ mirror coord — failed to fetch announcement data"
-                );
-                continue;
-            }
+        let fetched_db_data;
+        let db_data = if let Some(snapshot) =
+            lifecycle_snapshots.and_then(|snapshots| snapshots.get(identifier))
+        {
+            snapshot
+        } else {
+            fetched_db_data =
+                match fetch_repository_data_excluding_purgatory(database, identifier).await {
+                    Ok(data) => data,
+                    Err(e) => {
+                        debug!(
+                            event_id = %event_id,
+                            identifier = %identifier,
+                            error = %e,
+                            "Skipping /prs/ mirror coord — failed to fetch announcement data"
+                        );
+                        continue;
+                    }
+                };
+            &fetched_db_data
         };
         let announcement = match db_data
             .announcements

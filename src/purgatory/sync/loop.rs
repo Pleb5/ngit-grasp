@@ -73,16 +73,18 @@ impl Purgatory {
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SYNC_LOOP_INTERVAL);
+            let mut sync_tasks = tokio::task::JoinSet::new();
 
             loop {
                 interval.tick().await;
+                while sync_tasks.try_join_next().is_some() {}
 
                 // Find all ready identifiers
-                let ready: Vec<String> = self
+                let ready: Vec<(String, u64)> = self
                     .sync_queue
                     .iter()
                     .filter(|entry| entry.value().is_ready())
-                    .map(|entry| entry.key().clone())
+                    .map(|entry| (entry.key().clone(), entry.value().generation))
                     .collect();
 
                 if !ready.is_empty() {
@@ -92,34 +94,36 @@ impl Purgatory {
                     );
                 }
 
-                for identifier in ready {
+                for (identifier, ready_generation) in ready {
                     // Check if events still exist for this identifier
                     if !self.has_pending_events(&identifier) {
                         debug!(
                             identifier = %identifier,
                             "No pending events - removing from sync queue"
                         );
-                        self.sync_queue.remove(&identifier);
+                        self.sync_queue.remove_if(&identifier, |_, entry| {
+                            entry.generation == ready_generation
+                        });
                         continue;
                     }
 
                     // Mark as in progress (skip if already in progress)
-                    let should_process = {
+                    let generation = {
                         if let Some(mut entry) = self.sync_queue.get_mut(&identifier) {
                             if entry.in_progress {
-                                false
+                                None
                             } else {
                                 entry.in_progress = true;
-                                true
+                                Some(entry.generation)
                             }
                         } else {
-                            false
+                            None
                         }
                     };
 
-                    if !should_process {
+                    let Some(generation) = generation else {
                         continue;
-                    }
+                    };
 
                     // Spawn sync task
                     let purgatory = self.clone();
@@ -128,7 +132,7 @@ impl Purgatory {
                     let git_naughty_list = git_naughty_list.clone();
                     let id = identifier.clone();
 
-                    tokio::spawn(async move {
+                    sync_tasks.spawn(async move {
                         debug!(
                             identifier = %id,
                             "Starting sync task for identifier"
@@ -143,8 +147,12 @@ impl Purgatory {
                         .await;
 
                         // Check final state and update queue
-                        if complete || !purgatory.has_pending_events(&id) {
-                            purgatory.sync_queue.remove(&id);
+                        let removed = !purgatory.has_pending_events(&id)
+                            && purgatory
+                                .sync_queue
+                                .remove_if(&id, |_, entry| entry.generation == generation)
+                                .is_some();
+                        if removed {
                             info!(
                                 identifier = %id,
                                 complete = complete,
@@ -154,7 +162,11 @@ impl Purgatory {
                             // Apply backoff - will retry later
                             // (throttled domains are being processed independently by ThrottleManager)
                             if let Some(mut entry) = purgatory.sync_queue.get_mut(&id) {
-                                entry.on_sync_complete();
+                                if entry.generation == generation {
+                                    entry.on_sync_complete();
+                                } else {
+                                    entry.in_progress = false;
+                                }
                                 debug!(
                                     identifier = %id,
                                     attempt_count = entry.attempt_count,

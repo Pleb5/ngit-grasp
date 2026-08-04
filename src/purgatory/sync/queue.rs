@@ -20,6 +20,9 @@ pub struct SyncQueueEntry {
     /// Whether a sync is currently in progress for this identifier.
     /// Prevents concurrent sync operations for the same identifier.
     pub in_progress: bool,
+
+    /// Incremented whenever new work is enqueued while a sync may be running.
+    pub generation: u64,
 }
 
 impl SyncQueueEntry {
@@ -32,6 +35,7 @@ impl SyncQueueEntry {
             next_attempt: Instant::now() + delay,
             attempt_count: 0,
             in_progress: false,
+            generation: 0,
         }
     }
 
@@ -72,9 +76,10 @@ impl SyncQueueEntry {
     /// # Arguments
     /// * `delay` - The delay for the new event
     pub fn on_new_event(&mut self, delay: Duration) {
+        self.generation = self.generation.wrapping_add(1);
         self.attempt_count = 0;
         let new_attempt = Instant::now() + delay;
-        if new_attempt < self.next_attempt {
+        if self.next_attempt <= Instant::now() || new_attempt < self.next_attempt {
             self.next_attempt = new_attempt;
         }
     }

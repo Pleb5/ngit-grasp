@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -10,7 +10,10 @@ use nostr_sdk::prelude::{
 use tar::Builder as TarBuilder;
 
 use super::{
-    policy::{identifier_from_event, owner_directory_component, DeletionPolicy},
+    policy::{
+        identifier_from_event, owner_directory_component, repository_identifiers_from_event,
+        DeletionPolicy,
+    },
     DeletionOutcome,
 };
 use crate::nostr::lifecycle::{DeletionSource, GitArchiveMetadata, HoldingMetadata};
@@ -23,6 +26,52 @@ struct DeletedAnnouncementRepoScope {
 }
 
 impl DeletionPolicy {
+    async fn nip62_announcement_snapshot(
+        &self,
+        author: PublicKey,
+    ) -> anyhow::Result<(Vec<Event>, BTreeSet<crate::nostr::lifecycle::RecoveryScope>)> {
+        let announcements = self
+            .ctx
+            .database
+            .query(Filter::new().author(author))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to query vanished author's announcements: {e}"))?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut scopes = announcements
+            .iter()
+            .flat_map(|event| {
+                repository_identifiers_from_event(event)
+                    .into_iter()
+                    .map(|identifier| crate::nostr::lifecycle::RecoveryScope {
+                        owner_pubkey_hex: author.to_hex(),
+                        identifier,
+                    })
+            })
+            .collect::<BTreeSet<_>>();
+        scopes.extend(
+            self.ctx
+                .purgatory
+                .events_for_author(&author)
+                .into_iter()
+                .flat_map(|event| {
+                    repository_identifiers_from_event(&event)
+                        .into_iter()
+                        .map(|identifier| crate::nostr::lifecycle::RecoveryScope {
+                            owner_pubkey_hex: author.to_hex(),
+                            identifier,
+                        })
+                }),
+        );
+        Ok((
+            announcements
+                .into_iter()
+                .filter(|event| event.kind == Kind::GitRepoAnnouncement)
+                .collect(),
+            scopes,
+        ))
+    }
+
     /// Read-only normal-policy evaluation for a targeting NIP-62 request in
     /// disrespector mode. This deliberately does not invoke archive, cascade,
     /// holding, rollback, repository, or purgatory mutation helpers.
@@ -84,26 +133,24 @@ impl DeletionPolicy {
         let author = event.pubkey;
         let deleted_at = event.created_at;
 
-        let announcement_filter = Filter::new().kind(Kind::GitRepoAnnouncement).author(author);
-        let announcements = self
-            .ctx
-            .database
-            .query(announcement_filter)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to query vanished author's announcements: {e}"))?;
-
-        let scopes = announcements
-            .iter()
-            .filter_map(|announcement| {
-                identifier_from_event(announcement).map(|identifier| {
-                    crate::nostr::lifecycle::RecoveryScope {
-                        owner_pubkey_hex: author.to_hex(),
-                        identifier,
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        let _lifecycle_guards = self.ctx.lifecycle.write_repositories(scopes).await;
+        // A promotion may move an announcement from purgatory to Main while
+        // vanish discovers scopes. Acquire a stable union and re-snapshot under
+        // those locks so every in-flight promotion shares at least one lock.
+        let (_, mut scopes) = self.nip62_announcement_snapshot(author).await?;
+        let (announcements, _lifecycle_guards) = loop {
+            let guards = self
+                .ctx
+                .lifecycle
+                .write_repositories(scopes.iter().cloned())
+                .await;
+            let (current_announcements, current_scopes) =
+                self.nip62_announcement_snapshot(author).await?;
+            if current_scopes.is_subset(&scopes) {
+                break (current_announcements, guards);
+            }
+            drop(guards);
+            scopes.extend(current_scopes);
+        };
 
         for announcement in announcements {
             let Some(identifier) = identifier_from_event(&announcement) else {

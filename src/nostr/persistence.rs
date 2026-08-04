@@ -15,6 +15,8 @@ pub enum SaveContext {
     /// Websocket/local relay path. The database save happens outside this crate
     /// after the write policy returns `Accept`.
     DirectWritePolicyAcceptance,
+    /// Placeholder-backed event finalized while its reservation is held.
+    DirectWritePolicyFinalization,
     /// Event accepted while consuming a remote relay subscription.
     RelaySync,
     /// Event accepted during rejected hot-cache reprocessing.
@@ -38,15 +40,35 @@ impl<'a> EventPersistence<'a> {
         event: &Event,
         context: SaveContext,
     ) -> anyhow::Result<()> {
-        self.database
+        let save_status = self
+            .database
             .save_event(event)
             .await
-            .map(|_| ())
             .map_err(|e| anyhow::anyhow!("Failed to save accepted event {}: {e}", event.id))?;
+
+        match self.database.event_by_id(&event.id).await {
+            Ok(Some(stored)) if stored == *event => {}
+            Ok(_) => {
+                return Err(anyhow::anyhow!(
+                    "Accepted event {} is absent after database save returned {:?}",
+                    event.id,
+                    save_status
+                ));
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to verify accepted event {} after database save returned {:?}: {}",
+                    event.id,
+                    save_status,
+                    e
+                ));
+            }
+        }
 
         tracing::trace!(
             event_id = %event.id,
             kind = event.kind.as_u16(),
+            save_status = ?save_status,
             ?context,
             "Saved accepted event to main database"
         );

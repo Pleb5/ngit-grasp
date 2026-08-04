@@ -394,7 +394,16 @@ impl RelayServer {
             }
         };
 
+        self.purgatory.finish_git_operations().await;
         self.deletion_cleanup.shutdown().await;
+
+        // Stop and join background loops before snapshotting their shared
+        // state. The purgatory loop owns its per-identifier jobs, so aborting it
+        // also prevents promotion from racing the event/marker snapshots.
+        for task in self.background_tasks {
+            task.abort();
+            let _ = task.await;
+        }
 
         // Save purgatory state to disk
         let purgatory_save_path = PathBuf::from(&self.git_data_path).join("purgatory-state.json");
@@ -424,12 +433,6 @@ impl RelayServer {
                 placeholder_ids.len()
             );
             git::cleanup_placeholder_refs(&self.git_data_path, &placeholder_ids);
-        }
-
-        // Abort detached background loops so the host process does not
-        // accumulate live tasks (and the state they capture) per instance.
-        for task in self.background_tasks {
-            task.abort();
         }
 
         result

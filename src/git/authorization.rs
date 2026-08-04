@@ -92,6 +92,9 @@ pub async fn authorize_push(
                     warn!("refs/nostr/ validation failed: {}", reason);
                     return Ok(AuthorizationResult::denied(reason));
                 }
+                NostrRefPreValidation::Error { reason } => {
+                    return Err(anyhow!(reason));
+                }
                 NostrRefPreValidation::Authorized {
                     event_from_purgatory,
                 } => {
@@ -271,12 +274,12 @@ pub async fn fetch_repository_data_with_purgatory(
     purgatory: &crate::purgatory::Purgatory,
     identifier: &str,
 ) -> Result<RepositoryData> {
-    // First, fetch from database
-    let mut repo_data = fetch_repository_data_excluding_purgatory(database, identifier).await?;
-
-    // Then, add announcements from purgatory
+    // Snapshot purgatory before Main. Announcements are promoted in that
+    // direction, so this ordering cannot miss an event by reading Main before
+    // save and purgatory after removal.
     let purgatory_announcements = purgatory.get_announcements_by_identifier(identifier);
     let purgatory_count = purgatory_announcements.len();
+    let mut repo_data = fetch_repository_data_excluding_purgatory(database, identifier).await?;
 
     for entry in purgatory_announcements {
         if let Ok(announcement) = RepositoryAnnouncement::from_event(entry.event) {
@@ -389,6 +392,41 @@ fn get_maintainers_recursive(
     for maintainer_pubkey in &announcement.maintainers {
         get_maintainers_recursive(announcements, maintainer_pubkey, identifier, checked);
     }
+}
+
+fn authorizing_announcement_path<'a>(
+    announcements: &'a [RepositoryAnnouncement],
+    current: &str,
+    target: &str,
+    identifier: &str,
+    checked: &mut HashSet<String>,
+) -> Option<Vec<&'a RepositoryAnnouncement>> {
+    if !checked.insert(current.to_string()) {
+        return None;
+    }
+    let announcement = announcements.iter().find(|announcement| {
+        announcement.event.pubkey.to_hex() == current && announcement.identifier == identifier
+    })?;
+
+    if current == target || announcement.maintainers.iter().any(|key| key == target) {
+        return Some(vec![announcement]);
+    }
+
+    for maintainer in &announcement.maintainers {
+        let mut branch_checked = checked.clone();
+        if let Some(mut path) = authorizing_announcement_path(
+            announcements,
+            maintainer,
+            target,
+            identifier,
+            &mut branch_checked,
+        ) {
+            path.insert(0, announcement);
+            return Some(path);
+        }
+    }
+
+    None
 }
 
 /// Find the latest state event authored by an authorized maintainer
@@ -516,6 +554,26 @@ pub async fn get_state_authorization_for_specific_owner_repo(
         owner_pubkey
     );
 
+    let purgatory_announcement_ids: HashSet<EventId> = purgatory
+        .get_announcements_by_identifier(identifier)
+        .into_iter()
+        .map(|entry| entry.event.id)
+        .collect();
+    let authorizing_purgatory_announcements = |target: &str| {
+        authorizing_announcement_path(
+            &repo_data.announcements,
+            owner_pubkey,
+            target,
+            identifier,
+            &mut HashSet::new(),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|announcement| purgatory_announcement_ids.contains(&announcement.event.id))
+        .map(|announcement| announcement.event.clone())
+        .collect::<Vec<_>>()
+    };
+
     // Accept pushes where all refs are already at the desired state (old_oid == new_oid)
     // This handles race conditions where state events are applied between fetch and push
     if !pushed_refs.is_empty() {
@@ -533,7 +591,7 @@ pub async fn get_state_authorization_for_specific_owner_repo(
                 reason: "Push accepted: all refs already at desired state (no-op)".to_string(),
                 state: None,
                 maintainers: authorized.into_iter().collect(),
-                purgatory_events: vec![],
+                purgatory_events: authorizing_purgatory_announcements(owner_pubkey),
             });
         }
     }
@@ -611,12 +669,16 @@ pub async fn get_state_authorization_for_specific_owner_repo(
                     }
                 }
 
+                let mut purgatory_events =
+                    authorizing_purgatory_announcements(&latest_authorized.pubkey.to_hex());
+                purgatory_events.push(latest_authorized.clone());
+
                 return Ok(AuthorizationResult {
                     authorized: true,
                     reason: "Authorized by state event in purgatory".to_string(),
                     state: Some(state),
                     maintainers: authorized.into_iter().collect(),
-                    purgatory_events: vec![latest_authorized.clone()],
+                    purgatory_events,
                 });
             } else {
                 warn!(
@@ -1212,6 +1274,8 @@ pub enum NostrRefPreValidation {
     /// authorization-denied response and a `git-receive-pack` ERR
     /// pkt-line.
     Rejected { reason: String },
+    /// Validation could not determine whether a known event matches.
+    Error { reason: String },
 }
 
 /// Pre-validate one `refs/nostr/<event-id>` push against the database and
@@ -1277,14 +1341,9 @@ pub async fn pre_validate_refs_nostr_push(
         }
         Ok(None) => {}
         Err(e) => {
-            // Treat DB error as not-found for permissive behaviour. The
-            // standard endpoint preserves the historical behaviour of
-            // creating a placeholder; the /prs/ handler likewise creates
-            // one and lets the sweep clean up if the event never arrives.
-            warn!(
-                "DB query for {} failed (treating as not-found): {}",
-                ref_name, e
-            );
+            return NostrRefPreValidation::Error {
+                reason: format!("failed to query PR event for {}: {}", ref_name, e),
+            };
         }
     }
 
@@ -1302,6 +1361,14 @@ pub async fn pre_validate_refs_nostr_push(
                 };
             }
             None => {
+                if purgatory.is_pr_placeholder_claimed(event_id_hex) {
+                    return NostrRefPreValidation::Error {
+                        reason: format!(
+                            "ref refs/nostr/{} is currently being finalized",
+                            event_id_hex
+                        ),
+                    };
+                }
                 // Placeholder-only entry. Standard endpoint historically
                 // allows overwriting (no event → no c-tag to validate
                 // against). The /prs/ endpoint additionally requires that

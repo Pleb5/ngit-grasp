@@ -161,7 +161,7 @@ pub struct PrPurgatoryEntry {
 
 /// Binding between a GRASP-06 `/prs/` placeholder and the submitter + repo
 /// identifier from the URL the push landed on. See [`PrPurgatoryEntry::prs_scope`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrsPlaceholderScope {
     /// Submitter pubkey from the `/prs/<npub>/...` URL segment.
     pub submitter: PublicKey,

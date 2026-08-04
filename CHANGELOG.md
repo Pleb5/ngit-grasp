@@ -32,6 +32,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed Git pushes reporting clean success when a required repository
+  announcement, state, or PR event was rejected or missing from the main
+  database after purgatory promotion. Promotion now verifies the exact event ID
+  before removing it, broadcasting it, counting it as released, or exposing the
+  terminal receive-pack flush. Late failures return a protocol-valid fatal
+  packet that explicitly warns that Git refs were already updated.
+- Fixed database errors permanently losing announcements by removing them from
+  purgatory before persistence. Retryable failures retain the exact pending
+  event and are retried by the background queue even when all Git objects are
+  already local. Exact event/repository retry markers survive graceful restart,
+  suppress normal expiry, and conditional removal protects replacements.
+- Fixed rejected state and PR saves being broadcast and removed as successful
+  promotions. Direct sync and hot-cache persistence now also require exact-ID
+  visibility before notifying subscribers.
+- Serialized announcement, state, and PR promotion with NIP-09/NIP-62 lifecycle
+  operations across every repository owner affected by recursive maintainer
+  authorization. Deletion gates are rechecked under those locks, and shutdown
+  drains active writes and promotions before saving purgatory state.
+- Hardened receive-pack finalization for standard and GRASP-06 pushes: late PR
+  validation is fail-closed, rejected refs use atomic expected-value deletion,
+  state/ref/HEAD failures retain events for retry, nonzero Git exits cannot
+  release a success flush, and sideband clients receive bounded keepalives and
+  fatal packets while exact event/ref verification completes.
 - Fixed malformed client messages tearing down the whole WebSocket connection.
   A single unparseable message - in production, requests carrying invalid event
   IDs that fail with `Invalid input length 64` - closed the session, forcing

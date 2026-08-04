@@ -65,6 +65,11 @@ impl ProcessResult {
 /// with mocks.
 #[async_trait]
 pub trait SyncContext: Send + Sync {
+    /// Repositories retained by exact promotion-retry markers.
+    fn promotion_retry_repos(&self, _identifier: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Collect clone URLs from PR events in purgatory for a given identifier.
     ///
     /// PR events (kind 1618) and PR Update events (kind 1619) can include `clone` tags
@@ -345,6 +350,10 @@ fn hardened_git_fetch_command(
 
 #[async_trait]
 impl SyncContext for RealSyncContext {
+    fn promotion_retry_repos(&self, identifier: &str) -> Vec<PathBuf> {
+        self.purgatory.promotion_retry_repos(identifier)
+    }
+
     fn collect_pr_clone_urls(&self, identifier: &str) -> HashSet<String> {
         let mut urls = HashSet::new();
 
@@ -737,6 +746,9 @@ pub mod mock {
 
         /// Results from process_newly_available_git_data calls
         process_results: RwLock<Vec<ProcessResult>>,
+
+        /// Simulate successful promotion once all required OIDs are local.
+        clear_pending_when_processable: bool,
     }
 
     impl Default for MockSyncContext {
@@ -760,6 +772,7 @@ pub mod mock {
                 target_repo_path: Some(PathBuf::from("/tmp/test-repo")),
                 fetch_should_fail: RwLock::new(HashSet::new()),
                 process_results: RwLock::new(Vec::new()),
+                clear_pending_when_processable: true,
             }
         }
 
@@ -808,6 +821,12 @@ pub mod mock {
             self
         }
 
+        /// Configure whether processing clears pending events once all OIDs exist.
+        pub fn with_successful_local_promotion(mut self, succeeds: bool) -> Self {
+            self.clear_pending_when_processable = succeeds;
+            self
+        }
+
         /// Configure a URL to fail when fetched.
         pub fn url_should_fail(self, url: &str) -> Self {
             self.fetch_should_fail
@@ -830,6 +849,11 @@ pub mod mock {
         /// Get the current set of needed OIDs.
         pub fn current_needed_oids(&self) -> HashSet<String> {
             self.needed_oids.read().unwrap().clone()
+        }
+
+        /// Number of promotion-processing attempts made by the sync logic.
+        pub fn process_call_count(&self) -> usize {
+            self.process_results.read().unwrap().len()
         }
 
         /// Set whether there are pending events (can be called during test).
@@ -954,6 +978,9 @@ pub mod mock {
             // Return a default result - tests can check if this was called
             let result = ProcessResult::default();
             self.process_results.write().unwrap().push(result.clone());
+            if self.clear_pending_when_processable && self.needed_oids.read().unwrap().is_empty() {
+                *self.has_pending.write().unwrap() = false;
+            }
             Ok(result)
         }
 

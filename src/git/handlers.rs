@@ -6,6 +6,7 @@ use futures_util::stream;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{body::Bytes, body::Frame, Response, StatusCode};
 use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::prelude::{Event, PublicKey};
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -29,8 +30,10 @@ use crate::purgatory::Purgatory;
 
 pub(crate) const STREAM_CHANNEL_DEPTH: usize = 8;
 const STREAM_CHUNK_SIZE: usize = 8 * 1024;
-const POST_PUSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const POST_PUSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const POST_PUSH_KEEPALIVE_MESSAGE: &[u8] = b"GRASP is finalizing the push\n";
+pub(crate) const POST_PUSH_FINALIZATION_ERROR_MESSAGE: &str =
+    "GRASP finalization failed after Git updated the requested refs; required event promotion did not complete. Inspect the remote refs before retrying.";
 
 /// Handle GET /info/refs?service=git-{upload,receive}-pack
 ///
@@ -121,8 +124,8 @@ pub async fn handle_info_refs(
 ///
 /// Where `<capabilities>` is a space-separated list that may include
 /// `side-band-64k` (and/or the legacy `side-band`). We look at the bytes
-/// after the first NUL inside the first non-flush pkt-line and check for
-/// the capability token.
+/// after the first NUL-bearing command pkt-line and check for either sideband
+/// capability. Leading `shallow` declarations do not carry capabilities.
 ///
 /// Returns `false` for any malformed or truncated body, which is the
 /// conservative choice because a `false` answer means we do NOT band-wrap
@@ -130,33 +133,28 @@ pub async fn handle_info_refs(
 ///
 /// `pub(crate)` for testability.
 pub(crate) fn client_negotiated_sideband_64k(request_body: &[u8]) -> bool {
-    // First 4 bytes are the hex length of the first pkt-line. "0000" is a
-    // flush packet (shouldn't appear here) — bail.
-    if request_body.len() < 4 {
-        return false;
-    }
-    let len_str = match std::str::from_utf8(&request_body[0..4]) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let len = match u16::from_str_radix(len_str, 16) {
-        Ok(n) => n as usize,
-        Err(_) => return false,
-    };
-    if len < 4 || request_body.len() < len {
-        return false;
-    }
-    let payload = &request_body[4..len];
-    // Look for capability list after first NUL byte
-    let caps = match payload.iter().position(|&b| b == 0) {
-        Some(pos) => &payload[pos + 1..],
-        None => return false,
-    };
-    // Capabilities are space-separated tokens, possibly terminated by LF.
-    for tok in caps.split(|&b| b == b' ' || b == b'\n' || b == b'\0') {
-        if tok == b"side-band-64k" {
-            return true;
+    let mut offset = 0;
+    while request_body.len().saturating_sub(offset) >= 4 {
+        let len_str = match std::str::from_utf8(&request_body[offset..offset + 4]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let len = match u16::from_str_radix(len_str, 16) {
+            Ok(0) => return false,
+            Ok(n) => n as usize,
+            Err(_) => return false,
+        };
+        if len < 4 || request_body.len().saturating_sub(offset) < len {
+            return false;
         }
+        let payload = &request_body[offset + 4..offset + len];
+        if let Some(pos) = payload.iter().position(|&b| b == 0) {
+            let caps = &payload[pos + 1..];
+            return caps
+                .split(|&b| b == b' ' || b == b'\n' || b == b'\0')
+                .any(|token| matches!(token, b"side-band" | b"side-band-64k"));
+        }
+        offset += len;
     }
     false
 }
@@ -205,8 +203,17 @@ fn encode_err_pktline(
     error_message: &str,
     request_body: Option<&[u8]>,
 ) -> Vec<u8> {
+    const MAX_ERROR_BYTES: usize = 65_525;
+    let mut message = error_message.trim();
+    if message.len() > MAX_ERROR_BYTES {
+        let mut boundary = MAX_ERROR_BYTES;
+        while !message.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        message = &message[..boundary];
+    }
     // Format: "ERR <message>\n"
-    let err_content = format!("ERR {}\n", error_message.trim());
+    let err_content = format!("ERR {message}\n");
 
     // Wrap in sideband band 3 when the receive-pack client negotiated
     // side-band-64k. See doc comment above for the protocol details.
@@ -337,7 +344,7 @@ where
 /// caller finish GRASP post-push processing before making success visible,
 /// without buffering the progress stream that keeps clients alive during
 /// expensive pack processing.
-async fn pump_receive_pack_stdout_to_channel<R>(
+pub(crate) async fn pump_receive_pack_stdout_to_channel<R>(
     mut stdout: R,
     tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
 ) -> (PumpResult, Option<Vec<u8>>)
@@ -406,12 +413,15 @@ fn receive_pack_keepalive_pktline() -> Vec<u8> {
     PktLine::data(payload).encode()
 }
 
-struct ReceivePackKeepalive {
+pub(crate) struct ReceivePackKeepalive {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ReceivePackKeepalive {
-    fn spawn(tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>, period: Duration) -> Self {
+    pub(crate) fn spawn(
+        tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+        period: Duration,
+    ) -> Self {
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -430,7 +440,7 @@ impl ReceivePackKeepalive {
         Self { task: Some(task) }
     }
 
-    async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;
@@ -624,6 +634,9 @@ pub async fn handle_receive_pack(
     metrics: Option<Arc<Metrics>>,
 ) -> Result<Response<GitResponseBody>, GitError> {
     debug!("Handling receive-pack for {:?}", repo_path);
+    let operation_guard = purgatory
+        .track_git_operation()
+        .ok_or(GitError::ShuttingDown)?;
 
     if !repo_path.exists() {
         return Err(GitError::RepositoryNotFound);
@@ -636,7 +649,7 @@ pub async fn handle_receive_pack(
     );
 
     // check push is authorised
-    let _auth_result = match authorize_push(
+    let auth_result = match authorize_push(
         &database,
         identifier,
         owner_pubkey,
@@ -675,6 +688,21 @@ pub async fn handle_receive_pack(
             ));
         }
     };
+
+    // A clean receive-pack result is only valid if every purgatory event that
+    // authorized this push, plus the source announcement being established,
+    // becomes exactly queryable from the main database.
+    let mut required_events = auth_result.purgatory_events;
+    if let Ok(owner) = PublicKey::from_hex(owner_pubkey) {
+        if let Some(entry) = purgatory.find_announcement(&owner, identifier) {
+            if !required_events
+                .iter()
+                .any(|event| event.id == entry.event.id)
+            {
+                required_events.push(entry.event);
+            }
+        }
+    }
 
     // Spawn git receive-pack
     let mut git = GitSubprocess::spawn(GitService::ReceivePack, &repo_path, false, git_protocol)
@@ -720,6 +748,7 @@ pub async fn handle_receive_pack(
             tx,
             repo_path,
             new_oids,
+            required_events,
             database,
             relay,
             identifier,
@@ -729,6 +758,7 @@ pub async fn handle_receive_pack(
             repo_lifecycle_guard,
             promotion_hooks,
             metrics,
+            operation_guard,
         )
         .await;
     });
@@ -744,6 +774,7 @@ async fn stream_receive_pack_output<S, E>(
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
     repo_path: PathBuf,
     new_oids: HashSet<String>,
+    required_events: Vec<Event>,
     database: SharedDatabase,
     relay: LocalRelay,
     identifier: String,
@@ -753,6 +784,7 @@ async fn stream_receive_pack_output<S, E>(
     repo_lifecycle_guard: Option<LifecycleReadGuard>,
     promotion_hooks: Option<Arc<dyn PurgatoryPromotionHooks>>,
     metrics: Option<Arc<Metrics>>,
+    _operation_guard: crate::purgatory::GitOperationGuard,
 ) where
     S: tokio::io::AsyncRead + Unpin + Send + 'static,
     E: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -779,7 +811,7 @@ async fn stream_receive_pack_output<S, E>(
         None => Vec::new(),
     };
 
-    let mut sent_stdout = match pump_result {
+    let sent_stdout = match pump_result {
         PumpResult::Eof { sent_stdout } => sent_stdout,
         PumpResult::ClientDisconnected | PumpResult::ReadError => {
             drop(repo_lifecycle_guard);
@@ -789,49 +821,40 @@ async fn stream_receive_pack_output<S, E>(
     };
 
     if !status.success() {
-        if let Some(flush) = terminal_flush {
-            sent_stdout = true;
-            if send_body_bytes(&tx, flush).await.is_err() {
-                drop(repo_lifecycle_guard);
-                record_git_operation(&metrics, "push", "error");
-                return;
-            }
-        }
-
         drop(repo_lifecycle_guard);
         record_git_operation(&metrics, "push", "error");
         let stderr_str = String::from_utf8_lossy(&stderr_output);
+        if terminal_flush.is_none() && sent_stdout {
+            warn!("Git receive-pack failed without a retained packet boundary; closing response");
+            return;
+        }
 
         if is_git_protocol_error(status.code(), &stderr_output) {
             warn!(
                 "Git receive-pack protocol error (returning ERR pkt-line): {}",
                 stderr_str
             );
-            if !sent_stdout {
-                let _ = tx
-                    .send(Ok(err_pktline_frame(
-                        GitService::ReceivePack,
-                        &stderr_str,
-                        Some(&request_body),
-                    )))
-                    .await;
-            }
+            let _ = tx
+                .send(Ok(err_pktline_frame(
+                    GitService::ReceivePack,
+                    &stderr_str,
+                    Some(&request_body),
+                )))
+                .await;
         } else {
             error!("Git receive-pack failed: {}", stderr_str);
-            if !sent_stdout {
-                let msg = if stderr_str.trim().is_empty() {
-                    format!("git receive-pack failed with code {:?}", status.code())
-                } else {
-                    stderr_str.to_string()
-                };
-                let _ = tx
-                    .send(Ok(err_pktline_frame(
-                        GitService::ReceivePack,
-                        &msg,
-                        Some(&request_body),
-                    )))
-                    .await;
-            }
+            let msg = if stderr_str.trim().is_empty() {
+                format!("git receive-pack failed with code {:?}", status.code())
+            } else {
+                stderr_str.to_string()
+            };
+            let _ = tx
+                .send(Ok(err_pktline_frame(
+                    GitService::ReceivePack,
+                    &msg,
+                    Some(&request_body),
+                )))
+                .await;
         }
         return;
     }
@@ -850,8 +873,10 @@ async fn stream_receive_pack_output<S, E>(
     // Git's receive-pack progress has already been streamed verbatim, but its
     // final flush remains withheld. Run GRASP follow-up work before releasing
     // that client-visible success boundary so push completion implies local
-    // refs/HEAD and promoted events are ready. Follow-up failures remain
-    // internal/log-only rather than client-visible push rejections.
+    // refs/HEAD and every event required to authorize the push is queryable.
+    // If finalization fails, replace the retained flush with a protocol error;
+    // Git has already updated its refs, so the error tells clients to inspect
+    // the remote before retrying rather than claiming the ref update rolled back.
     //
     // A complex promotion may itself run longer than the client's receive
     // timeout. Only clients that negotiated side-band-64k can safely receive
@@ -878,13 +903,7 @@ async fn stream_receive_pack_output<S, E>(
     )
     .await;
 
-    // Stop and join the sender before releasing the flush so no keepalive can
-    // race behind the terminal protocol boundary.
-    if let Some(task) = keepalive_task {
-        task.stop().await;
-    }
-
-    match processing_result {
+    let finalization_error = match processing_result {
         Ok(result) => {
             if result.released_any() {
                 info!(
@@ -901,13 +920,35 @@ async fn stream_receive_pack_output<S, E>(
                     );
                 }
             }
+
+            verify_required_promotions(&database, &purgatory, &required_events)
+                .await
+                .err()
         }
-        Err(e) => {
-            warn!(
-                "Failed to process newly available git data after push to {}: {}",
-                identifier, e
-            );
-        }
+        Err(e) => Some(e),
+    };
+
+    // Stop and join the sender before releasing either terminal outcome so no
+    // keepalive can race behind the protocol boundary.
+    if let Some(task) = keepalive_task {
+        task.stop().await;
+    }
+
+    if let Some(error) = finalization_error {
+        warn!(
+            identifier = %identifier,
+            error = %error,
+            "Git refs were updated but required GRASP event promotion failed"
+        );
+        let _ = tx
+            .send(Ok(err_pktline_frame(
+                GitService::ReceivePack,
+                POST_PUSH_FINALIZATION_ERROR_MESSAGE,
+                Some(&request_body),
+            )))
+            .await;
+        record_git_operation(&metrics, "push", "error");
+        return;
     }
 
     // The final receive-pack flush is the client-visible success boundary.
@@ -921,6 +962,41 @@ async fn stream_receive_pack_output<S, E>(
     }
 
     record_git_operation(&metrics, "push", "success");
+}
+
+pub(crate) async fn verify_required_promotions(
+    database: &SharedDatabase,
+    purgatory: &Purgatory,
+    required_events: &[Event],
+) -> anyhow::Result<()> {
+    let mut missing = Vec::new();
+
+    for expected in required_events {
+        if purgatory.contains_event(&expected.id) {
+            missing.push(expected.id.to_hex());
+            continue;
+        }
+        match database.event_by_id(&expected.id).await {
+            Ok(Some(stored)) if stored == *expected => {}
+            Ok(_) => missing.push(expected.id.to_hex()),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to verify required promoted event {}: {}",
+                    expected.id,
+                    e
+                ));
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Required event IDs are absent or still pending finalization: {}",
+            missing.join(", ")
+        ))
+    }
 }
 
 async fn send_body_bytes(
@@ -941,6 +1017,7 @@ pub enum GitError {
     ProcessSpawnFailed(std::io::Error),
     IoError(std::io::Error),
     GitFailed(Option<i32>),
+    ShuttingDown,
 }
 
 impl std::fmt::Display for GitError {
@@ -950,6 +1027,7 @@ impl std::fmt::Display for GitError {
             Self::ProcessSpawnFailed(e) => write!(f, "failed to spawn git process: {}", e),
             Self::IoError(e) => write!(f, "IO error: {}", e),
             Self::GitFailed(code) => write!(f, "git process failed with code: {:?}", code),
+            Self::ShuttingDown => write!(f, "server is shutting down"),
         }
     }
 }
@@ -1021,11 +1099,16 @@ mod tests {
     }
 
     #[test]
-    fn detects_no_sideband_for_legacy_side_band() {
-        // The legacy `side-band` (without -64k) is NOT what modern clients
-        // use for the demuxer; treat it as no-sideband to be conservative.
+    fn detects_legacy_side_band() {
         let body = build_receive_pack_pktline("report-status side-band");
-        assert!(!client_negotiated_sideband_64k(&body));
+        assert!(client_negotiated_sideband_64k(&body));
+    }
+
+    #[test]
+    fn detects_sideband_after_shallow_declaration() {
+        let mut body = PktLine::data(format!("shallow {}\n", "a".repeat(40))).encode();
+        body.extend(build_receive_pack_pktline("report-status side-band-64k"));
+        assert!(client_negotiated_sideband_64k(&body));
     }
 
     #[test]

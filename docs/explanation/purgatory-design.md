@@ -53,6 +53,7 @@ On `SIGINT` / Ctrl-C, `main.rs` calls `purgatory.save_to_disk()` before exiting.
 | `state_events` | ✅ Yes | All active entries |
 | `pr_events` | ✅ Yes | Both events and placeholders |
 | `expired_events` | ✅ Yes | Prevents re-sync loops after restart |
+| `promotion_retries` | ✅ Yes | Exact event ID, identifier, and local Git repository path |
 | `sync_queue` | ❌ No | Rebuilt automatically after restore |
 
 **What is NOT persisted (unclean shutdown):**
@@ -113,7 +114,8 @@ Without this, we'd have a deadlock:
 With purgatory checking during authorization:
 1. State event arrives → No git data → Goes to purgatory
 2. Git push arrives → Checks **database + purgatory** → State found → **AUTHORIZED** ✅
-3. After push succeeds → Save event to database → Remove from purgatory
+3. After Git accepts the refs → Save and verify the exact event in the database
+4. Remove that exact event from purgatory → Release Git's terminal success marker
 
 See [`src/git/authorization.rs`](../../src/git/authorization.rs) for implementation.
 
@@ -315,13 +317,39 @@ process_purgatory_announcements() called
     v
 Is there a purgatory announcement for (owner, identifier)?
     |
-    +-- YES --> promote_announcement() removes from purgatory
+    +-- YES --> Read without removing from purgatory
     |           Save event to database
+    |           Query the exact event ID from the database
+    |           Remove only that event version from purgatory
     |           Notify WebSocket clients
+    |           Release receive-pack's terminal success marker
     |           (Sync upgrades to Full automatically via SelfSubscriber)
+    |
+    |           On retryable save/verification failure:
+    |             Keep the event and provisional repo, enqueue retry,
+    |             and return a Git protocol error instead of clean success
+    |
+    |           On terminal database rejection:
+    |             Remove without broadcasting/counting it as promoted,
+    |             and return a Git protocol error when it authorized the push
     |
     +-- NO --> Normal processing
 ```
+
+`SaveEventStatus::Success` is not sufficient by itself: a concurrent replace or
+delete can make the exact event absent by the time the database transaction is
+visible. Promotion therefore uses `event_by_id` as its durability boundary.
+`Duplicate` is successful only when that same exact event is queryable;
+`Replaced`, `Deleted`, `Expired`, `Vanished`, and other absent rejected events are
+not promoted. Announcement, state, and PR removals compare the expected event ID
+so an in-flight promotion cannot delete a newer purgatory entry.
+
+Promotion first installs an exact retry marker while holding the event's
+purgatory entry. The marker protects local Git data from ordinary expiry,
+identifies the precise repository to retry when owners share an identifier, and
+is persisted across graceful restart. Promotion also holds lifecycle locks for
+the event author and every owner repository it can mutate, then re-runs the
+NIP-09/NIP-62 gate before touching Git or the main database.
 
 ### State Event Arrival for Purgatory Announcement
 

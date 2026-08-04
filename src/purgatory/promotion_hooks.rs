@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::git::sync::{PurgatoryPromotionHooks, PurgatorySaveContext};
 use crate::nostr::builder::Nip34WritePolicy;
 use crate::nostr::events::RepositoryAnnouncement;
-use crate::nostr::lifecycle::DeletionService;
+use crate::nostr::lifecycle::{DeletionService, LifecycleWriteGuard};
 use crate::nostr::persistence::SaveContext;
 use crate::sync::rejected_index::{EventType, RejectedEventsIndex};
 
@@ -135,6 +135,37 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
         self.deletion
             .maybe_recover_deleted_repository(event, identifier)
             .await;
+    }
+
+    async fn lock_announcement_promotion(
+        &self,
+        event: &Event,
+        identifier: &str,
+    ) -> Option<LifecycleWriteGuard> {
+        Some(
+            self.deletion
+                .lifecycle()
+                .write_repository(&event.pubkey.to_hex(), identifier)
+                .await,
+        )
+    }
+
+    async fn announcement_promotion_blocked(&self, event: &Event) -> bool {
+        self.deletion.gate(event).await.is_some()
+    }
+
+    async fn lock_event_promotion(
+        &self,
+        scopes: &[crate::nostr::lifecycle::RecoveryScope],
+    ) -> Vec<LifecycleWriteGuard> {
+        self.deletion
+            .lifecycle()
+            .write_repositories(scopes.iter().cloned())
+            .await
+    }
+
+    async fn event_promotion_blocked(&self, event: &Event) -> bool {
+        self.deletion.gate(event).await.is_some()
     }
 
     async fn after_announcement_saved(&self, event: &Event) {

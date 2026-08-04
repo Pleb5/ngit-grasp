@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -127,6 +128,12 @@ struct SerializableAnnouncementPurgatoryEntry {
     expires_at_offset_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromotionRetry {
+    identifier: String,
+    repo_path: PathBuf,
+}
+
 /// Serializable purgatory state for disk persistence.
 ///
 /// Contains all purgatory data needed to restore state across restarts:
@@ -152,6 +159,9 @@ struct PurgatoryState {
     pr_events: HashMap<String, SerializablePrPurgatoryEntry>,
     /// Expired event IDs with their expiry timestamps
     expired_events: HashMap<String, SystemTime>,
+    /// Exact events whose Git data is local but whose persistence must retry.
+    #[serde(default)]
+    promotion_retries: HashMap<String, PromotionRetry>,
 }
 
 /// Main purgatory structure holding events awaiting git data.
@@ -189,15 +199,25 @@ pub struct Purgatory {
     /// PR events (kind 1617/1618) or placeholders indexed by event ID (hex string).
     /// Event ID is from the 'e' tag in the PR event itself.
     pr_events: Arc<DashMap<String, PrPurgatoryEntry>>,
+    pr_placeholder_claims: Arc<DashMap<String, ()>>,
 
     /// Sync queue for background git data fetching.
     /// Maps repository identifier to sync queue entry with timing/backoff state.
     sync_queue: Arc<DashMap<String, SyncQueueEntry>>,
 
+    /// Exact events whose Git data is already local but whose persistence could
+    /// not be confirmed. Values retain the exact local repository used by the
+    /// failed attempt so retries do not select another owner with the same id.
+    promotion_retries: Arc<DashMap<EventId, PromotionRetry>>,
+
     /// Events that expired from purgatory without finding git data.
     /// Prevents infinite re-sync loops by filtering these out during negentropy/REQ sync.
     /// Stored as EventId (hex string) for efficient lookup.
     expired_events: Arc<DashMap<EventId, Instant>>,
+
+    accepting_git_operations: Arc<AtomicBool>,
+    active_git_operations: Arc<AtomicUsize>,
+    git_operations_finished: Arc<tokio::sync::Notify>,
 
     _git_data_path: PathBuf,
 
@@ -224,6 +244,67 @@ pub struct PrsCleanupCtx {
     pub repo_init_locks: crate::grasp06::receive::RepoInitLocks,
 }
 
+pub struct GitOperationGuard {
+    active: Arc<AtomicUsize>,
+    finished: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for GitOperationGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.finished.notify_waiters();
+        }
+    }
+}
+
+pub struct PrPlaceholderClaim {
+    purgatory: Purgatory,
+    event_id: String,
+    claimed_event_id: EventId,
+    commit: String,
+    prs_scope: Option<PrsPlaceholderScope>,
+    completed: bool,
+}
+
+impl PrPlaceholderClaim {
+    pub fn complete(mut self) -> bool {
+        let removed = self
+            .purgatory
+            .pr_events
+            .remove_if(&self.event_id, |_, entry| {
+                entry
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.id == self.claimed_event_id)
+                    && entry.commit == self.commit
+                    && entry.prs_scope == self.prs_scope
+            })
+            .is_some();
+        self.purgatory.pr_placeholder_claims.remove(&self.event_id);
+        self.completed = true;
+        removed
+    }
+}
+
+impl Drop for PrPlaceholderClaim {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Some(mut entry) = self.purgatory.pr_events.get_mut(&self.event_id) {
+                if entry
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.id == self.claimed_event_id)
+                    && entry.commit == self.commit
+                    && entry.prs_scope == self.prs_scope
+                {
+                    entry.event = None;
+                }
+            }
+            self.purgatory.pr_placeholder_claims.remove(&self.event_id);
+        }
+    }
+}
+
 impl Purgatory {
     /// Create a new empty purgatory.
     pub fn new(git_data_path: impl Into<PathBuf>) -> Self {
@@ -231,10 +312,46 @@ impl Purgatory {
             announcement_purgatory: Arc::new(DashMap::new()),
             state_events: Arc::new(DashMap::new()),
             pr_events: Arc::new(DashMap::new()),
+            pr_placeholder_claims: Arc::new(DashMap::new()),
             sync_queue: Arc::new(DashMap::new()),
+            promotion_retries: Arc::new(DashMap::new()),
             expired_events: Arc::new(DashMap::new()),
+            accepting_git_operations: Arc::new(AtomicBool::new(true)),
+            active_git_operations: Arc::new(AtomicUsize::new(0)),
+            git_operations_finished: Arc::new(tokio::sync::Notify::new()),
             _git_data_path: git_data_path.into(),
             prs_cleanup_ctx: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Register a receive-pack operation that must finish before shutdown state is saved.
+    pub fn track_git_operation(&self) -> Option<GitOperationGuard> {
+        if !self.accepting_git_operations.load(Ordering::Acquire) {
+            return None;
+        }
+        self.active_git_operations.fetch_add(1, Ordering::AcqRel);
+        if !self.accepting_git_operations.load(Ordering::Acquire) {
+            if self.active_git_operations.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.git_operations_finished.notify_waiters();
+            }
+            return None;
+        }
+        Some(GitOperationGuard {
+            active: self.active_git_operations.clone(),
+            finished: self.git_operations_finished.clone(),
+        })
+    }
+
+    /// Prevent new receive-pack work and wait for all tracked operations.
+    pub async fn finish_git_operations(&self) {
+        self.accepting_git_operations
+            .store(false, Ordering::Release);
+        loop {
+            let notified = self.git_operations_finished.notified();
+            if self.active_git_operations.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -297,13 +414,25 @@ impl Purgatory {
 
     /// Check if there are pending events for an identifier.
     ///
-    /// Returns true if purgatory has state events or PR events for this identifier.
+    /// Returns true if purgatory has a scheduled persistence retry, state
+    /// events, or PR events for this identifier.
     /// This is used by the sync loop to determine if an identifier should remain
     /// in the sync queue.
     ///
     /// # Arguments
     /// * `identifier` - The repository identifier to check
     pub fn has_pending_events(&self, identifier: &str) -> bool {
+        // Announcements alone are not pending sync work: deletion lifecycle
+        // intentionally moves announcements back to purgatory. Only an
+        // explicit failed-persistence marker makes an announcement retryable.
+        if self
+            .promotion_retries
+            .iter()
+            .any(|entry| entry.value().identifier == identifier)
+        {
+            return true;
+        }
+
         // Check state events
         if self
             .state_events
@@ -324,6 +453,130 @@ impl Purgatory {
         }
 
         false
+    }
+
+    /// Queue a retry for events whose required Git objects are already local
+    /// but whose exact main-database persistence could not be confirmed.
+    pub fn enqueue_promotion_retry(&self, event_id: EventId, identifier: &str, repo_path: &Path) {
+        if self.mark_promotion_in_flight(event_id, identifier, repo_path) {
+            self.enqueue_sync_immediate(identifier);
+        }
+    }
+
+    /// Protect an exact promotion from normal expiry while persistence awaits.
+    pub fn mark_promotion_in_flight(
+        &self,
+        event_id: EventId,
+        identifier: &str,
+        repo_path: &Path,
+    ) -> bool {
+        let retry = PromotionRetry {
+            identifier: identifier.to_string(),
+            repo_path: repo_path.to_path_buf(),
+        };
+        let deadline = Instant::now() + DEFAULT_EXPIRY;
+
+        for mut entry in self.announcement_purgatory.iter_mut() {
+            if entry.event.id == event_id {
+                if entry.soft_expired || !entry.repo_path.exists() {
+                    return false;
+                }
+                self.promotion_retries.insert(event_id, retry);
+                entry.expires_at = entry.expires_at.max(deadline);
+                return true;
+            }
+        }
+        for mut entries in self.state_events.iter_mut() {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.event.id == event_id) {
+                if !repo_path.exists() {
+                    return false;
+                }
+                self.promotion_retries.insert(event_id, retry);
+                entry.expires_at = entry.expires_at.max(deadline);
+                return true;
+            }
+        }
+        for mut entry in self.pr_events.iter_mut() {
+            if entry
+                .event
+                .as_ref()
+                .is_some_and(|event| event.id == event_id)
+            {
+                if !repo_path.exists() {
+                    return false;
+                }
+                self.promotion_retries.insert(event_id, retry);
+                entry.expires_at = entry.expires_at.max(deadline);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clear the persistence retry marker for an event that left purgatory.
+    pub fn clear_promotion_retry(&self, event_id: &EventId) {
+        self.promotion_retries.remove(event_id);
+    }
+
+    /// Check whether any event for an identifier has a persistence retry.
+    pub fn has_promotion_retry(&self, identifier: &str) -> bool {
+        self.promotion_retries
+            .iter()
+            .any(|entry| entry.value().identifier == identifier)
+    }
+
+    /// Local repositories that contain Git data for exact promotion retries.
+    pub fn promotion_retry_repos(&self, identifier: &str) -> Vec<PathBuf> {
+        self.promotion_retries
+            .iter()
+            .filter(|entry| entry.value().identifier == identifier)
+            .map(|entry| entry.value().repo_path.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn extend_event_for_retry(&self, event_id: &EventId) {
+        let deadline = Instant::now() + DEFAULT_EXPIRY;
+        for mut entry in self.announcement_purgatory.iter_mut() {
+            if entry.event.id == *event_id {
+                entry.expires_at = entry.expires_at.max(deadline);
+                return;
+            }
+        }
+        for mut entries in self.state_events.iter_mut() {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.event.id == *event_id) {
+                entry.expires_at = entry.expires_at.max(deadline);
+                return;
+            }
+        }
+        for mut entry in self.pr_events.iter_mut() {
+            if entry
+                .event
+                .as_ref()
+                .is_some_and(|event| event.id == *event_id)
+            {
+                entry.expires_at = entry.expires_at.max(deadline);
+                return;
+            }
+        }
+    }
+
+    /// Whether an exact event is still active in any purgatory store.
+    pub fn contains_event(&self, event_id: &EventId) -> bool {
+        self.announcement_purgatory
+            .iter()
+            .any(|entry| entry.event.id == *event_id)
+            || self
+                .state_events
+                .iter()
+                .any(|entries| entries.iter().any(|entry| entry.event.id == *event_id))
+            || self.pr_events.iter().any(|entry| {
+                entry
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.id == *event_id)
+            })
     }
 
     /// Check if an event references a specific repository identifier.
@@ -466,7 +719,14 @@ impl Purgatory {
             prs_scope: None,
         };
 
-        self.pr_events.insert(event_id, entry);
+        self.pr_events
+            .entry(event_id)
+            .and_modify(|existing| {
+                if existing.event.is_none() {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert(entry);
 
         // Enqueue the identifier for background sync if we could extract it
         if let Some(id) = identifier {
@@ -494,7 +754,14 @@ impl Purgatory {
             prs_scope: None,
         };
 
-        self.pr_events.insert(event_id, entry);
+        self.pr_events
+            .entry(event_id)
+            .and_modify(|existing| {
+                if existing.event.is_none() {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert(entry);
     }
 
     /// Add a PR placeholder created by a push to the GRASP-06 `/prs/`
@@ -534,7 +801,14 @@ impl Purgatory {
             }),
         };
 
-        self.pr_events.insert(event_id, entry);
+        self.pr_events
+            .entry(event_id)
+            .and_modify(|existing| {
+                if existing.event.is_none() {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert(entry);
     }
 
     /// Find state events waiting for a specific repository identifier.
@@ -552,6 +826,14 @@ impl Purgatory {
             .get(identifier)
             .map(|entries| entries.clone())
             .unwrap_or_default()
+    }
+
+    /// Find a purgatory state by exact event ID.
+    pub fn find_state_by_event_id(&self, event_id: &EventId) -> Option<StatePurgatoryEntry> {
+        self.state_events
+            .iter()
+            .flat_map(|entries| entries.value().clone())
+            .find(|entry| entry.event.id == *event_id)
     }
 
     /// Find a PR event or placeholder by event ID.
@@ -583,6 +865,50 @@ impl Purgatory {
                 None
             }
         })
+    }
+
+    /// Atomically claim an exact placeholder before processing its event.
+    pub fn claim_pr_placeholder(
+        &self,
+        event_id: &str,
+        commit: &str,
+        prs_scope: Option<&PrsPlaceholderScope>,
+        event: &Event,
+    ) -> Option<PrPlaceholderClaim> {
+        if event.id.to_hex() != event_id {
+            return None;
+        }
+        if self
+            .pr_placeholder_claims
+            .insert(event_id.to_string(), ())
+            .is_some()
+        {
+            return None;
+        }
+        let Some(mut entry) = self.pr_events.get_mut(event_id) else {
+            self.pr_placeholder_claims.remove(event_id);
+            return None;
+        };
+        if entry.event.is_some() || entry.commit != commit || entry.prs_scope.as_ref() != prs_scope
+        {
+            drop(entry);
+            self.pr_placeholder_claims.remove(event_id);
+            return None;
+        }
+        entry.event = Some(event.clone());
+        drop(entry);
+        Some(PrPlaceholderClaim {
+            purgatory: self.clone(),
+            event_id: event_id.to_string(),
+            claimed_event_id: event.id,
+            commit: commit.to_string(),
+            prs_scope: prs_scope.cloned(),
+            completed: false,
+        })
+    }
+
+    pub fn is_pr_placeholder_claimed(&self, event_id: &str) -> bool {
+        self.pr_placeholder_claims.contains_key(event_id)
     }
 
     /// Find all PR events for a specific repository identifier.
@@ -619,7 +945,11 @@ impl Purgatory {
     /// # Arguments
     /// * `identifier` - The repository identifier to remove
     pub fn remove_state(&self, identifier: &str) {
-        self.state_events.remove(identifier);
+        if let Some((_, entries)) = self.state_events.remove(identifier) {
+            for entry in entries {
+                self.clear_promotion_retry(&entry.event.id);
+            }
+        }
     }
 
     /// Remove a specific state event by comparing the full event.
@@ -630,14 +960,22 @@ impl Purgatory {
     /// # Arguments
     /// * `identifier` - The repository identifier
     /// * `event_id` - The specific event ID to remove
-    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId) {
+    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId) -> bool {
+        let mut removed = false;
         if let Some(mut entries) = self.state_events.get_mut(identifier) {
+            let original_len = entries.len();
             entries.retain(|entry| entry.event.id != *event_id);
+            removed = entries.len() != original_len;
             if entries.is_empty() {
                 drop(entries); // Release lock before removal
-                self.state_events.remove(identifier);
+                self.state_events
+                    .remove_if(identifier, |_, entries| entries.is_empty());
             }
         }
+        if removed {
+            self.clear_promotion_retry(event_id);
+        }
+        removed
     }
 
     /// Remove non-preferred states on coordinates promoted in this pass when
@@ -690,6 +1028,9 @@ impl Purgatory {
         let before = entries.len();
         entries.retain(|entry| !removable.contains(&entry.event.id));
         let removed = before - entries.len();
+        for event_id in &removable {
+            self.clear_promotion_retry(event_id);
+        }
         drop(entries);
         self.state_events
             .remove_if(identifier, |_, entries| entries.is_empty());
@@ -758,8 +1099,34 @@ impl Purgatory {
     ///
     /// # Arguments
     /// * `event_id` - The event ID to remove
-    pub fn remove_pr(&self, event_id: &str) {
-        self.pr_events.remove(event_id);
+    pub fn remove_pr(&self, event_id: &str) -> bool {
+        let removed = self.pr_events.remove(event_id).is_some();
+        if removed {
+            if let Ok(event_id) = EventId::from_hex(event_id) {
+                self.clear_promotion_retry(&event_id);
+            }
+        }
+        removed
+    }
+
+    /// Remove a PR entry only if it still contains the expected event.
+    ///
+    /// A placeholder or concurrently replaced entry with the same map key must
+    /// not be removed by a stale promotion attempt.
+    pub fn remove_pr_event(&self, event_id: &str, expected_event_id: &EventId) -> bool {
+        let removed = self
+            .pr_events
+            .remove_if(event_id, |_, entry| {
+                entry
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.id == *expected_event_id)
+            })
+            .is_some();
+        if removed {
+            self.clear_promotion_retry(expected_event_id);
+        }
+        removed
     }
 
     // =========================================================================
@@ -786,6 +1153,7 @@ impl Purgatory {
         relays: HashSet<String>,
     ) {
         let now = Instant::now();
+        let event_id = event.id;
         let entry = AnnouncementPurgatoryEntry {
             event,
             identifier: identifier.clone(),
@@ -798,7 +1166,11 @@ impl Purgatory {
         };
 
         let key = (owner, identifier);
-        self.announcement_purgatory.insert(key.clone(), entry);
+        if let Some(previous) = self.announcement_purgatory.insert(key.clone(), entry) {
+            if previous.event.id != event_id {
+                self.clear_promotion_retry(&previous.event.id);
+            }
+        }
 
         tracing::debug!(
             owner = %key.0,
@@ -824,6 +1196,17 @@ impl Purgatory {
         self.announcement_purgatory
             .get(&key)
             .map(|entry| entry.clone())
+    }
+
+    /// Find a purgatory announcement by exact event ID.
+    pub fn find_announcement_by_event_id(
+        &self,
+        event_id: &EventId,
+    ) -> Option<AnnouncementPurgatoryEntry> {
+        self.announcement_purgatory
+            .iter()
+            .find(|entry| entry.event.id == *event_id)
+            .map(|entry| entry.value().clone())
     }
 
     /// Get all announcements in purgatory for a given identifier.
@@ -854,7 +1237,9 @@ impl Purgatory {
     /// * `identifier` - The repository identifier
     pub fn remove_announcement(&self, owner: &PublicKey, identifier: &str) {
         let key = (*owner, identifier.to_string());
-        self.announcement_purgatory.remove(&key);
+        if let Some((_, removed)) = self.announcement_purgatory.remove(&key) {
+            self.clear_promotion_retry(&removed.event.id);
+        }
         tracing::debug!(
             owner = %owner,
             identifier = %identifier,
@@ -862,27 +1247,33 @@ impl Purgatory {
         );
     }
 
-    /// Promote an announcement from purgatory to active status.
+    /// Remove an announcement only if it still contains the expected event.
     ///
-    /// This is called when git data arrives. The announcement event is returned
-    /// so it can be saved to the database.
-    ///
-    /// # Arguments
-    /// * `owner` - The owner pubkey
-    /// * `identifier` - The repository identifier
-    ///
-    /// # Returns
-    /// The announcement event if found, None otherwise
-    pub fn promote_announcement(&self, owner: &PublicKey, identifier: &str) -> Option<Event> {
+    /// Promotion saves before removing from purgatory. Comparing the event ID
+    /// prevents an in-flight save from removing a newer replacement.
+    pub fn remove_announcement_event(
+        &self,
+        owner: &PublicKey,
+        identifier: &str,
+        expected_event_id: &EventId,
+    ) -> bool {
         let key = (*owner, identifier.to_string());
-        self.announcement_purgatory.remove(&key).map(|(_, entry)| {
+        let removed = self
+            .announcement_purgatory
+            .remove_if(&key, |_, entry| entry.event.id == *expected_event_id)
+            .is_some();
+
+        if removed {
+            self.clear_promotion_retry(expected_event_id);
             tracing::info!(
                 owner = %owner,
                 identifier = %identifier,
-                "Promoted announcement from purgatory to database"
+                event_id = %expected_event_id,
+                "Removed durably promoted announcement from purgatory"
             );
-            entry.event
-        })
+        }
+
+        removed
     }
 
     /// Check if there's an announcement in purgatory for the given owner and identifier.
@@ -1023,6 +1414,30 @@ impl Purgatory {
             .collect()
     }
 
+    /// Snapshot all active purgatory events authored by a pubkey.
+    pub fn events_for_author(&self, author: &PublicKey) -> Vec<Event> {
+        let mut events: Vec<Event> = self
+            .announcement_purgatory
+            .iter()
+            .filter(|entry| entry.event.pubkey == *author)
+            .map(|entry| entry.event.clone())
+            .collect();
+        events.extend(
+            self.state_events
+                .iter()
+                .flat_map(|entries| entries.value().clone())
+                .filter(|entry| entry.event.pubkey == *author)
+                .map(|entry| entry.event),
+        );
+        events.extend(
+            self.pr_events
+                .iter()
+                .filter_map(|entry| entry.event.clone())
+                .filter(|event| event.pubkey == *author),
+        );
+        events
+    }
+
     /// Get all event IDs currently stored in purgatory AND previously expired events.
     ///
     /// Returns a HashSet of all event IDs for:
@@ -1139,31 +1554,39 @@ impl Purgatory {
         // Phase 2 (extended expiry, soft_expired): Fully remove from purgatory.
         //
         // Collect entries that have passed their expires_at deadline.
-        let expired_announcements: Vec<(PublicKey, String, PathBuf, EventId, bool)> = self
+        let expired_announcements: Vec<(PublicKey, String, EventId, bool)> = self
             .announcement_purgatory
             .iter()
-            .filter(|entry| entry.value().expires_at <= now)
+            .filter(|entry| {
+                entry.value().expires_at <= now
+                    && !self.promotion_retries.contains_key(&entry.value().event.id)
+            })
             .map(|entry| {
                 let key = entry.key();
                 let v = entry.value();
-                (
-                    key.0,
-                    key.1.clone(),
-                    v.repo_path.clone(),
-                    v.event.id,
-                    v.soft_expired,
-                )
+                (key.0, key.1.clone(), v.event.id, v.soft_expired)
             })
             .collect();
 
         let mut announcement_removed = 0;
-        for (owner, identifier, repo_path, event_id, already_soft_expired) in expired_announcements
-        {
+        for (owner, identifier, event_id, already_soft_expired) in expired_announcements {
+            let key = (owner, identifier.clone());
             if already_soft_expired {
                 // Phase 2: fully remove
+                let removed = self
+                    .announcement_purgatory
+                    .remove_if(&key, |_, entry| {
+                        entry.event.id == event_id
+                            && entry.soft_expired
+                            && entry.expires_at <= now
+                            && !self.promotion_retries.contains_key(&event_id)
+                    })
+                    .is_some();
+                if !removed {
+                    continue;
+                }
                 self.mark_expired(event_id);
-                self.announcement_purgatory
-                    .remove(&(owner, identifier.clone()));
+                self.clear_promotion_retry(&event_id);
                 announcement_removed += 1;
                 tracing::info!(
                     owner = %owner,
@@ -1176,6 +1599,17 @@ impl Purgatory {
                 // Only transition to soft_expired if the directory is gone (or never
                 // existed). If removal fails we leave the entry untouched so the next
                 // cleanup cycle retries the deletion automatically.
+                let Some(mut entry) = self.announcement_purgatory.get_mut(&key) else {
+                    continue;
+                };
+                if entry.event.id != event_id
+                    || entry.soft_expired
+                    || entry.expires_at > now
+                    || self.promotion_retries.contains_key(&event_id)
+                {
+                    continue;
+                }
+                let repo_path = entry.repo_path.clone();
                 let repo_gone = if repo_path.exists() {
                     match std::fs::remove_dir_all(&repo_path) {
                         Ok(()) => {
@@ -1202,14 +1636,9 @@ impl Purgatory {
                 };
 
                 if repo_gone {
-                    // Mark soft_expired and extend expiry
-                    if let Some(mut entry) = self
-                        .announcement_purgatory
-                        .get_mut(&(owner, identifier.clone()))
-                    {
-                        entry.soft_expired = true;
-                        entry.expires_at = now + SOFT_EXPIRY_EXTENDED;
-                    }
+                    self.clear_promotion_retry(&event_id);
+                    entry.soft_expired = true;
+                    entry.expires_at = now + SOFT_EXPIRY_EXTENDED;
                     tracing::debug!(
                         owner = %owner,
                         identifier = %identifier,
@@ -1226,7 +1655,10 @@ impl Purgatory {
             let original_len = entries.len();
 
             // Log and collect expired entries before removing
-            for entry in entries.iter().filter(|e| e.expires_at <= now) {
+            for entry in entries.iter().filter(|entry| {
+                entry.expires_at <= now
+                    && !self.promotion_retries.contains_key(&entry.event.id)
+            }) {
                 let npub = entry.author.to_bech32().unwrap_or_else(|_| entry.author.to_hex());
                 let event_id_short = &entry.event.id.to_hex()[..12];
                 let source_str = if entry.source.is_direct() { "direct" } else { "sync" };
@@ -1254,32 +1686,51 @@ impl Purgatory {
                 }
 
                 self.mark_expired(entry.event.id);
+                self.clear_promotion_retry(&entry.event.id);
             }
 
             // Remove expired entries
-            entries.retain(|entry| entry.expires_at > now);
+            entries.retain(|entry| {
+                entry.expires_at > now
+                    || self.promotion_retries.contains_key(&entry.event.id)
+            });
             state_removed += original_len - entries.len();
             !entries.is_empty()
         });
 
         // Remove expired PR events and mark them as expired
-        let expired_prs: Vec<_> = self
+        let expired_prs: Vec<String> = self
             .pr_events
             .iter()
-            .filter(|entry| entry.value().expires_at <= now)
-            .map(|entry| {
-                let pr_entry = entry.value();
-                let event_id_str = entry.key().clone();
-                let event_opt = pr_entry.event.clone();
-                let commit = pr_entry.commit.clone();
-                let source = pr_entry.source;
-                let prs_scope = pr_entry.prs_scope.clone();
-                (event_id_str, event_opt, commit, source, prs_scope)
+            .filter(|entry| {
+                entry.value().expires_at <= now
+                    && !self.pr_placeholder_claims.contains_key(entry.key())
+                    && entry
+                        .value()
+                        .event
+                        .as_ref()
+                        .is_none_or(|event| !self.promotion_retries.contains_key(&event.id))
             })
+            .map(|entry| entry.key().clone())
             .collect();
 
-        let pr_removed = expired_prs.len();
-        for (event_id_str, event_opt, commit, source, prs_scope) in expired_prs {
+        let mut pr_removed = 0;
+        for event_id_str in expired_prs {
+            let Some((_, claimed)) = self.pr_events.remove_if(&event_id_str, |_, entry| {
+                entry.expires_at <= now
+                    && !self.pr_placeholder_claims.contains_key(&event_id_str)
+                    && entry
+                        .event
+                        .as_ref()
+                        .is_none_or(|event| !self.promotion_retries.contains_key(&event.id))
+            }) else {
+                continue;
+            };
+            let event_opt = claimed.event.clone();
+            let commit = claimed.commit.clone();
+            let source = claimed.source;
+            let prs_scope = claimed.prs_scope.clone();
+            let mut cleanup_succeeded = true;
             // Log structured entry for PR events (not placeholders)
             if let Some(ref event) = event_opt {
                 let npub = event
@@ -1351,8 +1802,6 @@ impl Purgatory {
                         );
                     }
                 }
-
-                self.mark_expired(event.id);
             } else {
                 // Placeholder (git data arrived first, but PR event never came)
                 // Placeholders are always Direct source (from git push)
@@ -1386,7 +1835,10 @@ impl Purgatory {
                         crate::grasp06::receive::path_state(&ctx.repo_init_locks, &repo_path);
                     let _guard = state.mu.lock().expect("prs path mutex poisoned");
                     let ref_name = format!("refs/nostr/{}", event_id_str);
-                    if let Err(e) = crate::git::delete_ref(&repo_path, &ref_name) {
+                    if state.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                        cleanup_succeeded = false;
+                    } else if let Err(e) = crate::git::delete_ref(&repo_path, &ref_name) {
+                        cleanup_succeeded = false;
                         tracing::warn!(
                             repo = %repo_path.display(),
                             ref_name = %ref_name,
@@ -1415,7 +1867,14 @@ impl Purgatory {
                 }
             }
 
-            self.pr_events.remove(&event_id_str);
+            if cleanup_succeeded {
+                if let Some(event) = event_opt {
+                    self.mark_expired(event.id);
+                }
+                pr_removed += 1;
+            } else {
+                self.pr_events.entry(event_id_str).or_insert(claimed);
+            }
         }
 
         (announcement_removed, state_removed, pr_removed)
@@ -1513,10 +1972,17 @@ impl Purgatory {
     /// }
     /// ```
     pub fn get_all_identifiers(&self) -> Vec<String> {
-        self.state_events
+        let mut identifiers: HashSet<String> = self
+            .state_events
             .iter()
             .map(|entry| entry.key().clone())
-            .collect()
+            .collect();
+        identifiers.extend(
+            self.promotion_retries
+                .iter()
+                .map(|entry| entry.value().identifier.clone()),
+        );
+        identifiers.into_iter().collect()
     }
 
     /// Save purgatory state to disk.
@@ -1635,6 +2101,17 @@ impl Purgatory {
             expired_events.insert(event_id, expired_at_system);
         }
 
+        let promotion_retry_snapshot: Vec<(EventId, PromotionRetry)> = self
+            .promotion_retries
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        let promotion_retries = promotion_retry_snapshot
+            .into_iter()
+            .filter(|(event_id, retry)| retry.repo_path.exists() && self.contains_event(event_id))
+            .map(|(event_id, retry)| (event_id.to_hex(), retry))
+            .collect();
+
         // Create state structure
         let state = PurgatoryState {
             version: 1,
@@ -1643,6 +2120,7 @@ impl Purgatory {
             state_events,
             pr_events,
             expired_events,
+            promotion_retries,
         };
 
         // Serialize to JSON and write to file
@@ -1655,6 +2133,7 @@ impl Purgatory {
             state_events = state.state_events.len(),
             pr_events = state.pr_events.len(),
             expired_events = state.expired_events.len(),
+            promotion_retries = state.promotion_retries.len(),
             "Saved purgatory state to disk"
         );
 
@@ -1806,12 +2285,22 @@ impl Purgatory {
             }
         }
 
+        for (event_id_hex, retry) in state.promotion_retries {
+            if let Ok(event_id) = EventId::from_hex(&event_id_hex) {
+                if retry.repo_path.exists() && self.contains_event(&event_id) {
+                    self.promotion_retries.insert(event_id, retry);
+                    self.extend_event_for_retry(&event_id);
+                }
+            }
+        }
+
         tracing::info!(
             path = %path.display(),
             announcements = self.announcement_purgatory.len(),
             state_events = self.state_events.len(),
             pr_events = self.pr_events.len(),
             expired_events = self.expired_events.len(),
+            promotion_retries = self.promotion_retries.len(),
             saved_at = ?state.saved_at,
             "Restored purgatory state from disk"
         );
@@ -1955,6 +2444,90 @@ mod tests {
     }
 
     #[test]
+    fn announcement_is_pending_and_stale_promotion_cannot_remove_replacement() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_path = temp_dir.path().join("announcement-only.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let purgatory = Purgatory::new(temp_dir.path());
+        let keys = Keys::generate();
+        let owner = keys.public_key();
+        let identifier = "announcement-only";
+        let first = EventBuilder::new(Kind::GitRepoAnnouncement, "first")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys)
+            .unwrap();
+        let replacement = EventBuilder::new(Kind::GitRepoAnnouncement, "replacement")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys)
+            .unwrap();
+
+        purgatory.add_announcement(
+            first.clone(),
+            identifier.to_string(),
+            owner,
+            repo_path.clone(),
+            HashSet::new(),
+        );
+        assert!(
+            !purgatory.has_pending_events(identifier),
+            "an announcement alone may be intentionally waiting after deletion"
+        );
+        purgatory.enqueue_promotion_retry(first.id, identifier, &repo_path);
+        assert!(purgatory.has_pending_events(identifier));
+
+        purgatory.add_announcement(
+            replacement.clone(),
+            identifier.to_string(),
+            owner,
+            repo_path,
+            HashSet::new(),
+        );
+        assert!(!purgatory.has_promotion_retry(identifier));
+
+        assert!(!purgatory.remove_announcement_event(&owner, identifier, &first.id));
+        assert_eq!(
+            purgatory
+                .find_announcement(&owner, identifier)
+                .map(|entry| entry.event.id),
+            Some(replacement.id)
+        );
+        assert!(purgatory.remove_announcement_event(&owner, identifier, &replacement.id));
+        assert!(!purgatory.has_pending_events(identifier));
+    }
+
+    #[test]
+    fn exact_state_and_pr_removal_report_ownership() {
+        let purgatory = Purgatory::new(PathBuf::new());
+        let keys = Keys::generate();
+        let state = EventBuilder::new(Kind::RepoState, "state")
+            .tags([Tag::identifier("exact-removal")])
+            .finalize(&keys)
+            .unwrap();
+        let pr = EventBuilder::new(Kind::GitPatch, "pr")
+            .finalize(&keys)
+            .unwrap();
+
+        purgatory.add_state(
+            state.clone(),
+            "exact-removal".to_string(),
+            keys.public_key(),
+            false,
+        );
+        purgatory.add_pr(pr.clone(), pr.id.to_hex(), "a".repeat(40), false);
+
+        assert!(purgatory.remove_state_event("exact-removal", &state.id));
+        assert!(!purgatory.remove_state_event("exact-removal", &state.id));
+
+        let other = EventBuilder::new(Kind::GitPatch, "other")
+            .finalize(&keys)
+            .unwrap();
+        assert!(!purgatory.remove_pr_event(&pr.id.to_hex(), &other.id));
+        assert!(purgatory.find_pr(&pr.id.to_hex()).is_some());
+        assert!(purgatory.remove_pr_event(&pr.id.to_hex(), &pr.id));
+        assert!(purgatory.find_pr(&pr.id.to_hex()).is_none());
+    }
+
+    #[test]
     fn test_remove_from_sync_queue() {
         let purgatory = Purgatory::new(PathBuf::new());
 
@@ -1994,6 +2567,147 @@ mod tests {
             entry.next_attempt <= expected_max,
             "Immediate delay should be ~500ms"
         );
+    }
+
+    #[test]
+    fn exact_promotion_retries_survive_restart_and_clear_independently() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state_file = temp_dir.path().join("purgatory-state.json");
+        let identifier = "shared-retry-identifier";
+        let keys_a = Keys::generate();
+        let keys_b = Keys::generate();
+        let event_a = EventBuilder::new(Kind::GitRepoAnnouncement, "a")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys_a)
+            .unwrap();
+        let event_b = EventBuilder::new(Kind::GitRepoAnnouncement, "b")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys_b)
+            .unwrap();
+        let repo_a = temp_dir.path().join("a.git");
+        let repo_b = temp_dir.path().join("b.git");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let purgatory = Purgatory::new(temp_dir.path());
+        purgatory.add_announcement(
+            event_a.clone(),
+            identifier.to_string(),
+            keys_a.public_key(),
+            repo_a.clone(),
+            HashSet::new(),
+        );
+        purgatory.add_announcement(
+            event_b.clone(),
+            identifier.to_string(),
+            keys_b.public_key(),
+            repo_b.clone(),
+            HashSet::new(),
+        );
+        purgatory.enqueue_promotion_retry(event_a.id, identifier, &repo_a);
+        purgatory.enqueue_promotion_retry(event_b.id, identifier, &repo_b);
+        purgatory.save_to_disk(&state_file).unwrap();
+
+        let restored = Purgatory::new(temp_dir.path());
+        restored.restore_from_disk(&state_file).unwrap();
+        assert!(restored.has_promotion_retry(identifier));
+        assert!(restored
+            .get_all_identifiers()
+            .contains(&identifier.to_string()));
+        let retry_repos = restored.promotion_retry_repos(identifier);
+        assert!(retry_repos.contains(&repo_a));
+        assert!(retry_repos.contains(&repo_b));
+
+        assert!(restored.remove_announcement_event(&keys_a.public_key(), identifier, &event_a.id));
+        assert!(restored.has_promotion_retry(identifier));
+        assert_eq!(restored.promotion_retry_repos(identifier), vec![repo_b]);
+
+        assert!(restored.remove_announcement_event(&keys_b.public_key(), identifier, &event_b.id));
+        assert!(!restored.has_promotion_retry(identifier));
+    }
+
+    #[test]
+    fn promotion_retry_prevents_normal_announcement_expiry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_path = temp_dir.path().join("retry.git");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let keys = Keys::generate();
+        let identifier = "retry-does-not-expire";
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys)
+            .unwrap();
+        let purgatory = Purgatory::new(temp_dir.path());
+        purgatory.add_announcement(
+            event.clone(),
+            identifier.to_string(),
+            keys.public_key(),
+            repo_path.clone(),
+            HashSet::new(),
+        );
+        purgatory.enqueue_promotion_retry(event.id, identifier, &repo_path);
+        purgatory
+            .announcement_purgatory
+            .get_mut(&(keys.public_key(), identifier.to_string()))
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+
+        assert_eq!(purgatory.cleanup().0, 0);
+        assert!(repo_path.exists());
+        assert!(purgatory
+            .find_announcement(&keys.public_key(), identifier)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_tracked_git_operations() {
+        let purgatory = Purgatory::new(PathBuf::new());
+        let guard = purgatory.track_git_operation().unwrap();
+        let waiter = {
+            let purgatory = purgatory.clone();
+            tokio::spawn(async move { purgatory.finish_git_operations().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(guard);
+        waiter.await.unwrap();
+        assert!(purgatory.track_git_operation().is_none());
+    }
+
+    #[test]
+    fn pr_placeholder_claim_exposes_event_and_restores_on_drop() {
+        let purgatory = Purgatory::new(PathBuf::new());
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::GitPullRequest, "claimed PR")
+            .finalize(&keys)
+            .unwrap();
+        let event_id = event.id.to_hex();
+        let commit = "a".repeat(40);
+        purgatory.add_pr_placeholder(event_id.clone(), commit.clone());
+
+        let claim = purgatory
+            .claim_pr_placeholder(&event_id, &commit, None, &event)
+            .expect("claim exact placeholder");
+        assert_eq!(
+            purgatory.find_pr(&event_id).and_then(|entry| entry.event),
+            Some(event.clone())
+        );
+        assert_eq!(
+            purgatory.events_for_author(&event.pubkey),
+            vec![event.clone()]
+        );
+
+        drop(claim);
+        assert_eq!(
+            purgatory.find_pr_placeholder(&event_id),
+            Some(commit.clone())
+        );
+
+        let claim = purgatory
+            .claim_pr_placeholder(&event_id, &commit, None, &event)
+            .expect("reclaim exact placeholder");
+        assert!(claim.complete());
+        assert!(purgatory.find_pr(&event_id).is_none());
     }
 }
 

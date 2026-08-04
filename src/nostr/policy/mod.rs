@@ -17,7 +17,7 @@ pub(crate) use result::{
 };
 
 pub use announcement::{AnnouncementPolicy, AnnouncementResult};
-pub use pr_event::PrEventPolicy;
+pub use pr_event::{PrEventPolicy, PrGitDataStatus};
 pub use related::{ReferenceResult, RelatedEventPolicy};
 pub use state::{StatePolicy, StateResult};
 

@@ -251,6 +251,26 @@ pub fn delete_ref(repo_path: &Path, ref_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete a ref only when it still points to the expected object.
+pub fn delete_ref_if_matches(
+    repo_path: &Path,
+    ref_name: &str,
+    expected_commit: &str,
+) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["update-ref", "-d", ref_name, expected_commit])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|e| format!("Failed to execute conditional git update-ref: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "conditional git update-ref -d failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Update a git ref to point to a specific commit
 ///
 /// # Arguments

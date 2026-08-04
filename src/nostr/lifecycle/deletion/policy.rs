@@ -399,6 +399,24 @@ pub(super) fn identifier_from_event(event: &Event) -> Option<String> {
     })
 }
 
+pub(super) fn repository_identifiers_from_event(event: &Event) -> Vec<String> {
+    let mut identifiers = std::collections::BTreeSet::new();
+    if let Some(identifier) = identifier_from_event(event) {
+        identifiers.insert(identifier);
+    }
+    for tag in event.tags.iter() {
+        let values = tag.as_slice();
+        if values.len() < 2 || values[0] != "a" {
+            continue;
+        }
+        let parts: Vec<&str> = values[1].splitn(3, ':').collect();
+        if parts.len() == 3 && parts[0] == "30617" {
+            identifiers.insert(parts[2].to_string());
+        }
+    }
+    identifiers.into_iter().collect()
+}
+
 pub(super) fn owner_directory_component(pubkey: &PublicKey) -> String {
     pubkey.to_bech32().unwrap_or_else(|_| pubkey.to_hex())
 }
@@ -545,6 +563,48 @@ mod tests {
             1,
             "accepted deletion must persist a lifecycle-backed tombstone"
         );
+    }
+
+    #[tokio::test]
+    async fn exact_deletion_discovers_and_removes_claimed_pr_placeholder() {
+        let ctx = make_context();
+        let keys = Keys::generate();
+        let identifier = "claimed-pr-deletion";
+        let commit = "a".repeat(40);
+        let coordinate = format!("30617:{}:{identifier}", keys.public_key().to_hex());
+        let pr = EventBuilder::new(Kind::GitPullRequest, "claimed PR")
+            .tags(vec![
+                Tag::custom("a", vec![coordinate]),
+                Tag::custom("c", vec![commit.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let event_id = pr.id.to_hex();
+        ctx.purgatory
+            .add_pr_placeholder(event_id.clone(), commit.clone());
+        let claim = ctx
+            .purgatory
+            .claim_pr_placeholder(&event_id, &commit, None, &pr)
+            .expect("claim PR placeholder");
+        let deletion = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(vec![Tag::event(pr.id)])
+            .finalize(&keys)
+            .unwrap();
+        let policy = DeletionPolicy::new(ctx.clone());
+
+        assert_eq!(
+            policy.deletion_recovery_scopes(&deletion).await,
+            vec![crate::nostr::lifecycle::RecoveryScope {
+                owner_pubkey_hex: keys.public_key().to_hex(),
+                identifier: identifier.to_string(),
+            }]
+        );
+        assert!(matches!(
+            policy.handle(&deletion).await,
+            WritePolicyResult::Accept
+        ));
+        assert!(ctx.purgatory.find_pr(&event_id).is_none());
+        assert!(!claim.complete());
     }
 
     #[tokio::test]

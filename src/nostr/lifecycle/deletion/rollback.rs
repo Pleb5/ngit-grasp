@@ -4,7 +4,7 @@ use nostr_sdk::prelude::{
     Alphabet, Event, EventId, Filter, Kind, PublicKey, SingleLetterTag, Timestamp,
 };
 
-use super::policy::{identifier_from_event, DeletionPolicy};
+use super::policy::{identifier_from_event, repository_identifiers_from_event, DeletionPolicy};
 use crate::git;
 use crate::git::authorization::{
     collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
@@ -137,9 +137,39 @@ impl DeletionPolicy {
         }
 
         for id in Self::e_tag_ids(event) {
+            // Read purgatory before Main. Promotion moves events in that
+            // direction, so this ordering observes at least one side of the
+            // handoff instead of reading Main before save and purgatory after
+            // removal.
+            if let Some(target) = self.ctx.purgatory.find_announcement_by_event_id(&id) {
+                if target.owner == event.pubkey {
+                    scopes.insert(RecoveryScope {
+                        owner_pubkey_hex: target.owner.to_hex(),
+                        identifier: target.identifier,
+                    });
+                }
+            }
+            if let Some(target) = self.ctx.purgatory.find_state_by_event_id(&id) {
+                if target.author == event.pubkey {
+                    scopes.insert(RecoveryScope {
+                        owner_pubkey_hex: target.author.to_hex(),
+                        identifier: target.identifier,
+                    });
+                }
+            }
+            if let Some(target) = self.ctx.purgatory.find_pr(&id.to_hex()) {
+                if let Some(target) = target.event.filter(|target| target.pubkey == event.pubkey) {
+                    for identifier in repository_identifiers_from_event(&target) {
+                        scopes.insert(RecoveryScope {
+                            owner_pubkey_hex: target.pubkey.to_hex(),
+                            identifier,
+                        });
+                    }
+                }
+            }
             if let Ok(Some(target)) = self.ctx.database.event_by_id(&id).await {
                 if target.pubkey == event.pubkey {
-                    if let Some(identifier) = identifier_from_event(&target) {
+                    for identifier in repository_identifiers_from_event(&target) {
                         scopes.insert(RecoveryScope {
                             owner_pubkey_hex: target.pubkey.to_hex(),
                             identifier,

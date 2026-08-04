@@ -362,8 +362,19 @@ pub async fn sync_identifier_from_url<C: SyncContext + ?Sized>(
     if needed_oids.is_empty() {
         debug!(
             identifier = %identifier,
-            "No OIDs needed - nothing to fetch"
+            "No OIDs needed - retrying promotion with local Git data"
         );
+        let empty_oids = HashSet::new();
+        if let Err(e) = ctx
+            .process_newly_available_git_data(&target_repo, &empty_oids)
+            .await
+        {
+            debug!(
+                identifier = %identifier,
+                error = %e,
+                "Failed to retry promotion with local Git data"
+            );
+        }
         return 0;
     }
 
@@ -452,6 +463,51 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
         "Starting sync for identifier"
     );
 
+    // Persistence can fail after all required Git objects are already local.
+    // Retry promotion before selecting a remote URL so those events do not
+    // remain stuck until another push happens.
+    if ctx.has_pending_events(identifier) {
+        let empty_oids = HashSet::new();
+        for retry_repo in ctx.promotion_retry_repos(identifier) {
+            if let Err(e) = ctx
+                .process_newly_available_git_data(&retry_repo, &empty_oids)
+                .await
+            {
+                debug!(
+                    identifier = %identifier,
+                    repo_path = %retry_repo.display(),
+                    error = %e,
+                    "Failed to retry exact pending promotion with local Git data"
+                );
+            }
+        }
+
+        if !ctx.has_pending_events(identifier) {
+            debug!(identifier = %identifier, "Exact pending promotions completed locally");
+            return true;
+        }
+
+        if let Ok(repo_data) = ctx.fetch_repository_data_with_purgatory(identifier).await {
+            if let Some(target_repo) = ctx.find_target_repo(&repo_data) {
+                if let Err(e) = ctx
+                    .process_newly_available_git_data(&target_repo, &empty_oids)
+                    .await
+                {
+                    debug!(
+                        identifier = %identifier,
+                        error = %e,
+                        "Failed to retry pending promotion with local Git data"
+                    );
+                }
+            }
+        }
+
+        if !ctx.has_pending_events(identifier) {
+            debug!(identifier = %identifier, "Pending promotion completed locally");
+            return true;
+        }
+    }
+
     // Try all non-throttled, non-naughty URLs
     loop {
         match sync_identifier_next_url(
@@ -488,9 +544,9 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
                 if needed_oids.is_empty() {
                     debug!(
                         identifier = %identifier,
-                        "Sync complete - all OIDs available"
+                        "All OIDs are available but events remain pending promotion"
                     );
-                    return true;
+                    return false;
                 }
 
                 // Continue trying more URLs
@@ -520,9 +576,9 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
     if needed_oids.is_empty() {
         debug!(
             identifier = %identifier,
-            "Sync complete after exhausting URLs - all OIDs available"
+            "All OIDs are available but events remain pending promotion"
         );
-        return true;
+        return false;
     }
 
     // Enqueue with any throttled domains that have untried URLs
@@ -874,6 +930,37 @@ mod tests {
     // =========================================================================
     // Phase 6: sync_identifier tests
     // =========================================================================
+
+    #[tokio::test]
+    async fn sync_identifier_retries_promotion_when_all_git_data_is_local() {
+        let mock = MockSyncContext::new()
+            .with_needed_oids(&[])
+            .with_pending_events(true);
+        let throttle_manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty_list = NaughtyListTracker::with_defaults();
+
+        let complete = sync_identifier(&mock, "test-repo", &throttle_manager, &naughty_list).await;
+
+        assert!(complete);
+        assert_eq!(mock.process_call_count(), 1);
+        assert!(mock.fetch_log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_identifier_keeps_failed_local_promotion_queued() {
+        let mock = MockSyncContext::new()
+            .with_needed_oids(&[])
+            .with_pending_events(true)
+            .with_successful_local_promotion(false);
+        let throttle_manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty_list = NaughtyListTracker::with_defaults();
+
+        let complete = sync_identifier(&mock, "test-repo", &throttle_manager, &naughty_list).await;
+
+        assert!(!complete);
+        assert_eq!(mock.process_call_count(), 1);
+        assert!(mock.has_pending_events("test-repo"));
+    }
 
     #[tokio::test]
     async fn sync_identifier_tries_multiple_urls_until_complete() {

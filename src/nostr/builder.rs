@@ -98,12 +98,13 @@ impl Nip34WritePolicy {
         );
 
         let ctx = PolicyContext::new(domain, database, git_data_path, purgatory, config.clone());
+        let deletion = DeletionService::new(deletion_ctx);
         Self {
             announcement_policy: AnnouncementPolicy::new(ctx.clone(), config.clone()),
             state_policy: StatePolicy::new(ctx.clone()),
-            pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks),
+            pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks, deletion.clone()),
             related_event_policy: RelatedEventPolicy::new(ctx.clone()),
-            deletion: DeletionService::new(deletion_ctx),
+            deletion,
             rejected_events_index: Arc::new(RwLock::new(None)),
             ctx,
         }
@@ -539,7 +540,7 @@ impl Nip34WritePolicy {
 
         // Check if git data exists (delete any incorrect commits at refs/nostr/<event-id>, copies correct data to relivant repositories)
         match self.pr_event_policy.git_data_check(event).await {
-            Ok(false) => {
+            Ok(crate::nostr::policy::PrGitDataStatus::Missing) => {
                 // Only reject expired events if they're from sync (not user-submitted)
                 // User-submitted events should be allowed to retry in case git data became available
                 if is_synced && self.ctx.purgatory.is_expired(&event.id) {
@@ -583,10 +584,13 @@ impl Nip34WritePolicy {
                     commit
                 ))
             }
-            Ok(true) => {
+            Ok(crate::nostr::policy::PrGitDataStatus::Ready) => {
                 // Git data exists - proceed with normal validation
                 tracing::debug!("Git data exists for PR event {}", event_id_str);
                 WritePolicyResult::Accept
+            }
+            Ok(crate::nostr::policy::PrGitDataStatus::Persisted) => {
+                duplicate("saved while finalizing PR placeholder")
             }
             Err(e) => {
                 // Error checking git data - reject event
@@ -799,6 +803,10 @@ impl WritePolicy for Nip34WritePolicy {
         addr: &'a SocketAddr,
     ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
+            let Some(_operation_guard) = self.purgatory().track_git_operation() else {
+                return reject_error("server is shutting down");
+            };
+
             // Check event blacklist FIRST - it overrides everything
             if let Some(reason) = self.check_event_blacklist(event) {
                 tracing::debug!(
