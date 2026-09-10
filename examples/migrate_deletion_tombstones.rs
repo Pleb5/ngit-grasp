@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nostr_database::NostrDatabase;
 use nostr_lmdb::NostrLmdb;
-use nostr_relay_builder::prelude::{Event, EventId, Filter, Kind, NostrDatabase};
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind};
 
 #[derive(Debug, Parser)]
 #[command(about = "Backfill pre-1.2 NIP-09 requests into the tombstone database")]
@@ -112,8 +113,7 @@ fn has_actionable_target(event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::event::FinalizeEvent;
-    use nostr_relay_builder::prelude::{EventBuilder, Keys, Tag};
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
 
     #[test]
     fn accepts_event_ids_and_author_owned_coordinates() {

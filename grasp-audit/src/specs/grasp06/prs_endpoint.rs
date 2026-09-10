@@ -5,6 +5,7 @@
 //! Each test here maps 1:1 to a MUST in the spec, or to an audit-derived
 //! invariant that follows directly from NIP-11 discovery semantics.
 
+use crate::git_command;
 use crate::specs::grasp06::fixtures::advertises_grasp;
 use crate::specs::grasp06::SpecRef;
 use crate::{
@@ -13,7 +14,6 @@ use crate::{
 use nostr_sdk::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 pub struct PrsEndpointTests;
@@ -102,7 +102,7 @@ impl PrsEndpointTests {
     /// accepted `refs/nostr/<event-id>` MUST respond as if serving an empty
     /// bare repository.
     ///
-    /// Spec: 06.md line 13 — "MUST respond to upload-pack requests for any
+    /// Spec: 06.md line 11 — "MUST respond to upload-pack requests for any
     /// well-formed path as if serving an empty bare repository until at least
     /// one `refs/nostr/<event-id>` has been accepted for that path."
     ///
@@ -164,9 +164,8 @@ impl PrsEndpointTests {
                 let _ = fs::remove_dir_all(&clone_path);
             };
 
-            let clone_output = Command::new("git")
+            let clone_output = git_command()
                 .args(["clone", &clone_url, clone_path.to_str().unwrap()])
-                .env("GIT_TERMINAL_PROMPT", "0")
                 .output();
 
             let clone_output = match clone_output {
@@ -186,7 +185,7 @@ impl PrsEndpointTests {
             // 4. Verify the cloned repo has zero refs. `for-each-ref` lists
             //    every ref one-per-line; empty stdout means no refs at all,
             //    which is the spec's "empty bare repository" invariant.
-            let refs_output = Command::new("git")
+            let refs_output = git_command()
                 .args(["-C", clone_path.to_str().unwrap(), "for-each-ref"])
                 .output();
 
@@ -226,7 +225,7 @@ impl PrsEndpointTests {
     /// Test: a `git push` of `refs/nostr/<event-id>` to a fresh
     /// `/prs/<npub>/<id>.git` path MUST succeed.
     ///
-    /// Spec: 06.md line 15 — "MUST accept pushes to `refs/nostr/<event-id>`."
+    /// Spec: 06.md line 13 — "MUST accept pushes to `refs/nostr/<event-id>`."
     ///
     /// Setup is intentionally minimal:
     /// - Fresh contributor keys → `<npub>` for the URL.
@@ -298,7 +297,7 @@ impl PrsEndpointTests {
     /// Test: pushes to ref namespaces other than `refs/nostr/<64-hex-event-id>`
     /// MUST be rejected.
     ///
-    /// Spec: 06.md line 15 — "MUST reject pushes to any other ref namespace."
+    /// Spec: 06.md line 13 — "MUST reject pushes to any other ref namespace."
     /// Implementation plan Phase 4 clarifies that the validator requires
     /// `refs/nostr/<64-hex>`, so non-hex values under `refs/nostr/*` are also
     /// "other ref namespace" for the purposes of this contract.
@@ -311,7 +310,7 @@ impl PrsEndpointTests {
     ///
     /// ## Why a "not found" stderr is treated as a test failure
     ///
-    /// Spec line 13 requires that any well-formed `/prs/<npub>/<id>.git` path
+    /// Spec line 11 requires that any well-formed `/prs/<npub>/<id>.git` path
     /// respond as an empty bare repo (i.e. the endpoint must be reachable).
     /// If a push gets a 404, the endpoint doesn't exist — the rejection is
     /// trivial and tells us nothing about the ref-name validator. To stay
@@ -520,9 +519,8 @@ impl PushValidationTests {
             //    empty stdout means the ref was deleted (or never written).
             //    A failed ls-remote (404 / connection error) is a setup
             //    failure — the /prs/ endpoint must be reachable.
-            let ls_out = Command::new("git")
+            let ls_out = git_command()
                 .args(["ls-remote", &prs_url, &refname])
-                .env("GIT_TERMINAL_PROMPT", "0")
                 .output()
                 .map_err(|e| format!("Failed to execute git ls-remote {}: {}", prs_url, e))?;
 
@@ -670,10 +668,9 @@ impl Drop for LocalWorkspace2 {
 /// Run a `git` command in `cwd` and require success. Returns the stderr text
 /// on failure so the caller's error message contains the actual git output.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(args)
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|e| format!("Failed to execute git {:?}: {}", args, e))?;
     if !output.status.success() {
@@ -687,10 +684,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
 /// about the exit code — the caller decides whether success or failure is
 /// the spec-correct outcome.
 fn git_push(cwd: &Path, url: &str, refname: &str) -> std::io::Result<std::process::Output> {
-    Command::new("git")
+    git_command()
         .args(["push", url, &format!("HEAD:{}", refname)])
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
 }
 
@@ -715,7 +711,7 @@ fn check_push_rejected_not_404(cwd: &Path, url: &str, refname: &str) -> Result<(
     if out.status.success() {
         return Err(format!(
             "Expected push to {} (ref={}) to be REJECTED, but it succeeded: relay accepted \
-             a ref outside `refs/nostr/<event-id>` which violates GRASP-06 06.md line 15",
+             a ref outside `refs/nostr/<event-id>` which violates GRASP-06 06.md line 13",
             url, refname
         ));
     }
@@ -727,8 +723,8 @@ fn check_push_rejected_not_404(cwd: &Path, url: &str, refname: &str) -> Result<(
     if lower.contains("not found") || lower.contains("404") {
         return Err(format!(
             "Push to {} (ref={}) failed with a 404 — the /prs/ endpoint is not implemented. \
-             GRASP-06 06.md line 13 requires the endpoint to be reachable as an empty bare \
-             repo, so this test cannot meaningfully assert the line 15 rejection contract. \
+             GRASP-06 06.md line 11 requires the endpoint to be reachable as an empty bare \
+             repo, so this test cannot meaningfully assert the line 13 rejection contract. \
              stderr was: {}",
             url,
             refname,

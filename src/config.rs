@@ -3,8 +3,19 @@ use clap::{Parser, ValueEnum};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const RELAY_OWNER_NSEC_ENV: &str = "NGIT_RELAY_OWNER_NSEC";
+const RELAY_OWNER_NSEC_CREDENTIAL: &str = "relay_owner_nsec";
+const DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS: u64 = 30 * 24 * 60 * 60;
+const DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS: u64 =
+    180 * 24 * 60 * 60;
+// Retention months are fixed 30-day periods, avoiding calendar-month ambiguity.
+const DEFAULT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS: u64 = 270 * 24 * 60 * 60;
+const DEFAULT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS: u64 =
+    90 * 24 * 60 * 60;
 
 /// Whitelist entry for repository/archive filtering
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -309,17 +320,16 @@ pub struct Config {
     #[arg(long, env = "NGIT_DOMAIN")]
     pub domain: String,
 
-    /// Relay operator's nsec (private key) for signing and authentication
+    /// Relay operator's nsec (private key) for signing and authentication.
     ///
     /// Used for:
     /// - NIP-11 relay information document (pubkey field derived from this nsec)
     /// - NIP-42 authentication when syncing from other relays
     /// - Future: signing events, WoT-based rate limiting of syncing relays
     ///
-    /// If not provided via CLI/env, will be loaded from/saved to `.relay-owner.nsec` file
-    /// in the current directory. If the file doesn't exist, a new key will be generated
-    /// and saved automatically.
-    #[arg(long, env = "NGIT_RELAY_OWNER_NSEC")]
+    /// Loaded from the `relay_owner_nsec` systemd credential,
+    /// `NGIT_RELAY_OWNER_NSEC`, or `.relay-owner.nsec`; never accepted on argv.
+    #[arg(skip)]
     pub relay_owner_nsec: Option<String>,
 
     /// Relay name for NIP-11 information document (defaults to "${domain} grasp relay")
@@ -403,6 +413,25 @@ pub struct Config {
     #[arg(long, env = "NGIT_SYNC_DISABLE_NEGENTROPY", default_value_t = false)]
     pub sync_disable_negentropy: bool,
 
+    /// Allow event-directed sync targets that are not globally reachable (default: false)
+    ///
+    /// Repository announcements and PR events are untrusted; by default their
+    /// relay and clone URLs may only point at globally reachable hosts.
+    /// Loopback, private, link-local and other special-purpose addresses,
+    /// local hostnames, and hosts resolving to such addresses are rejected
+    /// before any outbound connection or git fetch (SSRF protection).
+    ///
+    /// Setting this to true disables the reachability checks. Intended only
+    /// for integration tests and closed development networks; production
+    /// relays must leave it false. The operator-configured bootstrap relay is
+    /// always allowed regardless of this setting.
+    #[arg(
+        long,
+        env = "NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS",
+        default_value_t = false
+    )]
+    pub sync_allow_non_global_targets: bool,
+
     /// Hot cache duration in seconds for rejected announcements (default: 120 = 2 minutes)
     /// Stores full event objects for immediate re-processing when dependencies resolve.
     /// Too short (<30s): Miss events from slow relays
@@ -444,6 +473,41 @@ pub struct Config {
         default_value_t = crate::nostr::lifecycle::DEFAULT_CLEANUP_INTERVAL.as_secs()
     )]
     pub holding_cleanup_interval_secs: u64,
+
+    // Retention is expressed in seconds for configuration consistency and short
+    // tests. Production deployments are expected to use periods of at least one
+    // day, comfortably exceeding worst-case deletion/archive processing time.
+    /// How long an unused deletion or vanish request remains served after relay-observed first_seen_at.
+    #[arg(
+        long = "deletion-request-retention-unused-served-secs",
+        env = "NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS",
+        default_value_t = DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS
+    )]
+    pub deletion_request_retention_unused_served_secs: u64,
+
+    /// Additional time an unused deletion or vanish request remains unserved but eligible to gate.
+    #[arg(
+        long = "deletion-request-retention-unused-unserved-gating-additional-secs",
+        env = "NGIT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS",
+        default_value_t = DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS
+    )]
+    pub deletion_request_retention_unused_unserved_gating_additional_secs: u64,
+
+    /// Normal-mode time a used deletion or vanish request remains served after last_used_at.
+    #[arg(
+        long = "deletion-request-retention-used-served-after-last-used-secs",
+        env = "NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS",
+        default_value_t = DEFAULT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS
+    )]
+    pub deletion_request_retention_used_served_after_last_used_secs: u64,
+
+    /// Additional normal-mode time a used request remains unserved but continues gating after serving ends.
+    #[arg(
+        long = "deletion-request-retention-used-unserved-gating-additional-secs",
+        env = "NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS",
+        default_value_t = DEFAULT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS
+    )]
+    pub deletion_request_retention_used_unserved_gating_additional_secs: u64,
 
     /// Enable GRASP-05 archive mode: accept all announcements regardless of listing (WARNING: storage risk)
     #[arg(long, env = "NGIT_ARCHIVE_ALL", default_value_t = false)]
@@ -502,19 +566,20 @@ pub struct Config {
     #[arg(long, env = "NGIT_EVENT_BLACKLIST", default_value = "")]
     pub event_blacklist: String,
 
-    /// Deletion request disrespector: ignore NIP-09 deletion requests (archival mode)
+    /// Deletion request disrespector: ignore NIP-09 and NIP-62 requests (archival mode)
     ///
-    /// When `true`, the relay stores incoming NIP-09 (kind 5) deletion requests but
-    /// does NOT act on them: targeted events remain fully accessible. This makes the
-    /// relay an archival server, preventing "left-pad" scenarios by ensuring at least
-    /// some relays preserve deleted content.
+    /// When `true`, the relay stores incoming NIP-09 (kind 5) deletion requests and
+    /// NIP-62 request-to-vanish events but does NOT act on them: their targets remain
+    /// fully accessible. This makes the relay an archival server, preventing
+    /// "left-pad" scenarios by ensuring at least some relays preserve deleted content.
     ///
-    /// This setting ONLY affects NIP-09 user-initiated deletions. Policy-driven
-    /// blacklist/whitelist deletion flows still run because they enforce local
-    /// relay serving policy rather than client deletion requests.
+    /// This setting ONLY affects NIP-09 and NIP-62 user-initiated requests.
+    /// Policy-driven blacklist/whitelist deletion flows still run because they
+    /// enforce local relay serving policy rather than client requests.
     ///
-    /// When `true`, NIP-09 (`"deletion"`) is NOT advertised in the NIP-11 supported
-    /// NIPs list so clients can discover that the relay does not honour deletions.
+    /// When `true`, NIP-09 (`"deletion"`) and NIP-62 (`"request to vanish"`) are NOT
+    /// advertised in the NIP-11 supported NIPs list so clients can discover that the
+    /// relay does not honour either request type.
     #[arg(
         long,
         env = "NGIT_DELETION_REQUEST_DISRESPECTOR",
@@ -549,31 +614,127 @@ impl Config {
         // Parse CLI args (clap automatically handles env var fallback)
         let mut config = Self::parse();
 
-        // If relay_owner_nsec not provided, load from file or generate
-        if config.relay_owner_nsec.is_none() {
-            config.relay_owner_nsec = Some(Self::load_or_generate_relay_owner_key()?);
-        } else {
-            // If provided via CLI/env, trim any whitespace (newlines, spaces, etc.)
-            // This handles cases where the value is read from a file with trailing newline
-            config.relay_owner_nsec = config.relay_owner_nsec.map(|s| s.trim().to_string());
-        }
+        config.relay_owner_nsec = Some(Self::load_relay_owner_key()?);
 
         Ok(config)
+    }
+
+    /// Load the relay owner key without ever accepting the secret on argv.
+    ///
+    /// A systemd credential is the most deliberate provision, followed by the
+    /// environment (including `.env` loaded by [`Self::load`]), then the
+    /// persistent `.relay-owner.nsec` file.
+    pub fn load_relay_owner_key() -> Result<String> {
+        let credentials_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        let env_value = std::env::var(RELAY_OWNER_NSEC_ENV).ok();
+        Self::load_relay_owner_key_from_sources(
+            credentials_dir.as_deref(),
+            env_value,
+            Self::load_or_generate_relay_owner_key,
+        )
+    }
+
+    fn load_relay_owner_key_from_sources<F>(
+        credentials_dir: Option<&Path>,
+        env_value: Option<String>,
+        fallback: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> Result<String>,
+    {
+        if let Some(dir) = credentials_dir {
+            if let Some(nsec) = Self::load_relay_owner_key_credential_from_dir(dir)? {
+                Self::validate_relay_owner_nsec(&nsec, "relay_owner_nsec credential")?;
+                tracing::info!(
+                    credential = RELAY_OWNER_NSEC_CREDENTIAL,
+                    "Loaded relay owner key"
+                );
+                return Ok(nsec);
+            }
+        }
+
+        if let Some(nsec) = Self::relay_owner_key_from_env_value(env_value)? {
+            Self::validate_relay_owner_nsec(&nsec, RELAY_OWNER_NSEC_ENV)?;
+            tracing::info!(env = RELAY_OWNER_NSEC_ENV, "Loaded relay owner key");
+            return Ok(nsec);
+        }
+
+        fallback()
+    }
+
+    fn load_relay_owner_key_credential_from_dir(dir: &Path) -> Result<Option<String>> {
+        let key_path = dir.join(RELAY_OWNER_NSEC_CREDENTIAL);
+        if !key_path.exists() {
+            return Ok(None);
+        }
+        if !key_path
+            .metadata()
+            .with_context(|| format!("stat relay owner credential '{}'", key_path.display()))?
+            .is_file()
+        {
+            return Err(anyhow!(
+                "Relay owner credential '{}' is not a regular file",
+                key_path.display()
+            ));
+        }
+        let nsec = fs::read_to_string(&key_path)
+            .with_context(|| format!("read relay owner credential '{}'", key_path.display()))?
+            .trim()
+            .to_string();
+        if nsec.is_empty() {
+            return Err(anyhow!(
+                "Relay owner credential '{}' is empty",
+                key_path.display()
+            ));
+        }
+        Ok(Some(nsec))
+    }
+
+    fn relay_owner_key_from_env_value(value: Option<String>) -> Result<Option<String>> {
+        let Some(raw) = value else {
+            return Ok(None);
+        };
+        let nsec = raw.trim().to_string();
+        if nsec.is_empty() {
+            return Err(anyhow!(
+                "{RELAY_OWNER_NSEC_ENV} is set but empty; unset it to load/generate \
+                 {key_file}, or provide a valid nsec",
+                key_file = Self::RELAY_OWNER_KEY_FILE
+            ));
+        }
+        Ok(Some(nsec))
+    }
+
+    fn validate_relay_owner_nsec(nsec: &str, source: &str) -> Result<()> {
+        Keys::parse(nsec).with_context(|| format!("Invalid relay owner nsec in {source}"))?;
+        Ok(())
     }
 
     /// Load relay owner key from file, or generate and save a new one
     pub fn load_or_generate_relay_owner_key() -> Result<String> {
         let key_path = PathBuf::from(Self::RELAY_OWNER_KEY_FILE);
+        Self::load_or_generate_relay_owner_key_at(&key_path)
+    }
 
+    fn load_or_generate_relay_owner_key_at(key_path: &Path) -> Result<String> {
         // Try to load existing key
         if key_path.exists() {
-            let nsec = fs::read_to_string(&key_path)
+            secure_secret_file_permissions(key_path).with_context(|| {
+                format!(
+                    "Failed to secure relay owner key file {}",
+                    key_path.display()
+                )
+            })?;
+
+            let nsec = fs::read_to_string(key_path)
                 .context("Failed to read relay owner key file")?
                 .trim()
                 .to_string();
 
-            // Validate it's a valid nsec
-            Keys::parse(&nsec).context("Invalid nsec in relay owner key file")?;
+            Self::validate_relay_owner_nsec(
+                &nsec,
+                &format!("relay owner key file {}", key_path.display()),
+            )?;
 
             tracing::info!("Loaded relay owner key from {}", key_path.display());
             return Ok(nsec);
@@ -583,8 +744,7 @@ impl Config {
         let keys = Keys::generate();
         let nsec = keys.secret_key().to_bech32()?;
 
-        // Save to file
-        fs::write(&key_path, &nsec).context("Failed to write relay owner key file")?;
+        write_secret_file(key_path, &nsec).context("Failed to write relay owner key file")?;
 
         tracing::info!(
             "Generated new relay owner key and saved to {}",
@@ -695,6 +855,34 @@ impl Config {
             ));
         }
 
+        Self::validate_deletion_request_retention_duration(
+            self.deletion_request_retention_unused_served_secs,
+            "NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS",
+        )?;
+        Self::validate_deletion_request_retention_duration(
+            self.deletion_request_retention_unused_unserved_gating_additional_secs,
+            "NGIT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS",
+        )?;
+        Self::validate_deletion_request_retention_duration(
+            self.deletion_request_retention_used_served_after_last_used_secs,
+            "NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS",
+        )?;
+        Self::validate_deletion_request_retention_duration(
+            self.deletion_request_retention_used_unserved_gating_additional_secs,
+            "NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS",
+        )?;
+
+        Self::validate_deletion_request_retention_deadline(
+            self.deletion_request_retention_unused_served_secs,
+            self.deletion_request_retention_unused_unserved_gating_additional_secs,
+            "unused",
+        )?;
+        Self::validate_deletion_request_retention_deadline(
+            self.deletion_request_retention_used_served_after_last_used_secs,
+            self.deletion_request_retention_used_unserved_gating_additional_secs,
+            "used",
+        )?;
+
         // Fatal error: repository_whitelist with archive_read_only=true (incompatible)
         if !repository_whitelist.is_empty() {
             let read_only = self.archive_read_only.unwrap_or(archive_enabled);
@@ -795,6 +983,46 @@ impl Config {
         Duration::from_secs(self.holding_cleanup_interval_secs)
     }
 
+    /// How long an unused request remains served from relay-observed first_seen_at.
+    pub fn deletion_request_retention_unused_served(&self) -> Duration {
+        Duration::from_secs(self.deletion_request_retention_unused_served_secs)
+    }
+
+    /// Additional time an unused request remains unserved but eligible to gate.
+    pub fn deletion_request_retention_unused_unserved_gating_additional(&self) -> Duration {
+        Duration::from_secs(self.deletion_request_retention_unused_unserved_gating_additional_secs)
+    }
+
+    /// Normal-mode time a used request remains served after last_used_at.
+    pub fn deletion_request_retention_used_served_after_last_used(&self) -> Duration {
+        Duration::from_secs(self.deletion_request_retention_used_served_after_last_used_secs)
+    }
+
+    /// Additional normal-mode time a used request remains unserved but continues gating.
+    pub fn deletion_request_retention_used_unserved_gating_additional(&self) -> Duration {
+        Duration::from_secs(self.deletion_request_retention_used_unserved_gating_additional_secs)
+    }
+
+    fn validate_deletion_request_retention_duration(value: u64, name: &str) -> Result<()> {
+        if value == 0 {
+            return Err(anyhow!("{name} must be greater than 0"));
+        }
+        Ok(())
+    }
+
+    fn validate_deletion_request_retention_deadline(
+        served_secs: u64,
+        additional_gating_secs: u64,
+        lifecycle: &str,
+    ) -> Result<()> {
+        if served_secs.checked_add(additional_gating_secs).is_none() {
+            return Err(anyhow!(
+                "{lifecycle} deletion-request retention served and additional gating durations must not overflow when combined"
+            ));
+        }
+        Ok(())
+    }
+
     /// Create config for testing
     #[cfg(test)]
     pub fn for_testing() -> Self {
@@ -822,12 +1050,21 @@ impl Config {
             sync_disconnect_check_interval_secs: 60,
             sync_base_backoff_secs: 5,
             sync_disable_negentropy: false,
+            sync_allow_non_global_targets: false,
             rejected_hot_cache_duration_secs: 120,
             rejected_cold_index_expiry_secs: 604800,
             naughty_list_expiration_hours: 12,
             holding_retention_secs: crate::nostr::lifecycle::DEFAULT_RETENTION.as_secs(),
             holding_cleanup_interval_secs: crate::nostr::lifecycle::DEFAULT_CLEANUP_INTERVAL
                 .as_secs(),
+            deletion_request_retention_unused_served_secs:
+                DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS,
+            deletion_request_retention_unused_unserved_gating_additional_secs:
+                DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS,
+            deletion_request_retention_used_served_after_last_used_secs:
+                DEFAULT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS,
+            deletion_request_retention_used_unserved_gating_additional_secs:
+                DEFAULT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS,
             archive_all: false,
             archive_whitelist: String::new(),
             archive_grasp_services: String::new(),
@@ -844,9 +1081,51 @@ impl Config {
     }
 }
 
+fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+fn secure_secret_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("Failed to inspect secret file {}", path.display()))?;
+        let mut permissions = metadata.permissions();
+        if permissions.mode() & 0o777 != 0o600 {
+            permissions.set_mode(0o600);
+            fs::set_permissions(path, permissions).with_context(|| {
+                format!(
+                    "Failed to restrict secret file {} to mode 0600",
+                    path.display()
+                )
+            })?;
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = path;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_default_values() {
@@ -855,6 +1134,135 @@ mod tests {
         assert_eq!(config.bind_address, "127.0.0.1:7334");
         // for_testing() uses Memory, but the actual default is Lmdb
         assert_eq!(config.database_backend, DatabaseBackend::Memory);
+    }
+
+    #[test]
+    fn test_deletion_request_retention_cli_defaults() {
+        let _environment_guard = CONFIG_ENV_LOCK.lock().expect("lock must not be poisoned");
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("default deletion-request retention configuration should parse");
+
+        assert_eq!(
+            config.deletion_request_retention_unused_served(),
+            Duration::from_secs(2_592_000)
+        );
+        assert_eq!(
+            config.deletion_request_retention_unused_unserved_gating_additional(),
+            Duration::from_secs(15_552_000)
+        );
+        assert_eq!(
+            config.deletion_request_retention_used_served_after_last_used(),
+            Duration::from_secs(23_328_000)
+        );
+        assert_eq!(
+            config.deletion_request_retention_used_unserved_gating_additional(),
+            Duration::from_secs(7_776_000)
+        );
+    }
+
+    #[test]
+    fn test_deletion_request_retention_cli_overrides() {
+        let config = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--deletion-request-retention-unused-served-secs",
+            "1",
+            "--deletion-request-retention-unused-unserved-gating-additional-secs",
+            "2",
+            "--deletion-request-retention-used-served-after-last-used-secs",
+            "3",
+            "--deletion-request-retention-used-unserved-gating-additional-secs",
+            "4",
+        ])
+        .expect("custom deletion-request retention configuration should parse");
+
+        assert_eq!(config.deletion_request_retention_unused_served_secs, 1);
+        assert_eq!(
+            config.deletion_request_retention_unused_unserved_gating_additional_secs,
+            2
+        );
+        assert_eq!(
+            config.deletion_request_retention_used_served_after_last_used_secs,
+            3
+        );
+        assert_eq!(
+            config.deletion_request_retention_used_unserved_gating_additional_secs,
+            4
+        );
+    }
+
+    #[test]
+    fn test_deletion_request_retention_environment_override() {
+        let _environment_guard = CONFIG_ENV_LOCK.lock().expect("lock must not be poisoned");
+        const VARIABLE: &str = "NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS";
+        let original = std::env::var_os(VARIABLE);
+        std::env::set_var(VARIABLE, "42");
+
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("environment deletion-request retention configuration should parse");
+
+        match original {
+            Some(value) => std::env::set_var(VARIABLE, value),
+            None => std::env::remove_var(VARIABLE),
+        }
+
+        assert_eq!(config.deletion_request_retention_unused_served_secs, 42);
+    }
+
+    #[test]
+    fn test_deletion_request_retention_rejects_zero_durations() {
+        let cases = [
+            (
+                "NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS",
+                Config {
+                    deletion_request_retention_unused_served_secs: 0,
+                    ..Config::for_testing()
+                },
+            ),
+            (
+                "NGIT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS",
+                Config {
+                    deletion_request_retention_unused_unserved_gating_additional_secs: 0,
+                    ..Config::for_testing()
+                },
+            ),
+            (
+                "NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS",
+                Config {
+                    deletion_request_retention_used_served_after_last_used_secs: 0,
+                    ..Config::for_testing()
+                },
+            ),
+            (
+                "NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS",
+                Config {
+                    deletion_request_retention_used_unserved_gating_additional_secs: 0,
+                    ..Config::for_testing()
+                },
+            ),
+        ];
+
+        for (variable, config) in cases {
+            let error = config.validate().expect_err("zero duration must fail");
+            assert!(error.to_string().contains(variable));
+        }
+    }
+
+    #[test]
+    fn test_deletion_request_retention_rejects_deadline_overflow() {
+        let config = Config {
+            deletion_request_retention_unused_served_secs: u64::MAX,
+            deletion_request_retention_unused_unserved_gating_additional_secs: 1,
+            ..Config::for_testing()
+        };
+
+        let error = config
+            .validate()
+            .expect_err("combined duration overflow must fail");
+        assert!(error
+            .to_string()
+            .contains("unused deletion-request retention"));
     }
 
     #[test]
@@ -936,35 +1344,142 @@ mod tests {
     }
 
     #[test]
-    fn test_relay_owner_nsec_trims_whitespace() {
-        // Test that Config::load() trims whitespace from provided nsec
-        // This simulates what happens when nsec is read from a file with trailing newline
-        let nsec_clean = "nsec1rt5f3gfnktvd77fdarg00ff94l8j833y778ym3xlzkx89g9v5zvq4y2qee";
-        let nsec_with_newline = format!("{}\n", nsec_clean);
-        let nsec_with_spaces = format!("  {}  ", nsec_clean);
+    fn relay_owner_nsec_is_not_accepted_on_argv() {
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        assert!(Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--relay-owner-nsec",
+            nsec.as_str(),
+        ])
+        .is_err());
+    }
 
-        // Test that trimming happens by directly creating config with whitespace
-        let mut config1 = Config::for_testing();
-        config1.relay_owner_nsec = Some(nsec_with_newline.clone());
-        // Simulate what Config::load() does
-        config1.relay_owner_nsec = config1.relay_owner_nsec.map(|s| s.trim().to_string());
+    #[test]
+    fn relay_owner_nsec_credential_is_loaded_and_trimmed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        fs::write(
+            tempdir.path().join(RELAY_OWNER_NSEC_CREDENTIAL),
+            format!(" {nsec}\n"),
+        )
+        .unwrap();
 
-        let mut config2 = Config::for_testing();
-        config2.relay_owner_nsec = Some(nsec_with_spaces.clone());
-        config2.relay_owner_nsec = config2.relay_owner_nsec.map(|s| s.trim().to_string());
+        let loaded = Config::load_relay_owner_key_credential_from_dir(tempdir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, nsec);
+    }
 
-        // Both should parse successfully after trimming
-        assert!(config1.relay_owner_keys().is_ok());
-        assert!(config2.relay_owner_keys().is_ok());
+    #[test]
+    fn relay_owner_nsec_credential_rejects_empty_and_invalid_files() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let credential = tempdir.path().join(RELAY_OWNER_NSEC_CREDENTIAL);
+        fs::write(&credential, "\n").unwrap();
+        assert!(Config::load_relay_owner_key_credential_from_dir(tempdir.path()).is_err());
 
-        // Both should produce the same public key
-        let keys1 = config1.relay_owner_keys().unwrap();
-        let keys2 = config2.relay_owner_keys().unwrap();
-        assert_eq!(keys1.public_key(), keys2.public_key());
+        fs::write(&credential, "nsec1invalid").unwrap();
+        let error = Config::load_relay_owner_key_from_sources(
+            Some(tempdir.path()),
+            None,
+            || -> Result<String> { panic!("invalid credential must not fall through") },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("relay_owner_nsec credential"));
+    }
 
-        // Verify trimmed nsec equals clean nsec
-        assert_eq!(config1.relay_owner_nsec.unwrap(), nsec_clean);
-        assert_eq!(config2.relay_owner_nsec.unwrap(), nsec_clean);
+    #[test]
+    fn relay_owner_nsec_credential_takes_precedence_over_environment() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let credential_nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        fs::write(
+            tempdir.path().join(RELAY_OWNER_NSEC_CREDENTIAL),
+            &credential_nsec,
+        )
+        .unwrap();
+
+        let loaded = Config::load_relay_owner_key_from_sources(
+            Some(tempdir.path()),
+            Some("nsec1invalid".to_string()),
+            || -> Result<String> { panic!("credential must prevent fallback") },
+        )
+        .unwrap();
+        assert_eq!(loaded, credential_nsec);
+    }
+
+    #[test]
+    fn relay_owner_nsec_environment_is_trimmed_and_precedes_fallback() {
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        let loaded = Config::load_relay_owner_key_from_sources(
+            None,
+            Some(format!(" {nsec}\n")),
+            || -> Result<String> { panic!("environment must prevent fallback") },
+        )
+        .unwrap();
+        assert_eq!(loaded, nsec);
+    }
+
+    #[test]
+    fn relay_owner_nsec_environment_rejects_empty_and_invalid_values() {
+        for raw in ["", " ", "\n"] {
+            assert!(
+                Config::relay_owner_key_from_env_value(Some(raw.to_string())).is_err(),
+                "{raw:?} should be rejected"
+            );
+        }
+
+        let error = Config::load_relay_owner_key_from_sources(
+            None,
+            Some("nsec1invalid".to_string()),
+            || -> Result<String> { panic!("invalid environment must not fall through") },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(RELAY_OWNER_NSEC_ENV));
+    }
+
+    #[test]
+    fn relay_owner_nsec_missing_sources_use_persistent_fallback() {
+        let fallback_nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        let loaded =
+            Config::load_relay_owner_key_from_sources(None, None, || Ok(fallback_nsec.clone()))
+                .unwrap();
+        assert_eq!(loaded, fallback_nsec);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_relay_owner_key_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let key_path = tempdir.path().join(".relay-owner.nsec");
+        write_secret_file(&key_path, "secret").unwrap();
+
+        assert_eq!(
+            fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_relay_owner_key_file_permissions_are_repaired_before_loading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let key_path = tempdir.path().join(".relay-owner.nsec");
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        fs::write(&key_path, &nsec).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = Config::load_or_generate_relay_owner_key_at(&key_path).unwrap();
+
+        assert_eq!(loaded, nsec);
+        assert_eq!(
+            fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

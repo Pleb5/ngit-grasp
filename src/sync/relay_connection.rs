@@ -17,9 +17,44 @@
 
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
+use std::future::Future;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::nostr::SharedDatabase;
+use crate::outbound::{OutboundTargetKind, OutboundTargetPolicy, RelayTargetSource};
+
+/// Maximum wall-clock time for one dry-run NIP-77 reconciliation.
+///
+/// The SDK has initial-response and idle timers, but a relay can keep an
+/// exchange alive indefinitely by continuing to send reconciliation messages.
+const NEGENTROPY_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Interval between relay-status checks while a connection attempt is in flight.
+///
+/// nostr-sdk may return from `try_connect_relay` while another task still has
+/// the relay in `Connecting`; subscriptions must wait for actual readiness.
+const CONNECTION_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+async fn wait_for_connected_status<F>(mut relay_status: F) -> Result<(), RelayStatus>
+where
+    F: FnMut() -> RelayStatus,
+{
+    loop {
+        let status = relay_status();
+        match status {
+            RelayStatus::Connected => return Ok(()),
+            RelayStatus::Disconnected
+            | RelayStatus::Terminated
+            | RelayStatus::Banned
+            | RelayStatus::Sleeping
+            | RelayStatus::Shutdown => return Err(status),
+            RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting => {
+                tokio::time::sleep(CONNECTION_STATUS_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
 
 /// Events from a relay connection
 #[derive(Debug)]
@@ -71,6 +106,10 @@ pub struct NegentropySyncResult {
 pub struct RelayConnection {
     /// The relay URL this connection is for
     url: String,
+    /// Whether the URL came from operator configuration or an untrusted event
+    source: RelayTargetSource,
+    /// Outbound target policy applied before every event-directed dial
+    policy: OutboundTargetPolicy,
     /// The underlying nostr-sdk client
     client: Client,
     /// Local database for negentropy comparison (used for NIP-77 sync)
@@ -110,13 +149,22 @@ impl RelayConnection {
     /// # Arguments
     /// * `url` - The relay URL to connect to (with or without scheme, e.g., "relay.example.com" or "wss://relay.example.com")
     /// * `keys` - Cryptographic keys for NIP-42 authentication (typically the relay operator's keys)
-    pub fn new(url: String, keys: Keys) -> Self {
+    /// * `source` - Whether the URL is operator-configured or event-directed
+    /// * `policy` - Outbound target policy enforced before event-directed dials
+    pub fn new(
+        url: String,
+        keys: Keys,
+        source: RelayTargetSource,
+        policy: OutboundTargetPolicy,
+    ) -> Self {
         let normalized_url = Self::normalize_url(&url);
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(keys))
             .build();
         Self {
             url: normalized_url,
+            source,
+            policy,
             client,
             database: None,
             nip77_warning_logged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -130,13 +178,23 @@ impl RelayConnection {
     /// * `url` - The relay URL to connect to (with or without scheme, e.g., "relay.example.com" or "wss://relay.example.com")
     /// * `database` - Shared database for local event comparison during negentropy sync
     /// * `keys` - Cryptographic keys for NIP-42 authentication (typically the relay operator's keys)
-    pub fn new_with_database(url: String, database: SharedDatabase, keys: Keys) -> Self {
+    /// * `source` - Whether the URL is operator-configured or event-directed
+    /// * `policy` - Outbound target policy enforced before event-directed dials
+    pub fn new_with_database(
+        url: String,
+        database: SharedDatabase,
+        keys: Keys,
+        source: RelayTargetSource,
+        policy: OutboundTargetPolicy,
+    ) -> Self {
         let normalized_url = Self::normalize_url(&url);
         let client = Client::builder()
             .authenticator(SignerAuthenticator::new(keys))
             .build();
         Self {
             url: normalized_url,
+            source,
+            policy,
             client,
             database: Some(database),
             nip77_warning_logged: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -149,7 +207,7 @@ impl RelayConnection {
     /// This method:
     /// 1. Adds the relay to the client
     /// 2. Establishes the WebSocket connection
-    /// 3. Verifies connection was established
+    /// 3. Waits for the relay status to report `Connected`
     ///
     /// Subscriptions are handled separately via handle_connect_or_reconnect.
     ///
@@ -162,33 +220,73 @@ impl RelayConnection {
     /// * `Ok(())` - Connection established successfully
     /// * `Err(String)` with error description on failure
     pub async fn connect(&self, connection_timeout_secs: u64) -> Result<(), String> {
-        // Add relay to client
-        self.client
-            .add_relay(&self.url)
-            .await
-            .map_err(|e| format!("Failed to add relay {}: {}", self.url, e))?;
+        // Final authorization for event-directed targets, immediately before
+        // the outbound dial so no registration path can bypass it. Runs on
+        // every attempt (including reconnects) so DNS answers are re-vetted.
+        if self.source == RelayTargetSource::EventDirected {
+            if let Err(reason) = self
+                .policy
+                .authorize_resolved(OutboundTargetKind::EventRelay, &self.url)
+                .await
+            {
+                tracing::warn!(
+                    url = %self.url,
+                    reason = %reason,
+                    "Rejecting event-directed relay target"
+                );
+                return Err(format!(
+                    "Outbound target policy rejected relay {}: {}",
+                    self.url, reason
+                ));
+            }
+        }
 
-        // Establish connection using try_connect_relay for immediate failure detection
-        //
-        // Key difference from client.connect():
-        // - try_connect_relay: Single attempt with timeout, returns Err on failure,
-        //   does NOT spawn background retry task (we control retries via HealthTracker)
-        // - connect(): Spawns background task, returns immediately, auto-retries forever
-        //
-        // Using try_connect_relay gives us:
-        // 1. Immediate error return on connection failure
-        // 2. Configurable timeout (set to base_backoff_secs to ensure retry timing works)
-        // 3. No conflicting retry logic (we use HealthTracker for backoff)
-        // 4. Cleaner error messages for metrics recording
-        //
-        // See: nostr-sdk-0.44 Client::try_connect_relay documentation
-        self.client
-            .try_connect_relay(
-                &self.url,
-                std::time::Duration::from_secs(connection_timeout_secs),
+        let connection_timeout = Duration::from_secs(connection_timeout_secs);
+        let connection_deadline = tokio::time::Instant::now() + connection_timeout;
+        let timeout_error = || {
+            format!(
+                "Timed out connecting to relay {} after {} seconds",
+                self.url, connection_timeout_secs
             )
+        };
+
+        let relay = tokio::time::timeout_at(connection_deadline, async {
+            self.client
+                .add_relay(&self.url)
+                .reconnect(false)
+                .await
+                .map_err(|e| format!("Failed to add relay {}: {}", self.url, e))?;
+
+            self.client
+                .relay(&self.url)
+                .await
+                .map_err(|e| format!("Failed to get relay {}: {}", self.url, e))?
+                .ok_or_else(|| format!("Relay {} was not added to the client", self.url))
+        })
+        .await
+        .map_err(|_| timeout_error())??;
+
+        // Use one deadline for both the SDK attempt and readiness verification.
+        // Cancelling the SDK call with an outer timeout can leave its relay
+        // status stranded at Connecting, so pass it the remaining budget.
+        let remaining = connection_deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.client
+            .try_connect_relay(&self.url, remaining)
             .await
             .map_err(|e| format!("Failed to connect to relay {}: {}", self.url, e))?;
+
+        tokio::time::timeout_at(
+            connection_deadline,
+            wait_for_connected_status(|| relay.status()),
+        )
+        .await
+        .map_err(|_| timeout_error())?
+        .map_err(|status| {
+            format!(
+                "Relay {} entered terminal status {} before connecting",
+                self.url, status
+            )
+        })?;
 
         tracing::info!(url = %self.url, "Connected to relay");
         Ok(())
@@ -370,33 +468,95 @@ impl RelayConnection {
         filter: Filter,
         auto_close: bool,
     ) -> Result<SubscriptionId, String> {
-        // DEBUG TRACING: Log the filter being subscribed to
+        self.subscribe_filters(vec![filter], auto_close).await
+    }
+
+    /// Subscribe to several OR filters under one NIP-01 subscription ID.
+    ///
+    /// Relays apply active-REQ limits to subscription IDs, not to the filters
+    /// inside a REQ. Grouping related filters preserves NIP-01 semantics while
+    /// avoiding one persistent subscription per GRASP tag variant.
+    pub async fn subscribe_filters(
+        &self,
+        filters: Vec<Filter>,
+        auto_close: bool,
+    ) -> Result<SubscriptionId, String> {
+        if filters.is_empty() {
+            return Err("Cannot subscribe with an empty filter set".to_string());
+        }
+
         tracing::debug!(
             relay = %self.url,
-            filter = ?filter,
+            filter_count = filters.len(),
+            filters = ?filters,
             auto_close = auto_close,
-            "subscribe_filter called with filter"
+            "subscribe_filters called"
         );
 
         let output = if auto_close {
             self.client
-                .subscribe(filter)
+                .subscribe(filters)
                 .close_on(
                     SubscribeAutoCloseOptions::default().exit_policy(ReqExitPolicy::ExitOnEOSE),
                 )
                 .await
         } else {
-            self.client.subscribe(filter).await
+            self.client.subscribe(filters).await
         }
         .map_err(|e| format!("Failed to subscribe on {}: {}", self.url, e))?;
+
+        if !output.failed.is_empty() {
+            let failures = output
+                .failed
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("Failed to subscribe on {}: {}", self.url, failures));
+        }
 
         tracing::debug!(
             relay = %self.url,
             subscription_id = %output.value,
-            "subscribe_filter succeeded"
+            "subscribe_filters succeeded"
         );
 
         Ok(output.value)
+    }
+
+    /// Fetch a bounded set of events directly from this relay.
+    ///
+    /// This is reserved for dependency recovery where exact event IDs are
+    /// already known. The caller remains responsible for applying the write
+    /// policy and persistence path.
+    pub async fn fetch_events(
+        &self,
+        filter: Filter,
+        timeout: Duration,
+    ) -> Result<Vec<Event>, String> {
+        let relay = self
+            .client
+            .relay(&self.url)
+            .await
+            .map_err(|error| {
+                format!(
+                    "Failed to fetch events from {}: failed to resolve relay: {}",
+                    self.url, error
+                )
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "Failed to fetch events from {}: relay is not registered",
+                    self.url
+                )
+            })?;
+
+        relay
+            .fetch_events(filter)
+            .timeout(timeout)
+            .await
+            .map(|events| events.into_iter().collect())
+            .map_err(|error| format!("Failed to fetch events from {}: {}", self.url, error))
     }
 
     /// Get the relay URL
@@ -518,7 +678,32 @@ impl RelayConnection {
     ) -> Result<nostr_sdk::client::SyncSummary, String> {
         // Use dry_run to only identify differences without downloading events
         let sync_opts = SyncOptions::default().dry_run();
+        let client = self.client.clone();
+        let sync_task = async move {
+            match client.sync(filter).opts(sync_opts).await {
+                Ok(output) => {
+                    if !output.failed.is_empty() {
+                        Err(format!("Negentropy diff had failures: {:?}", output.failed))
+                    } else {
+                        Ok(output.value)
+                    }
+                }
+                Err(error) => Err(format!("Negentropy diff failed: {}", error)),
+            }
+        };
 
+        self.run_negentropy_diff_with_timeout(sync_task, NEGENTROPY_DIFF_TIMEOUT)
+            .await
+    }
+
+    async fn run_negentropy_diff_with_timeout<F>(
+        &self,
+        sync_task: F,
+        timeout_duration: Duration,
+    ) -> Result<nostr_sdk::client::SyncSummary, String>
+    where
+        F: Future<Output = Result<nostr_sdk::client::SyncSummary, String>>,
+    {
         // Clone the atomic for the polling task
         let nip77_status = self.nip77_supported.clone();
         let url = self.url.clone();
@@ -538,29 +723,23 @@ impl RelayConnection {
             }
         };
 
-        // Race the sync operation against the polling task
-        let sync_task = self.client.sync(filter.clone()).opts(sync_opts);
-
-        let result = tokio::select! {
-            poll_result = poll_task => {
-                // Polling detected NIP-77 not supported
-                poll_result
-            }
-            sync_result = sync_task => {
-                // Sync completed (or failed) first
-                match sync_result {
-                    Ok(output) => {
-                        // Check for any failures
-                        // Note: Timeouts are common for relays without NIP-77 support
-                        if !output.failed.is_empty() {
-                            Err(format!("Negentropy diff had failures: {:?}", output.failed))
-                        } else {
-                            Ok(output.value)
-                        }
-                    }
-                    Err(e) => Err(format!("Negentropy diff failed: {}", e))
+        let result = match tokio::time::timeout(timeout_duration, async {
+            tokio::select! {
+                poll_result = poll_task => {
+                    poll_result
+                }
+                sync_result = sync_task => {
+                    sync_result
                 }
             }
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "Negentropy diff timed out after {:.3}s",
+                timeout_duration.as_secs_f64()
+            )),
         };
 
         match result {
@@ -601,6 +780,152 @@ impl RelayConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Event-directed connection with the permissive policy used by tests
+    /// that dial loopback fixtures.
+    fn permissive_connection(url: &str, keys: Keys) -> RelayConnection {
+        RelayConnection::new(
+            url.to_string(),
+            keys,
+            RelayTargetSource::EventDirected,
+            OutboundTargetPolicy {
+                allow_non_global: true,
+            },
+        )
+    }
+    use nostr_sdk::prelude::LocalRelayBuilder;
+    use std::future::pending;
+
+    #[tokio::test]
+    async fn connection_readiness_waits_until_status_is_connected() {
+        let mut statuses = [
+            RelayStatus::Connecting,
+            RelayStatus::Connecting,
+            RelayStatus::Connected,
+        ]
+        .into_iter();
+
+        wait_for_connected_status(|| statuses.next().expect("status sequence exhausted"))
+            .await
+            .expect("delayed connection should become ready");
+    }
+
+    #[tokio::test]
+    async fn connection_readiness_remains_bounded_when_connecting_never_completes() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(60),
+            wait_for_connected_status(|| RelayStatus::Connecting),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "a relay stuck in Connecting must not be reported as ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_readiness_fails_on_terminal_status() {
+        let mut statuses = [RelayStatus::Connecting, RelayStatus::Disconnected].into_iter();
+
+        assert_eq!(
+            wait_for_connected_status(|| statuses.next().expect("status sequence exhausted")).await,
+            Err(RelayStatus::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn hung_negentropy_diff_times_out_and_disables_future_attempts() {
+        let connection = permissive_connection("ws://127.0.0.1:1", Keys::generate());
+        assert!(connection.supports_negentropy().await);
+
+        let result = connection
+            .run_negentropy_diff_with_timeout(
+                pending::<Result<nostr_sdk::client::SyncSummary, String>>(),
+                Duration::from_millis(20),
+            )
+            .await;
+
+        assert!(result
+            .expect_err("a hung NIP-77 exchange must reach its local deadline")
+            .contains("timed out"));
+        assert!(
+            !connection.supports_negentropy().await,
+            "a timed-out relay must use REQ+EOSE for future historic batches"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_events_targets_the_connections_exact_relay() {
+        let configured = LocalRelayBuilder::default().build();
+        configured.run().await.expect("start configured relay");
+        let other = LocalRelayBuilder::default().build();
+        other.run().await.expect("start other relay");
+
+        let expected = EventBuilder::new(Kind::TextNote, "only on the other relay")
+            .finalize(&Keys::generate())
+            .expect("build event");
+        other
+            .add_event(expected.clone())
+            .await
+            .expect("seed other relay");
+
+        // Operator-configured source: loopback fixtures stay dialable under
+        // the strict default policy, mirroring the bootstrap-relay exception.
+        let connection = RelayConnection::new(
+            configured.url().await.to_string(),
+            Keys::generate(),
+            RelayTargetSource::OperatorConfigured,
+            OutboundTargetPolicy::default(),
+        );
+        connection
+            .connect(3)
+            .await
+            .expect("connect configured relay");
+        let other_url = other.url().await;
+        connection
+            .client
+            .add_relay(other_url.clone())
+            .await
+            .expect("register other relay");
+        connection
+            .client
+            .try_connect_relay(other_url, Duration::from_secs(3))
+            .await
+            .expect("connect other relay");
+
+        let fetched = connection
+            .fetch_events(Filter::new().id(expected.id), Duration::from_secs(2))
+            .await
+            .expect("fetch from configured relay");
+        assert!(
+            fetched.is_empty(),
+            "a relay-specific fetch must not return an event from another client relay"
+        );
+
+        connection.disconnect().await;
+        configured.shutdown();
+        other.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fetch_events_reports_an_unregistered_exact_relay() {
+        let connection = permissive_connection("ws://127.0.0.1:1", Keys::generate());
+
+        let error = connection
+            .fetch_events(
+                Filter::new().kind(Kind::TextNote),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect_err("an unregistered relay must fail explicitly");
+
+        assert!(error.contains("relay is not registered"), "{error}");
+        assert!(
+            !error.contains("relay/s not specified"),
+            "exact-relay fetch must not use an empty automatic target: {error}"
+        );
+    }
 
     #[test]
     fn test_normalize_url_with_wss_scheme() {
@@ -649,22 +974,19 @@ mod tests {
 
     #[test]
     fn test_new_normalizes_url() {
-        let keys = Keys::generate();
-        let conn = RelayConnection::new("relay.example.com".to_string(), keys);
+        let conn = permissive_connection("relay.example.com", Keys::generate());
         assert_eq!(conn.url(), "wss://relay.example.com");
     }
 
     #[test]
     fn test_new_preserves_wss_scheme() {
-        let keys = Keys::generate();
-        let conn = RelayConnection::new("wss://relay.example.com".to_string(), keys);
+        let conn = permissive_connection("wss://relay.example.com", Keys::generate());
         assert_eq!(conn.url(), "wss://relay.example.com");
     }
 
     #[test]
     fn test_new_preserves_ws_scheme() {
-        let keys = Keys::generate();
-        let conn = RelayConnection::new("ws://relay.example.com".to_string(), keys);
+        let conn = permissive_connection("ws://relay.example.com", Keys::generate());
         assert_eq!(conn.url(), "ws://relay.example.com");
     }
 
@@ -672,9 +994,24 @@ mod tests {
     fn test_new_with_database_normalizes_url() {
         // This test just verifies the URL normalization works
         // We can't easily test with_database without a real database
-        let keys = Keys::generate();
-        let conn = RelayConnection::new("git.shakespeare.diy".to_string(), keys);
+        let conn = permissive_connection("git.shakespeare.diy", Keys::generate());
         assert_eq!(conn.url(), "wss://git.shakespeare.diy");
+    }
+
+    #[tokio::test]
+    async fn event_directed_connect_rejects_loopback_before_dialling() {
+        let connection = RelayConnection::new(
+            "ws://127.0.0.1:1".to_string(),
+            Keys::generate(),
+            RelayTargetSource::EventDirected,
+            OutboundTargetPolicy::default(),
+        );
+
+        let error = connection
+            .connect(3)
+            .await
+            .expect_err("strict policy must reject an event-directed loopback dial");
+        assert!(error.contains("Outbound target policy"), "{error}");
     }
 
     #[test]

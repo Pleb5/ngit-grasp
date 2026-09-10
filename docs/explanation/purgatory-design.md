@@ -47,13 +47,14 @@ On `SIGINT` / Ctrl-C, `main.rs` calls `purgatory.save_to_disk()` before exiting.
 
 **What is persisted:**
 
-| Store                    | Persisted? | Notes                                                |
-| ------------------------ | ---------- | ---------------------------------------------------- |
-| `announcement_purgatory` | ✅ Yes     | Non-soft-expired entries only (bare repo must exist) |
-| `state_events`           | ✅ Yes     | All active entries                                   |
-| `pr_events`              | ✅ Yes     | Both events and placeholders                         |
-| `expired_events`         | ✅ Yes     | Prevents re-sync loops after restart                 |
-| `sync_queue`             | ❌ No      | Rebuilt automatically after restore                  |
+| Store | Persisted? | Notes |
+|-------|-----------|-------|
+| `announcement_purgatory` | ✅ Yes | Non-soft-expired entries only (bare repo must exist) |
+| `state_events` | ✅ Yes | All active entries |
+| `pr_events` | ✅ Yes | Both events and placeholders |
+| `expired_events` | ✅ Yes | Prevents re-sync loops after restart |
+| `promotion_retries` | ✅ Yes | Exact event ID, identifier, and local Git repository path |
+| `sync_queue` | ❌ No | Rebuilt automatically after restore |
 
 **What is NOT persisted (unclean shutdown):**
 
@@ -71,11 +72,11 @@ On a crash or `SIGKILL`, the state file is not written. In that case:
 
 ### 2. Separate Storage for Each Event Type
 
-| Store                    | Index                                         | Purpose                         |
-| ------------------------ | --------------------------------------------- | ------------------------------- |
+| Store | Index | Purpose |
+|-------|-------|---------|
 | `announcement_purgatory` | `(PublicKey, String)` — `(owner, identifier)` | Announcements awaiting git data |
-| `state_events`           | `identifier` (d tag)                          | State events awaiting git data  |
-| `pr_events`              | `event_id` (hex string)                       | PR events awaiting git data     |
+| `state_events` | `identifier` (d tag) | State events awaiting git data |
+| `pr_events` | `event_id` (hex string) | PR events awaiting git data |
 
 Announcement purgatory uses `(pubkey, identifier)` because identifier alone is not unique across different owners.
 
@@ -95,10 +96,10 @@ See [`src/purgatory/helpers.rs:can_satisfy_state`](../../src/purgatory/helpers.r
 
 For PR events, **either side can arrive first**:
 
-| Scenario        | What Happens                                                        |
-| --------------- | ------------------------------------------------------------------- |
+| Scenario | What Happens |
+|----------|--------------|
 | **Event first** | PR event waits in purgatory for git push to `refs/nostr/<event-id>` |
-| **Git first**   | Push creates placeholder entry waiting for PR event                 |
+| **Git first** | Push creates placeholder entry waiting for PR event |
 
 Placeholders are identified by `PrPurgatoryEntry.event == None`.
 
@@ -107,15 +108,14 @@ Placeholders are identified by `PrPurgatoryEntry.event == None`.
 **Critical for avoiding deadlock:** Authorization checks **both database and purgatory** during push validation.
 
 Without this, we'd have a deadlock:
-
 1. State event arrives → No git data → Goes to **purgatory** (not database)
 2. Git push arrives → Authorization checks **database only** → No state found → **REJECTED** ❌
 
 With purgatory checking during authorization:
-
 1. State event arrives → No git data → Goes to purgatory
 2. Git push arrives → Checks **database + purgatory** → State found → **AUTHORIZED** ✅
-3. After push succeeds → Save event to database → Remove from purgatory
+3. After Git accepts the refs → Save and verify the exact event in the database
+4. Remove that exact event from purgatory → Release Git's terminal success marker
 
 See [`src/git/authorization.rs`](../../src/git/authorization.rs) for implementation.
 
@@ -134,18 +134,6 @@ See [`src/git/authorization.rs`](../../src/git/authorization.rs) for implementat
 **Why:** The repository is already proven active with content.
 
 **How:** Check if active announcement exists for `(pubkey, identifier)` before routing to purgatory.
-
-### 8. Announcement Promotion Is Durable and Race-Safe
-
-**Decision:** Save an announcement to the main database before removing it from purgatory.
-
-**Why:** Removing first creates a loss window: if the database save fails, neither the active database nor purgatory retains the event.
-
-**How:** Promotion reads the current entry, validates the database save result, then removes the entry only if its event ID still matches the event that was saved. A save error or an unhandled database rejection leaves the event in purgatory for a later attempt.
-
-`Success`, `Duplicate`, and `Replaced` are terminal database outcomes. `Duplicate` means the same event is already durable. `Replaced` means a newer winner for the replaceable coordinate is already durable. Other rejection reasons retain the purgatory event and report an error.
-
-The event-ID check also handles a concurrent replacement. If a newer announcement enters purgatory during the save, removal of the older event fails without deleting the replacement. Promotion then loops over the current entry and saves it. Release counters increase only when an entry is actually removed, so repeated hook execution remains idempotent.
 
 ---
 
@@ -329,15 +317,39 @@ process_purgatory_announcements() called
     v
 Is there a purgatory announcement for (owner, identifier)?
     |
-    +-- YES --> Save event to database
-    |           Validate Success, Duplicate, or Replaced status
-    |           Remove only if the purgatory event ID still matches
-    |           If replacement raced the save, repeat with the new event
-    |           Notify WebSocket clients for a newly saved event
+    +-- YES --> Read without removing from purgatory
+    |           Save event to database
+    |           Query the exact event ID from the database
+    |           Remove only that event version from purgatory
+    |           Notify WebSocket clients
+    |           Release receive-pack's terminal success marker
     |           (Sync upgrades to Full automatically via SelfSubscriber)
+    |
+    |           On retryable save/verification failure:
+    |             Keep the event and provisional repo, enqueue retry,
+    |             and return a Git protocol error instead of clean success
+    |
+    |           On terminal database rejection:
+    |             Remove without broadcasting/counting it as promoted,
+    |             and return a Git protocol error when it authorized the push
     |
     +-- NO --> Normal processing
 ```
+
+`SaveEventStatus::Success` is not sufficient by itself: a concurrent replace or
+delete can make the exact event absent by the time the database transaction is
+visible. Promotion therefore uses `event_by_id` as its durability boundary.
+`Duplicate` is successful only when that same exact event is queryable;
+`Replaced`, `Deleted`, `Expired`, `Vanished`, and other absent rejected events are
+not promoted. Announcement, state, and PR removals compare the expected event ID
+so an in-flight promotion cannot delete a newer purgatory entry.
+
+Promotion first installs an exact retry marker while holding the event's
+purgatory entry. The marker protects local Git data from ordinary expiry,
+identifies the precise repository to retry when owners share an identifier, and
+is persisted across graceful restart. Promotion also holds lifecycle locks for
+the event author and every owner repository it can mutate, then re-runs the
+NIP-09/NIP-62 gate before touching Git or the main database.
 
 ### State Event Arrival for Purgatory Announcement
 
@@ -361,14 +373,12 @@ fetch_repository_data_with_purgatory() checks DB + purgatory
 The protocol specifies 30-minute expiry for announcements. We implement a two-phase soft expiry:
 
 **Phase 1 — Initial 30-minute expiry (`soft_expired == false`):**
-
 - Delete the bare git repo (frees disk space, respects protocol expiry)
 - Set `soft_expired = true`
 - Extend `expires_at` by 24 hours (`SOFT_EXPIRY_EXTENDED`)
 - Continue syncing state events (same as active purgatory)
 
 **Phase 2 — 24-hour soft expiry (`soft_expired == true`):**
-
 - Add event ID to `expired_events` (prevents re-sync loops)
 - Remove entry completely from `announcement_purgatory`
 
@@ -385,11 +395,11 @@ Soft expiry retains the event for 24 hours so that late-arriving state events (e
 
 The 30-minute purgatory timer is reset (extended) in three scenarios:
 
-| Trigger                                     | Location                                            | Why                                 |
-| ------------------------------------------- | --------------------------------------------------- | ----------------------------------- |
-| State event arrives                         | `StatePolicy::process_state_event()`                | Repo is actively receiving metadata |
+| Trigger | Location | Why |
+|---------|----------|-----|
+| State event arrives | `StatePolicy::process_state_event()` | Repo is actively receiving metadata |
 | Git push authorized against purgatory state | `get_state_authorization_for_specific_owner_repo()` | Repo is actively receiving git data |
-| Replacement announcement arrives            | `AnnouncementPolicy::validate()`                    | Announcement updated                |
+| Replacement announcement arrives | `AnnouncementPolicy::validate()` | Announcement updated |
 
 All three call `purgatory.extend_announcement_expiry(owner, identifier, 1800s)`.
 
@@ -416,14 +426,14 @@ Announcement ──> ACTIVE ─────────────────�
                     └── Extended expiry ──> REMOVED (exit)
 ```
 
-| Exit               | Trigger                                      | Action                                        |
-| ------------------ | -------------------------------------------- | --------------------------------------------- |
-| **Promotion**      | Git data arrives                             | Move to database, sync upgrades to Full       |
-| **Soft expiry**    | Initial 30-min timeout                       | Delete bare repo, retain event, continue sync |
-| **Full expiry**    | 24-hour soft expiry                          | Add to expired_events, remove from purgatory  |
-| **Deletion**       | Kind 5 event                                 | Delete bare repo, remove from purgatory       |
-| **Replacement**    | Newer announcement (same pubkey, identifier) | Replace entry, extend expiry                  |
-| **Service change** | Newer announcement removes our service       | Remove from purgatory                         |
+| Exit | Trigger | Action |
+|------|---------|--------|
+| **Promotion** | Git data arrives | Move to database, sync upgrades to Full |
+| **Soft expiry** | Initial 30-min timeout | Delete bare repo, retain event, continue sync |
+| **Full expiry** | 24-hour soft expiry | Add to expired_events, remove from purgatory |
+| **Deletion** | Kind 5 event | Delete bare repo, remove from purgatory |
+| **Replacement** | Newer announcement (same pubkey, identifier) | Replace entry, extend expiry |
+| **Service change** | Newer announcement removes our service | Remove from purgatory |
 
 ---
 
@@ -457,6 +467,13 @@ sequenceDiagram
         WritePolicy->>Client: OK true "purgatory: awaiting git data"
     end
 ```
+
+State promotion remains oldest-first so reconstructable predecessors reach
+relay history before a newer replacement. After a promotion pass, purgatory
+removes only non-preferred events on the promoted event's exact coordinate
+(same author and `d` tag) when their Git objects are still unavailable.
+Reconstructable predecessors and other maintainers' states remain as rollback
+candidates.
 
 ### PR Event Arrival (Kind 1617/1618)
 
@@ -511,21 +528,21 @@ sequenceDiagram
 
     GitClient->>GitHandler: POST /npub/id/git-receive-pack
     GitHandler->>Authorization: authorize_push(body, purgatory, database)
-
+    
     Note over Authorization: Parse pushed refs from pkt-line format
     Authorization->>Authorization: parse_pushed_refs(body)
     Authorization->>Authorization: Separate state refs from refs/nostr/*
-
+    
     Note over Authorization: Check database for state events
     Authorization->>Database: Query state events for identifier
-
+    
     alt State found in database
         Database-->>Authorization: State event
         Authorization->>Authorization: Validate refs match
         Authorization-->>GitHandler: Authorized (from_purgatory=false)
     else No state in database - check purgatory
         Authorization->>Purgatory: find_matching_states(identifier, pushed_refs, local_refs)
-
+        
         alt Matching state in purgatory
             Purgatory-->>Authorization: State event(s)
             Authorization->>Authorization: Filter to authorized authors
@@ -537,10 +554,10 @@ sequenceDiagram
             Authorization-->>GitHandler: Rejected - no authorized state
         end
     end
-
+    
     alt Authorized
         GitHandler->>GitProcess: Execute git-receive-pack
-
+        
         alt Push succeeds AND from_purgatory=true
             GitHandler->>Database: Save state event
             GitHandler->>Purgatory: remove_state_event(identifier, event_id)
@@ -567,10 +584,10 @@ sequenceDiagram
 
     GitClient->>GitHandler: POST /npub/id/git-receive-pack refs/nostr/abc123
     GitHandler->>GitHandler: Extract event_id and commit from push
-
+    
     Note over GitHandler: Check database first
     GitHandler->>Database: Query PR event with event_id
-
+    
     alt Event exists in database
         Database-->>GitHandler: PR event
         GitHandler->>GitHandler: Compare commit tags
@@ -582,7 +599,7 @@ sequenceDiagram
         end
     else Event not in database - check purgatory
         GitHandler->>Purgatory: find_pr(event_id)
-
+        
         alt PR event in purgatory
             Purgatory-->>GitHandler: PR entry with event
             GitHandler->>GitHandler: Compare commit tags
@@ -651,27 +668,26 @@ Purgatory includes a background sync system that fetches git data from remote se
 pub struct SyncQueueEntry {
     /// When to attempt next sync
     pub next_attempt: Instant,
-
+    
     /// Number of sync attempts made
     pub attempt_count: u32,
-
+    
     /// Whether a sync task is currently running
     pub in_progress: bool,
 }
 ```
 
 **Backoff strategy:**
-
 - First attempt: 20 seconds
 - Second attempt: 40 seconds
 - Subsequent attempts: capped at 2 minutes
 
 ### Sync Delays
 
-| Scenario             | Delay     | Reason                               |
-| -------------------- | --------- | ------------------------------------ |
-| User-submitted event | 3 minutes | Give time for git push to arrive     |
-| Sync-triggered event | 500ms     | Batch burst arrivals from negentropy |
+| Scenario | Delay | Reason |
+|----------|-------|--------|
+| User-submitted event | 3 minutes | Give time for git push to arrive |
+| Sync-triggered event | 500ms | Batch burst arrivals from negentropy |
 
 ### Domain Throttling
 
@@ -679,17 +695,16 @@ pub struct SyncQueueEntry {
 pub struct ThrottleManager {
     /// Max requests per domain per minute
     max_requests_per_minute: usize,
-
+    
     /// Tracking window duration
     window_duration: Duration,
-
+    
     /// Per-domain throttle state
     domains: DashMap<String, DomainThrottle>,
 }
 ```
 
 **Rate limiting:**
-
 - Default: 5 concurrent requests per domain, 30 requests per minute
 - Tracks request timestamps in a sliding window
 - Queues identifiers when domain is throttled
@@ -715,20 +730,12 @@ impl Purgatory {
         relays: HashSet<String>,
     );
 
-    /// Read the current announcement without removing it
-    pub fn find_announcement(
+    /// Promote announcement: remove from purgatory, return event for DB save
+    pub fn promote_announcement(
         &self,
         owner: &PublicKey,
         identifier: &str,
-    ) -> Option<AnnouncementPurgatoryEntry>;
-
-    /// Remove only the exact announcement that was durably handled
-    pub fn remove_announcement_event(
-        &self,
-        owner: &PublicKey,
-        identifier: &str,
-        event_id: &EventId,
-    ) -> bool;
+    ) -> Option<Event>;
 
     /// Get announcements by identifier (for authorization checks)
     pub fn get_announcements_by_identifier(
@@ -756,17 +763,17 @@ impl Purgatory {
     /// Add a state event to purgatory
     /// Automatically enqueues for sync with 3min delay
     pub fn add_state(&self, event: Event, identifier: String, author: PublicKey);
-
+    
     /// Add a PR event to purgatory
     /// Automatically enqueues for sync with 3min delay
     pub fn add_pr(&self, event: Event, event_id: String, commit: String);
-
+    
     /// Add a PR placeholder (git-data-first scenario)
     pub fn add_pr_placeholder(&self, event_id: String, commit: String);
 
     /// Find state events waiting for an identifier
     pub fn find_state(&self, identifier: &str) -> Vec<StatePurgatoryEntry>;
-
+    
     /// Find state events that match pushed refs (late binding)
     pub fn find_matching_states(
         &self,
@@ -774,21 +781,21 @@ impl Purgatory {
         pushed_updates: &[RefUpdate],
         local_refs: &HashMap<String, String>,
     ) -> Vec<Event>;
-
+    
     /// Find a PR entry by event ID
     pub fn find_pr(&self, event_id: &str) -> Option<PrPurgatoryEntry>;
-
+    
     /// Find a PR placeholder specifically (git-data-first)
     pub fn find_pr_placeholder(&self, event_id: &str) -> Option<String>;
 
     /// Remove all state events for an identifier
     pub fn remove_state(&self, identifier: &str);
-
+    
     /// Remove a specific state event by event ID
-    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId) -> bool;
-
+    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId);
+    
     /// Remove a PR entry
-    pub fn remove_pr(&self, event_id: &str) -> bool;
+    pub fn remove_pr(&self, event_id: &str);
 }
 ```
 
@@ -799,10 +806,10 @@ impl Purgatory {
     /// Remove expired entries (called every 60 seconds)
     /// Handles two-phase soft expiry for announcements
     pub fn cleanup(&self);
-
+    
     /// Extend expiry for state/PR entries about to be processed
     pub fn extend_expiry(&self, identifier: &str, event_ids: &[EventId], duration: Duration);
-
+    
     /// Check if an event previously expired (prevents re-sync loops)
     pub fn is_expired(&self, event_id: &EventId) -> bool;
 }
@@ -872,7 +879,17 @@ purgatory.extend_announcement_expiry(&owner_pk, &identifier, Duration::from_secs
 
 ### 5. Sync Registration (`src/sync/`)
 
-A background timer (`run_purgatory_announcement_sync`, every 5 seconds) ensures purgatory announcements are registered in `RepoSyncIndex` with `SyncLevel::StateOnly`. When an announcement is promoted, the `SelfSubscriber` upgrades it to `SyncLevel::Full`.
+A background timer (`run_purgatory_announcement_sync`, every 5 seconds) ensures purgatory announcements are registered in `RepoSyncIndex` with `SyncLevel::StateOnly`. It connects the announcement's relay hints before recovering rejected dependencies, walks accepted announcements to collect the recursive maintainer relay chain, and re-processes any dependency events still in the hot cache.
+
+If a dependency's full event has expired, the timer starts a background exact-ID
+request against all connected relays in that chain. Requests run in parallel and
+do not hold the sync-manager lock. Announcements are applied before state events;
+IDs remain in the cold index through empty or failed requests and are removed only
+after successful policy processing. Production retries are limited to once every
+30 seconds, with a five-second timeout per relay request.
+
+When an announcement is promoted, the `SelfSubscriber` upgrades it to
+`SyncLevel::Full`.
 
 ---
 
@@ -950,7 +967,6 @@ The protocol's 30-minute expiry creates a problem: without soft expiry, we'd eit
 ### 3. Purgatory Authorization is Critical
 
 Without checking purgatory during authorization, we have a deadlock:
-
 - State event goes to purgatory (no git data)
 - Push is rejected (no state in database)
 - Event never gets released
@@ -960,7 +976,6 @@ Without checking purgatory during authorization, we have a deadlock:
 ### 4. Late Binding for State Events
 
 Extracting refs at event arrival time doesn't work when:
-
 - Multiple state events arrive for same identifier
 - Git data for older state arrives after newer state received
 
@@ -969,7 +984,6 @@ Extracting refs at event arrival time doesn't work when:
 ### 5. Bidirectional Waiting for PR Events
 
 PR events can arrive before or after git data:
-
 - Event first → Wait for git push
 - Git first → Create placeholder, wait for event
 
@@ -993,4 +1007,4 @@ PR events can arrive before or after git data:
 
 ---
 
-_Part of the [ngit-grasp explanation docs](./)_
+*Part of the [ngit-grasp explanation docs](./)*

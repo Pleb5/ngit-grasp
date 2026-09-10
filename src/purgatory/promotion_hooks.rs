@@ -9,15 +9,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nostr_relay_builder::prelude::{Event, WritePolicy, WritePolicyResult};
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::PublicKey;
+use nostr_sdk::prelude::{Event, WritePolicy, WritePolicyResult};
 use tracing::{debug, info, warn};
 
 use crate::git::sync::{PurgatoryPromotionHooks, PurgatorySaveContext};
 use crate::nostr::builder::Nip34WritePolicy;
 use crate::nostr::events::RepositoryAnnouncement;
-use crate::nostr::lifecycle::DeletionService;
+use crate::nostr::lifecycle::{DeletionService, LifecycleWriteGuard};
 use crate::nostr::persistence::SaveContext;
 use crate::sync::rejected_index::{EventType, RejectedEventsIndex};
 
@@ -29,13 +29,13 @@ pub struct NostrPurgatoryPromotionHooks {
 }
 
 impl NostrPurgatoryPromotionHooks {
-    /// Run deletion recovery and accepted-event persistence hooks only.
+    /// Run deletion recovery and any configured rejected-event dependency hooks.
     pub fn recovery_only(write_policy: &Nip34WritePolicy) -> Self {
         Self {
             deletion: write_policy.deletion().clone(),
             write_policy: Some(Arc::new(write_policy.clone())),
-            rejected_events_index: None,
-            local_relay: None,
+            rejected_events_index: write_policy.rejected_events_index(),
+            local_relay: write_policy.local_relay(),
         }
     }
 
@@ -50,6 +50,68 @@ impl NostrPurgatoryPromotionHooks {
             write_policy: Some(write_policy),
             rejected_events_index: Some(rejected_events_index),
             local_relay,
+        }
+    }
+
+    async fn reprocess_state_dependencies(
+        &self,
+        write_policy: &Nip34WritePolicy,
+        rejected_events_index: &RejectedEventsIndex,
+        relay: &LocalRelay,
+        author: &PublicKey,
+        identifier: &str,
+    ) {
+        let (event_ids, hot_events) =
+            rejected_events_index.dependency_candidates(author, identifier, Some(EventType::State));
+        if !event_ids.is_empty() {
+            info!(
+                pubkey = %author,
+                identifier = %identifier,
+                dependency_event_count = event_ids.len(),
+                hot_cache_events = hot_events.len(),
+                "Found rejected state dependencies after purgatory announcement promotion"
+            );
+        }
+
+        let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        for state in hot_events {
+            info!(
+                event_id = %state.id,
+                pubkey = %author,
+                identifier = %identifier,
+                "Re-processing state event after purgatory announcement promotion"
+            );
+
+            match write_policy.admit_event(&state, &dummy_addr).await {
+                WritePolicyResult::Accept => {
+                    match write_policy
+                        .save_accepted_event(&state, SaveContext::HotCacheReprocess)
+                        .await
+                    {
+                        Ok(_) => {
+                            rejected_events_index.remove(&state.id);
+                            relay.notify_event(state.clone());
+                        }
+                        Err(e) => {
+                            warn!(
+                                event_id = %state.id,
+                                error = %e,
+                                "Failed to save re-processed state event"
+                            );
+                        }
+                    }
+                }
+                WritePolicyResult::Reject { status: true, .. } => {
+                    rejected_events_index.remove(&state.id);
+                    write_policy.purgatory().enqueue_sync_immediate(identifier);
+                }
+                _ => {
+                    warn!(
+                        event_id = %state.id,
+                        "State event still rejected after announcement promotion"
+                    );
+                }
+            }
         }
     }
 }
@@ -75,6 +137,37 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
             .await;
     }
 
+    async fn lock_announcement_promotion(
+        &self,
+        event: &Event,
+        identifier: &str,
+    ) -> Option<LifecycleWriteGuard> {
+        Some(
+            self.deletion
+                .lifecycle()
+                .write_repository(&event.pubkey.to_hex(), identifier)
+                .await,
+        )
+    }
+
+    async fn announcement_promotion_blocked(&self, event: &Event) -> bool {
+        self.deletion.gate(event).await.is_some()
+    }
+
+    async fn lock_event_promotion(
+        &self,
+        scopes: &[crate::nostr::lifecycle::RecoveryScope],
+    ) -> Vec<LifecycleWriteGuard> {
+        self.deletion
+            .lifecycle()
+            .write_repositories(scopes.iter().cloned())
+            .await
+    }
+
+    async fn event_promotion_blocked(&self, event: &Event) -> bool {
+        self.deletion.gate(event).await.is_some()
+    }
+
     async fn after_announcement_saved(&self, event: &Event) {
         let (Some(write_policy), Some(rejected_events_index), Some(relay)) = (
             self.write_policy.as_deref(),
@@ -88,33 +181,29 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
             return;
         };
 
-        if announcement.maintainers.is_empty() {
-            return;
-        }
-
         debug!(
             identifier = %announcement.identifier,
             event_id = %event.id,
             maintainer_count = announcement.maintainers.len(),
-            "Owner announcement promoted via git push, checking hot cache for rejected maintainer announcements"
+            "Owner announcement promoted from purgatory, checking hot cache for rejected maintainer announcements"
         );
 
         for maintainer_hex in &announcement.maintainers {
             match PublicKey::from_hex(maintainer_hex) {
                 Ok(maintainer_pubkey) => {
-                    let (removed, hot_events) = rejected_events_index.invalidate_and_get(
+                    let (event_ids, hot_events) = rejected_events_index.dependency_candidates(
                         &maintainer_pubkey,
                         &announcement.identifier,
                         Some(EventType::Announcement),
                     );
 
-                    if removed > 0 {
+                    if !event_ids.is_empty() {
                         info!(
                             maintainer = %maintainer_hex,
                             identifier = %announcement.identifier,
-                            removed_from_cold_index = removed,
+                            dependency_event_count = event_ids.len(),
                             hot_cache_events = hot_events.len(),
-                            "Invalidated rejected maintainer announcements after git push promotion"
+                            "Found rejected maintainer dependencies after purgatory promotion"
                         );
                     }
 
@@ -124,7 +213,7 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
                             event_id = %hot_event.id,
                             maintainer = %maintainer_hex,
                             identifier = %announcement.identifier,
-                            "Re-processing maintainer announcement from hot cache after git push promotion"
+                            "Re-processing maintainer announcement from hot cache after purgatory promotion"
                         );
 
                         match write_policy.admit_event(&hot_event, &dummy_addr).await {
@@ -134,7 +223,16 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
                                     .await
                                 {
                                     Ok(_) => {
+                                        rejected_events_index.remove(&hot_event.id);
                                         relay.notify_event(hot_event.clone());
+                                        self.reprocess_state_dependencies(
+                                            write_policy,
+                                            rejected_events_index,
+                                            relay,
+                                            &hot_event.pubkey,
+                                            &announcement.identifier,
+                                        )
+                                        .await;
                                         info!(
                                             event_id = %hot_event.id,
                                             "Maintainer announcement accepted and saved on re-processing"
@@ -167,5 +265,14 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
                 }
             }
         }
+
+        self.reprocess_state_dependencies(
+            write_policy,
+            rejected_events_index,
+            relay,
+            &event.pubkey,
+            &announcement.identifier,
+        )
+        .await;
     }
 }

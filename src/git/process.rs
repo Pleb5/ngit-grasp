@@ -158,6 +158,7 @@ pub fn process_state_with_git_data(
         result.refs_created += align_result.refs_created;
         result.refs_updated += align_result.refs_updated;
         result.refs_deleted += align_result.refs_deleted;
+        result.errors.extend(align_result.errors);
 
         tracing::info!(
             identifier = %state.identifier,

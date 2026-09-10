@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Restricted event-directed sync targets to globally reachable endpoints.
+  Relay and clone URLs from untrusted repository announcements and PR events
+  reached the proactive WebSocket and `git fetch` sinks after syntax-only
+  checks; production logs showed sync dialling `ws://localhost:3334`,
+  `ws://127.0.0.1:7334`, and a CGNAT address, so a crafted event could point
+  a public relay at loopback or internal infrastructure (SSRF). A fail-closed
+  outbound target policy now runs immediately before every event-directed
+  connection and git fetch: per-sink scheme allowlists, no credentials, no
+  local hostnames, and only globally reachable addresses for IP literals and
+  all DNS answers. Git fetches additionally pin the vetted DNS answers and
+  disable redirects, proxies, credential helpers, and alternate protocols.
+  Service admission and self-fetch filtering now compare parsed host and port
+  instead of substrings, so `gitnostr.com.attacker.example` no longer
+  satisfies a check for `gitnostr.com`. The operator-configured bootstrap
+  relay remains usable even when local; event URLs never inherit that
+  exception. The new `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS` flag (default
+  `false`) disables the reachability checks for tests and closed development
+  networks. Known limitation: relay-connection DNS is re-validated before
+  every dial but cannot be pinned through nostr-sdk's connector, leaving a
+  narrow DNS-rebinding window that needs upstream connector support.
+
+### Fixed
+
+- Fixed Git pushes reporting clean success when a required repository
+  announcement, state, or PR event was rejected or missing from the main
+  database after purgatory promotion. Promotion now verifies the exact event ID
+  before removing it, broadcasting it, counting it as released, or exposing the
+  terminal receive-pack flush. Late failures return a protocol-valid fatal
+  packet that explicitly warns that Git refs were already updated.
+- Fixed database errors permanently losing announcements by removing them from
+  purgatory before persistence. Retryable failures retain the exact pending
+  event and are retried by the background queue even when all Git objects are
+  already local. Exact event/repository retry markers survive graceful restart,
+  suppress normal expiry, and conditional removal protects replacements.
+- Fixed rejected state and PR saves being broadcast and removed as successful
+  promotions. Direct sync and hot-cache persistence now also require exact-ID
+  visibility before notifying subscribers.
+- Serialized announcement, state, and PR promotion with NIP-09/NIP-62 lifecycle
+  operations across every repository owner affected by recursive maintainer
+  authorization. Deletion gates are rechecked under those locks, and shutdown
+  drains active writes and promotions before saving purgatory state.
+- Hardened receive-pack finalization for standard and GRASP-06 pushes: late PR
+  validation is fail-closed, rejected refs use atomic expected-value deletion,
+  state/ref/HEAD failures retain events for retry, nonzero Git exits cannot
+  release a success flush, and sideband clients receive bounded keepalives and
+  fatal packets while exact event/ref verification completes.
+- Fixed malformed client messages tearing down the whole WebSocket connection.
+  A single unparseable message - in production, requests carrying invalid event
+  IDs that fail with `Invalid input length 64` - closed the session, forcing
+  clients to reconnect and re-subscribe. Invalid messages are now answered with
+  a `NOTICE` and the connection stays open. Fixed upstream in rust-nostr and
+  picked up by upgrading to `0.45.0-alpha.8`.
+- Fixed proactive sync losing repository events when public relays cap active
+  subscriptions. Compatible GRASP filters now share bounded NIP-01 REQs while
+  retaining per-filter history pagination.
+- Fixed repeated relay rate-limit notices extending the cooldown indefinitely.
+  Notices during an active cooldown keep its original deadline, while a new
+  rejection after recovery begins a fresh cooldown.
+- Removed superseded same-author repository states from purgatory after their
+  replacement is promoted when the locally available Git data cannot
+  reconstruct them. Reconstructable rollback states and other maintainers'
+  states are retained.
+
+## [2.0.0] - 2026-07-27
+
+### Breaking changes
+
+- Removed `--relay-owner-nsec` because command-line secrets are exposed through
+  process listings and service diagnostics. Use the `relay_owner_nsec` systemd
+  credential, `NGIT_RELAY_OWNER_NSEC`, or `.relay-owner.nsec`. The NixOS
+  `relayOwnerNsecFile` option remains supported and now supplies a protected
+  systemd credential.
+- Removed the hidden `repair-deletion-requests` command and the public
+  `ngit_grasp::repair_deletion_requests` module. Deletion-request lifecycle
+  reconciliation now runs automatically.
+- Added four deletion-request retention fields to the public `Config` struct.
+  Rust consumers that construct `Config` with a struct literal must provide
+  them.
+
+### Added
+
+- Added configurable bounded retention for NIP-09 deletion requests and NIP-62
+  request-to-vanish events, with cleanup telemetry for operators.
+
+### Changed
+
+- Deletion requests now move through a bounded served and gating lifecycle
+  based on whether they affected accepted events. Retention catch-up runs in
+  the background after the relay and synchronization workers start.
+- Deletion-disrespector mode now applies to both NIP-09 deletion requests and
+  NIP-62 request-to-vanish events.
+
+### Fixed
+
+- Fixed maintainer invitation acceptance and synchronization across owner-only,
+  invitee-only, shared, and temporarily unavailable GRASP servers. Acceptance
+  now converges without an invitee state event or additional Git push, handles
+  an invitee repository that already exists, and preserves the one-way
+  authority granted by an invitation before reciprocal acceptance.
+- Kept invitation recovery responsive during restarts, rate limits, large relay
+  sets, and expired dependency caches by bounding actor work, retaining exact
+  relay hints, and keeping connection and subscription retries scheduler-owned.
+- Fixed promoted repositories remaining on state-only GRASP sync filters, which
+  prevented remote issues, patches, and pull requests from being discovered
+  after their Git data arrived.
+- Delayed the terminal smart-HTTP receive-pack flush until matching repository
+  events are promoted and queryable. Sideband clients receive progress during
+  long Git processing and post-push repository alignment.
+- Batched the one-time deletion-request lifecycle migration so large databases
+  do not remain unavailable while historical requests are reconciled.
+- Applied NIP-01's lowest-event-ID tie-break to same-second repository state
+  replacements in purgatory.
+
+### Security
+
+- Kept relay-owner private keys out of process arguments by loading NixOS
+  secret files through a protected systemd credential. Empty or invalid
+  configured keys now stop startup instead of rotating identity, generated
+  fallback keys use mode `0600`, and existing fallback files are restricted
+  before being read.
+
 ## [1.2.0] - 2026-07-06
 
 ### Fixed
@@ -67,7 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release of ngit-grasp, a GRASP relay implementation in Rust.
 
-[unreleased]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.2.0...HEAD
+[unreleased]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.0.0...HEAD
+[2.0.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.2.0...v2.0.0
 [1.2.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.1.0...v1.2.0
 [1.1.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.0.2...v1.1.0
 [1.0.2]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.0.1...v1.0.2

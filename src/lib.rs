@@ -6,7 +6,7 @@ pub mod grasp06;
 pub mod http;
 pub mod metrics;
 pub mod nostr;
+pub mod outbound;
 pub mod purgatory;
-pub mod repair_deletion_requests;
 pub mod server;
 pub mod sync;

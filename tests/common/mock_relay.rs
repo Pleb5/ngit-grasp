@@ -43,7 +43,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use nostr_relay_builder::prelude::*;
+use nostr_sdk::prelude::*;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -72,6 +72,19 @@ impl MockRelay {
     /// The relay accepts all events without validation and stores them
     /// in an in-memory database.
     pub async fn start() -> Self {
+        Self::start_with_rate_limit(RateLimit::default()).await
+    }
+
+    /// Start a mock relay with a custom per-connection active REQ limit.
+    pub async fn start_with_max_reqs(max_reqs: usize) -> Self {
+        Self::start_with_rate_limit(RateLimit {
+            max_reqs,
+            ..RateLimit::default()
+        })
+        .await
+    }
+
+    async fn start_with_rate_limit(rate_limit: RateLimit) -> Self {
         // Create and bind listener (eliminates port race condition)
         let std_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind to random port");
@@ -87,7 +100,7 @@ impl MockRelay {
         let listener =
             TcpListener::from_std(std_listener).expect("Failed to convert to tokio listener");
 
-        Self::start_with_listener(listener, port).await
+        Self::start_with_listener(listener, port, rate_limit).await
     }
 
     /// Start a mock relay on a specific port.
@@ -96,13 +109,13 @@ impl MockRelay {
         let listener = TcpListener::bind(addr)
             .await
             .expect("Failed to bind to address");
-        Self::start_with_listener(listener, port).await
+        Self::start_with_listener(listener, port, RateLimit::default()).await
     }
 
     /// Internal method to start the relay with an existing listener.
-    async fn start_with_listener(listener: TcpListener, port: u16) -> Self {
+    async fn start_with_listener(listener: TcpListener, port: u16, rate_limit: RateLimit) -> Self {
         // Create a simple relay with no write policy (accepts all events)
-        let relay = LocalRelayBuilder::default().build();
+        let relay = LocalRelayBuilder::default().rate_limit(rate_limit).build();
 
         // Create shutdown channel
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -167,6 +180,11 @@ impl MockRelay {
     /// Get the relay WebSocket URL.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Get the relay domain as a host and port.
+    pub fn domain(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 
     /// Stop the mock relay.
@@ -249,8 +267,8 @@ async fn handle_request(
 
 /// Derive the Sec-WebSocket-Accept key from the request key.
 fn derive_accept_key(request_key: &[u8]) -> String {
-    use nostr::hashes::sha1::Hash as Sha1Hash;
-    use nostr::hashes::{Hash, HashEngine};
+    use bitcoin_hashes::sha1::Hash as Sha1Hash;
+    use bitcoin_hashes::{Hash, HashEngine};
 
     const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -289,6 +307,9 @@ async fn wait_for_server_ready(port: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Disambiguate from `nostr_sdk::local_relay::MockRelay`, which the SDK
+    // prelude also exports since the relay builder was merged into nostr-sdk.
+    use super::MockRelay;
     use nostr_sdk::prelude::*;
     use std::time::Duration;
 
@@ -321,7 +342,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         // Create and send a simple event
-        let event = EventBuilder::text_note("Test note from MockRelay test")
+        let event = EventBuilder::new(Kind::TextNote, "Test note from MockRelay test")
             .finalize(&keys)
             .expect("Failed to sign event");
 

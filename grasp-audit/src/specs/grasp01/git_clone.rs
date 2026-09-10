@@ -15,11 +15,11 @@
 //! cd grasp-audit && nix develop -c bash test-ngit-relay.sh --mode test
 //! ```
 
+use crate::git_command;
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
 use std::fs;
-use std::process::Command;
 
 /// Test suite for Git clone operations
 pub struct GitCloneTests;
@@ -38,7 +38,7 @@ impl GitCloneTests {
 
     /// Test that a repository can be cloned via Git HTTP backend
     ///
-    /// Spec: Line 28 of ../grasp/01.md
+    /// Spec: Line 32 of ../grasp/01.md
     /// This test:
     /// 1. Creates a repository announcement
     /// 2. Waits for repository creation
@@ -106,7 +106,7 @@ impl GitCloneTests {
         let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
 
         // Attempt to clone the repository
-        let output = Command::new("git")
+        let output = git_command()
             .args(["clone", &clone_url, clone_path.to_str().unwrap()])
             .env("GIT_TERMINAL_PROMPT", "0") // Disable password prompts
             .output();
@@ -162,7 +162,7 @@ impl GitCloneTests {
 
     /// Test clone URL format validation
     ///
-    /// Spec: Line 28 of ../grasp/01.md
+    /// Spec: Line 32 of ../grasp/01.md
     /// This test verifies:
     /// 1. URLs follow the pattern http://domain/npub/identifier.git
     /// 2. Invalid URLs are rejected properly
@@ -229,9 +229,8 @@ impl GitCloneTests {
 
         let invalid_url = format!("http://{}/invalid/path", relay_domain);
 
-        let output = Command::new("git")
+        let output = git_command()
             .args(["clone", &invalid_url, clone_path.to_str().unwrap()])
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .unwrap();
 
@@ -258,10 +257,10 @@ impl GitCloneTests {
 
     /// Test that SHA1 capabilities are advertised in git-upload-pack
     ///
-    /// Spec: Line 36 of ../grasp/01.md
+    /// Spec: Line 40 of ../grasp/01.md
     /// GRASP-01 requires:
-    /// "MUST include `allow-reachable-sha1-in-want` and `allow-tip-sha1-in-want`
-    /// in advertisement and serve available oids."
+    /// "MUST include `allow-reachable-sha1-in-want`, `allow-tip-sha1-in-want`, and
+    /// `uploadpack.allowFilter` in advertisement and serve available oids and filtered requests."
     ///
     /// This test verifies:
     /// 1. The info/refs endpoint returns the capabilities

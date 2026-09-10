@@ -9,7 +9,7 @@
 //!
 //! 2. **Cold Index (Tier 2)**: Stores metadata only for 7 days
 //!    - Prevents repeated downloads of rejected events
-//!    - Enables invalidation when dependencies change
+//!    - Retains exact IDs for dependency recovery after full events expire
 //!    - Typical memory: ~1 MB
 //!
 //! # Problem Solved
@@ -18,16 +18,17 @@
 //!
 //! ```text
 //! 00:00 - Maintainer announcement rejected → Event discarded
-//! 00:02 - Owner announcement accepted (lists maintainer) → Want to re-process
-//! 00:02 - ❌ Maintainer announcement GONE → Must wait 24h for next sync
+//! 00:03 - Owner announcement accepted (lists maintainer) → Want to re-process
+//! 00:03 - ❌ Maintainer announcement GONE → Completed historic sync will not fetch it
 //! ```
 //!
 //! With the two-tier system:
 //!
 //! ```text
 //! 00:00 - Maintainer announcement rejected → Stored in hot cache + cold index
-//! 00:02 - Owner announcement accepted → Invalidate + get from hot cache
-//! 00:02 - ✅ Re-process immediately → Accepted in <1 second
+//! 00:03 - Full event expired, but its cold-index ID remains available
+//! 00:03 - Exact-ID request recovers the event from the maintainer relay chain
+//! 00:03 - ✅ Remove from both tiers only after policy processing succeeds
 //! ```
 //!
 //! # Architecture
@@ -40,17 +41,18 @@
 //! │ - Auto-expires after 2 minutes                              │
 //! │ - Memory: ~200 KB typical, ~20 MB worst case                │
 //! └─────────────────────────────────────────────────────────────┘
-//!                         │
-//!                         │ After 2 minutes
-//!                         ▼
+//!                         +
 //! ┌─────────────────────────────────────────────────────────────┐
 //! │ Tier 2: Cold Index (7 days)                                 │
 //! │ - Stores METADATA only (event_id, pubkey, identifier)       │
 //! │ - Prevents repeated downloads                               │
-//! │ - Enables invalidation                                      │
+//! │ - Enables targeted recovery after the full event expires    │
 //! │ - Memory: ~1 MB typical                                     │
 //! └─────────────────────────────────────────────────────────────┘
 //! ```
+//!
+//! Rejected events enter both tiers at the same time. Expiry removes only the
+//! full hot-cache copy; the cold metadata remains until success or cold expiry.
 //!
 //! # Usage
 //!
@@ -72,17 +74,17 @@
 //!     RejectionReason::DoesNotListService,
 //! );
 //!
-//! // Later, when owner announcement accepted...
-//! let (removed, hot_events) = index.invalidate_and_get(
+//! // Later, when the owner announcement arrives...
+//! let (event_ids, hot_events) = index.dependency_candidates(
 //!     &maintainer_pubkey,
 //!     "my-repo",
 //!     Some(EventType::Announcement),
 //! );
 //!
-//! // Re-process events from hot cache immediately
-//! for event in hot_events {
-//!     process_event(&event).await;
-//! }
+//! // Re-process `hot_events` immediately. For candidate IDs without a full
+//! // hot-cache event, request that exact event from the recursive maintainer
+//! // relay chain. Keep each entry indexed until policy processing succeeds,
+//! // then call `index.remove(&event_id)`.
 //! ```
 
 use nostr_sdk::prelude::{Event, EventId, PublicKey};
@@ -138,6 +140,7 @@ struct HotCacheEntry {
     pubkey: PublicKey,
     identifier: String,
     event_type: EventType,
+    relay_hints: HashSet<String>,
     #[allow(dead_code)] // Used for metrics/debugging in future
     reason: RejectionReason,
     cached_at: Instant,
@@ -152,6 +155,8 @@ struct SerializableHotCacheEntry {
     pubkey: PublicKey,
     identifier: String,
     event_type: EventType,
+    #[serde(default)]
+    relay_hints: HashSet<String>,
     reason: RejectionReason,
     /// Duration since saved_at when this entry was cached
     cached_at_offset_secs: u64,
@@ -165,6 +170,7 @@ struct ColdIndexEntry {
     pubkey: PublicKey,
     identifier: String,
     event_type: EventType,
+    relay_hints: HashSet<String>,
     #[allow(dead_code)] // Used for metrics/debugging in future
     reason: RejectionReason,
     rejected_at: Instant,
@@ -178,6 +184,8 @@ struct SerializableColdIndexEntry {
     pubkey: PublicKey,
     identifier: String,
     event_type: EventType,
+    #[serde(default)]
+    relay_hints: HashSet<String>,
     reason: RejectionReason,
     /// Duration since saved_at when this entry was rejected
     rejected_at_offset_secs: u64,
@@ -235,6 +243,7 @@ impl HotCache {
     }
 
     /// Add event to hot cache
+    #[cfg(test)]
     fn add(
         &self,
         event: Event,
@@ -243,11 +252,31 @@ impl HotCache {
         event_type: EventType,
         reason: RejectionReason,
     ) {
+        self.add_with_relay_hints(
+            event,
+            pubkey,
+            identifier,
+            event_type,
+            HashSet::new(),
+            reason,
+        );
+    }
+
+    fn add_with_relay_hints(
+        &self,
+        event: Event,
+        pubkey: PublicKey,
+        identifier: String,
+        event_type: EventType,
+        relay_hints: HashSet<String>,
+        reason: RejectionReason,
+    ) {
         let entry = HotCacheEntry {
             event,
             pubkey,
             identifier,
             event_type,
+            relay_hints,
             reason,
             cached_at: Instant::now(),
         };
@@ -271,7 +300,6 @@ impl HotCache {
         entries
             .values()
             .filter(|entry| {
-                // Check if entry matches and hasn't expired
                 let matches_type = event_type.is_none_or(|et| entry.event_type == et);
                 entry.pubkey == *pubkey
                     && entry.identifier == identifier
@@ -280,6 +308,34 @@ impl HotCache {
             })
             .map(|entry| entry.event.clone())
             .collect()
+    }
+
+    /// Get unexpired events whose rejection can be resolved by maintainer metadata.
+    fn get_dependency_events(
+        &self,
+        pubkey: &PublicKey,
+        identifier: &str,
+        event_type: Option<EventType>,
+    ) -> Vec<Event> {
+        let entries = self.entries.read().unwrap();
+        let now = Instant::now();
+
+        entries
+            .values()
+            .filter(|entry| {
+                let matches_type = event_type.is_none_or(|et| entry.event_type == et);
+                entry.pubkey == *pubkey
+                    && entry.identifier == identifier
+                    && matches_type
+                    && entry.reason != RejectionReason::Other
+                    && now.duration_since(entry.cached_at) < self.expiry_duration
+            })
+            .map(|entry| entry.event.clone())
+            .collect()
+    }
+
+    fn remove(&self, event_id: &EventId) {
+        self.entries.write().unwrap().remove(event_id);
     }
 
     /// Remove expired entries from hot cache
@@ -326,6 +382,7 @@ impl ColdIndex {
     }
 
     /// Add metadata to cold index
+    #[cfg(test)]
     fn add(
         &self,
         event_id: EventId,
@@ -334,15 +391,41 @@ impl ColdIndex {
         event_type: EventType,
         reason: RejectionReason,
     ) {
+        self.add_with_relay_hints(
+            event_id,
+            pubkey,
+            identifier,
+            event_type,
+            HashSet::new(),
+            reason,
+        );
+    }
+
+    fn add_with_relay_hints(
+        &self,
+        event_id: EventId,
+        pubkey: PublicKey,
+        identifier: String,
+        event_type: EventType,
+        relay_hints: HashSet<String>,
+        reason: RejectionReason,
+    ) {
+        let mut entries = self.entries.write().unwrap();
+        if let Some(entry) = entries.get_mut(&event_id) {
+            entry.relay_hints.extend(relay_hints);
+            return;
+        }
+
         let entry = ColdIndexEntry {
             pubkey,
             identifier,
             event_type,
+            relay_hints,
             reason,
             rejected_at: Instant::now(),
         };
 
-        self.entries.write().unwrap().insert(event_id, entry);
+        entries.insert(event_id, entry);
     }
 
     /// Check if event is in cold index
@@ -373,12 +456,62 @@ impl ColdIndex {
         let initial_count = entries.len();
 
         entries.retain(|_, entry| {
-            // Keep entries that DON'T match the maintainer/identifier/type
             let matches_type = event_type.is_none_or(|et| entry.event_type == et);
             !(entry.pubkey == *maintainer_pubkey && entry.identifier == identifier && matches_type)
         });
 
         initial_count - entries.len()
+    }
+
+    /// Find unexpired IDs whose rejection can be resolved by maintainer metadata.
+    fn dependency_event_ids(
+        &self,
+        maintainer_pubkey: &PublicKey,
+        identifier: &str,
+        event_type: Option<EventType>,
+    ) -> Vec<EventId> {
+        let entries = self.entries.read().unwrap();
+        let now = Instant::now();
+
+        entries
+            .iter()
+            .filter_map(|(event_id, entry)| {
+                let matches_type = event_type.is_none_or(|et| entry.event_type == et);
+                (entry.pubkey == *maintainer_pubkey
+                    && entry.identifier == identifier
+                    && matches_type
+                    && entry.reason != RejectionReason::Other
+                    && now.duration_since(entry.rejected_at) < self.expiry_duration)
+                    .then_some(*event_id)
+            })
+            .collect()
+    }
+
+    fn dependency_relay_hints(
+        &self,
+        maintainer_pubkey: &PublicKey,
+        identifier: &str,
+        event_type: Option<EventType>,
+    ) -> HashSet<String> {
+        let entries = self.entries.read().unwrap();
+        let now = Instant::now();
+
+        entries
+            .values()
+            .filter(|entry| {
+                let matches_type = event_type.is_none_or(|et| entry.event_type == et);
+                entry.pubkey == *maintainer_pubkey
+                    && entry.identifier == identifier
+                    && matches_type
+                    && entry.reason != RejectionReason::Other
+                    && now.duration_since(entry.rejected_at) < self.expiry_duration
+            })
+            .flat_map(|entry| entry.relay_hints.iter().cloned())
+            .collect()
+    }
+
+    fn remove(&self, event_id: &EventId) {
+        self.entries.write().unwrap().remove(event_id);
     }
 
     /// Remove expired entries from cold index
@@ -486,21 +619,36 @@ impl RejectedEventsIndex {
         identifier: String,
         reason: RejectionReason,
     ) {
+        self.add_announcement_from_relay(event, pubkey, identifier, reason, None);
+    }
+
+    pub fn add_announcement_from_relay(
+        &self,
+        event: Event,
+        pubkey: PublicKey,
+        identifier: String,
+        reason: RejectionReason,
+        relay_url: Option<String>,
+    ) {
+        let relay_hints: HashSet<String> = relay_url.into_iter().collect();
+
         // Add to hot cache (full event)
-        self.hot_cache.add(
+        self.hot_cache.add_with_relay_hints(
             event.clone(),
             pubkey,
             identifier.clone(),
             EventType::Announcement,
+            relay_hints.clone(),
             reason,
         );
 
         // Add to cold index (metadata only)
-        self.cold_index.add(
+        self.cold_index.add_with_relay_hints(
             event.id,
             pubkey,
             identifier,
             EventType::Announcement,
+            relay_hints,
             reason,
         );
 
@@ -523,18 +671,38 @@ impl RejectedEventsIndex {
         identifier: String,
         reason: RejectionReason,
     ) {
+        self.add_state_from_relay(event, pubkey, identifier, reason, None);
+    }
+
+    pub fn add_state_from_relay(
+        &self,
+        event: Event,
+        pubkey: PublicKey,
+        identifier: String,
+        reason: RejectionReason,
+        relay_url: Option<String>,
+    ) {
+        let relay_hints: HashSet<String> = relay_url.into_iter().collect();
+
         // Add to hot cache (full event)
-        self.hot_cache.add(
+        self.hot_cache.add_with_relay_hints(
             event.clone(),
             pubkey,
             identifier.clone(),
             EventType::State,
+            relay_hints.clone(),
             reason,
         );
 
         // Add to cold index (metadata only)
-        self.cold_index
-            .add(event.id, pubkey, identifier, EventType::State, reason);
+        self.cold_index.add_with_relay_hints(
+            event.id,
+            pubkey,
+            identifier,
+            EventType::State,
+            relay_hints,
+            reason,
+        );
 
         // Update metrics
         self.update_metrics_for_type("state");
@@ -604,6 +772,41 @@ impl RejectedEventsIndex {
         self.update_metrics_for_type(type_label);
 
         (removed, events)
+    }
+
+    /// Get dependency-resolvable rejected IDs and any unexpired full events.
+    ///
+    /// This is intentionally non-destructive. A caller may fetch the exact IDs
+    /// from a relay while the cold index continues suppressing broad duplicate
+    /// downloads, then call [`Self::remove`] only after processing succeeds.
+    pub fn dependency_candidates(
+        &self,
+        pubkey: &PublicKey,
+        identifier: &str,
+        event_type: Option<EventType>,
+    ) -> (Vec<EventId>, Vec<Event>) {
+        (
+            self.cold_index
+                .dependency_event_ids(pubkey, identifier, event_type),
+            self.hot_cache
+                .get_dependency_events(pubkey, identifier, event_type),
+        )
+    }
+
+    pub fn dependency_relay_hints(
+        &self,
+        pubkey: &PublicKey,
+        identifier: &str,
+        event_type: Option<EventType>,
+    ) -> HashSet<String> {
+        self.cold_index
+            .dependency_relay_hints(pubkey, identifier, event_type)
+    }
+
+    /// Remove a successfully processed event from both rejected-event tiers.
+    pub fn remove(&self, event_id: &EventId) {
+        self.hot_cache.remove(event_id);
+        self.cold_index.remove(event_id);
     }
 
     /// Clean up expired entries from both tiers
@@ -695,6 +898,7 @@ impl RejectedEventsIndex {
                     pubkey: entry.pubkey,
                     identifier: entry.identifier.clone(),
                     event_type: entry.event_type,
+                    relay_hints: entry.relay_hints.clone(),
                     reason: entry.reason,
                     cached_at_offset_secs,
                 };
@@ -713,6 +917,7 @@ impl RejectedEventsIndex {
                     pubkey: entry.pubkey,
                     identifier: entry.identifier.clone(),
                     event_type: entry.event_type,
+                    relay_hints: entry.relay_hints.clone(),
                     reason: entry.reason,
                     rejected_at_offset_secs,
                 };
@@ -788,6 +993,7 @@ impl RejectedEventsIndex {
                 pubkey: serializable_entry.pubkey,
                 identifier: serializable_entry.identifier,
                 event_type: serializable_entry.event_type,
+                relay_hints: serializable_entry.relay_hints,
                 reason: serializable_entry.reason,
                 cached_at,
             };
@@ -808,6 +1014,7 @@ impl RejectedEventsIndex {
                 pubkey: serializable_entry.pubkey,
                 identifier: serializable_entry.identifier,
                 event_type: serializable_entry.event_type,
+                relay_hints: serializable_entry.relay_hints,
                 reason: serializable_entry.reason,
                 rejected_at,
             };
@@ -829,11 +1036,11 @@ impl RejectedEventsIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_sdk::prelude::{FinalizeUnsignedEvent, Keys, SignEvent};
+    use nostr_sdk::prelude::{EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SignEvent};
 
     async fn create_test_event() -> Event {
         let keys = Keys::generate();
-        let unsigned = nostr_sdk::prelude::EventBuilder::text_note("test")
+        let unsigned = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "test")
             .finalize_unsigned(keys.public_key());
         keys.sign_event(unsigned).unwrap()
     }
@@ -858,6 +1065,59 @@ mod tests {
         let retrieved = cache.get_maintainer_events(&pubkey, &identifier, None);
         assert_eq!(retrieved.len(), 1);
         assert_eq!(retrieved[0].id, event.id);
+    }
+
+    #[tokio::test]
+    async fn test_cold_dependency_relay_hints_are_unioned_and_persisted() {
+        let index = RejectedEventsIndex::new(Duration::from_millis(1), Duration::from_secs(604800));
+        let event = create_test_event().await;
+        let identifier = "relay-hint-recovery".to_string();
+        let reason = RejectionReason::MaintainerNotYetValid;
+
+        index.add_announcement_from_relay(
+            event.clone(),
+            event.pubkey,
+            identifier.clone(),
+            reason,
+            Some("wss://relay-a.example".to_string()),
+        );
+        index.add_announcement_from_relay(
+            event.clone(),
+            event.pubkey,
+            identifier.clone(),
+            reason,
+            Some("wss://relay-b.example".to_string()),
+        );
+
+        assert_eq!(
+            index
+                .dependency_relay_hints(&event.pubkey, &identifier, Some(EventType::Announcement),),
+            HashSet::from([
+                "wss://relay-a.example".to_string(),
+                "wss://relay-b.example".to_string(),
+            ])
+        );
+
+        let directory = tempfile::tempdir().expect("Failed to create cache directory");
+        let path = directory.path().join("rejected-events-cache.json");
+        index.save_to_disk(&path).expect("Failed to save cache");
+
+        let restored =
+            RejectedEventsIndex::new(Duration::from_millis(1), Duration::from_secs(604800));
+        restored
+            .restore_from_disk(&path)
+            .expect("Failed to restore cache");
+        assert_eq!(
+            restored.dependency_relay_hints(
+                &event.pubkey,
+                &identifier,
+                Some(EventType::Announcement),
+            ),
+            HashSet::from([
+                "wss://relay-a.example".to_string(),
+                "wss://relay-b.example".to_string(),
+            ])
+        );
     }
 
     #[tokio::test]
@@ -1022,8 +1282,49 @@ mod tests {
 
         assert_eq!(removed, 1); // Removed from cold index
         assert_eq!(hot_events.len(), 0); // Hot cache expired - miss!
+    }
 
-        // This is expected: events arrive >2 minutes apart, must wait for next sync
+    #[tokio::test]
+    async fn test_expired_dependency_candidate_keeps_id_for_targeted_refetch() {
+        let index =
+            RejectedEventsIndex::new(Duration::from_millis(50), Duration::from_secs(604800));
+        let keys = Keys::generate();
+        let dependency_event = keys
+            .sign_event(
+                EventBuilder::new(Kind::TextNote, "dependency")
+                    .finalize_unsigned(keys.public_key()),
+            )
+            .unwrap();
+        let permanent_event = keys
+            .sign_event(
+                EventBuilder::new(Kind::TextNote, "permanent").finalize_unsigned(keys.public_key()),
+            )
+            .unwrap();
+        let pubkey = keys.public_key();
+        let identifier = "test-repo".to_string();
+
+        index.add_state(
+            dependency_event.clone(),
+            pubkey,
+            identifier.clone(),
+            RejectionReason::MaintainerNotYetValid,
+        );
+        index.add_state(
+            permanent_event.clone(),
+            pubkey,
+            identifier.clone(),
+            RejectionReason::Other,
+        );
+
+        std::thread::sleep(Duration::from_millis(60));
+
+        let (event_ids, hot_events) =
+            index.dependency_candidates(&pubkey, &identifier, Some(EventType::State));
+
+        assert_eq!(event_ids, vec![dependency_event.id]);
+        assert!(hot_events.is_empty());
+        assert!(index.contains(&dependency_event.id));
+        assert!(index.contains(&permanent_event.id));
     }
 
     #[tokio::test]
@@ -1033,11 +1334,11 @@ mod tests {
         let keys1 = Keys::generate();
         let keys2 = Keys::generate();
 
-        let unsigned1 = nostr_sdk::prelude::EventBuilder::text_note("test1")
+        let unsigned1 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "test1")
             .finalize_unsigned(keys1.public_key());
         let event1 = keys1.sign_event(unsigned1).unwrap();
 
-        let unsigned2 = nostr_sdk::prelude::EventBuilder::text_note("test2")
+        let unsigned2 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "test2")
             .finalize_unsigned(keys2.public_key());
         let event2 = keys2.sign_event(unsigned2).unwrap();
 
@@ -1078,12 +1379,12 @@ mod tests {
         let keys = Keys::generate();
 
         // Create an announcement event
-        let unsigned_ann = nostr_sdk::prelude::EventBuilder::text_note("announcement")
+        let unsigned_ann = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "announcement")
             .finalize_unsigned(keys.public_key());
         let event_ann = keys.sign_event(unsigned_ann).unwrap();
 
         // Create a state event
-        let unsigned_state = nostr_sdk::prelude::EventBuilder::text_note("state")
+        let unsigned_state = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "state")
             .finalize_unsigned(keys.public_key());
         let event_state = keys.sign_event(unsigned_state).unwrap();
 
@@ -1138,12 +1439,12 @@ mod tests {
         let keys = Keys::generate();
 
         // Create an announcement event
-        let unsigned_ann = nostr_sdk::prelude::EventBuilder::text_note("announcement")
+        let unsigned_ann = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "announcement")
             .finalize_unsigned(keys.public_key());
         let event_ann = keys.sign_event(unsigned_ann).unwrap();
 
         // Create a state event
-        let unsigned_state = nostr_sdk::prelude::EventBuilder::text_note("state")
+        let unsigned_state = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "state")
             .finalize_unsigned(keys.public_key());
         let event_state = keys.sign_event(unsigned_state).unwrap();
 
@@ -1285,11 +1586,11 @@ mod tests {
         let keys = Keys::generate();
 
         // Create two events
-        let unsigned1 = nostr_sdk::prelude::EventBuilder::text_note("event1")
+        let unsigned1 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "event1")
             .finalize_unsigned(keys.public_key());
         let event1 = keys.sign_event(unsigned1).unwrap();
 
-        let unsigned2 = nostr_sdk::prelude::EventBuilder::text_note("event2")
+        let unsigned2 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "event2")
             .finalize_unsigned(keys.public_key());
         let event2 = keys.sign_event(unsigned2).unwrap();
 
@@ -1498,12 +1799,12 @@ mod tests {
         let keys = Keys::generate();
 
         // Create announcement event
-        let unsigned_ann = nostr_sdk::prelude::EventBuilder::text_note("announcement")
+        let unsigned_ann = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "announcement")
             .finalize_unsigned(keys.public_key());
         let event_ann = keys.sign_event(unsigned_ann).unwrap();
 
         // Create state event
-        let unsigned_state = nostr_sdk::prelude::EventBuilder::text_note("state")
+        let unsigned_state = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "state")
             .finalize_unsigned(keys.public_key());
         let event_state = keys.sign_event(unsigned_state).unwrap();
 
@@ -1553,15 +1854,15 @@ mod tests {
         let keys = Keys::generate();
 
         // Create events with different rejection reasons
-        let unsigned1 = nostr_sdk::prelude::EventBuilder::text_note("event1")
+        let unsigned1 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "event1")
             .finalize_unsigned(keys.public_key());
         let event1 = keys.sign_event(unsigned1).unwrap();
 
-        let unsigned2 = nostr_sdk::prelude::EventBuilder::text_note("event2")
+        let unsigned2 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "event2")
             .finalize_unsigned(keys.public_key());
         let event2 = keys.sign_event(unsigned2).unwrap();
 
-        let unsigned3 = nostr_sdk::prelude::EventBuilder::text_note("event3")
+        let unsigned3 = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "event3")
             .finalize_unsigned(keys.public_key());
         let event3 = keys.sign_event(unsigned3).unwrap();
 

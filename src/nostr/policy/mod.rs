@@ -17,7 +17,7 @@ pub(crate) use result::{
 };
 
 pub use announcement::{AnnouncementPolicy, AnnouncementResult};
-pub use pr_event::PrEventPolicy;
+pub use pr_event::{PrEventPolicy, PrGitDataStatus};
 pub use related::{ReferenceResult, RelatedEventPolicy};
 pub use state::{StatePolicy, StateResult};
 
@@ -26,7 +26,7 @@ pub use crate::git::sync::AlignmentResult;
 
 use super::SharedDatabase;
 use crate::purgatory::Purgatory;
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use std::sync::Arc;
 
 /// Shared context for all sub-policies

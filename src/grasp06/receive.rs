@@ -1,6 +1,6 @@
 //! GRASP-06 `/prs/` `git-receive-pack` handler.
 //!
-//! Spec 06.md line 15:
+//! Spec 06.md line 13:
 //!
 //! > MUST accept pushes to `refs/nostr/<event-id>`. MUST reject pushes to any
 //! > other ref namespace.
@@ -31,12 +31,8 @@
 //!    immediately returns an HTTP response whose body is backed by a bounded
 //!    channel. From this point on Hyper can stream stdout to the client while a
 //!    detached task owns the subprocess, stderr, and all post-push work.
-//! 5. In the detached task, each stdout chunk is forwarded as it is read. If Git
-//!    exits with a protocol-level error before writing stdout, the task sends a
-//!    Git `ERR` pkt-line through the same stream so clients still see a normal
-//!    receive-pack failure. If stdout has already been sent, the task cannot
-//!    safely append a late protocol error without corrupting the Git stream, so
-//!    it logs and performs cleanup instead.
+//! 5. In the detached task, stdout is streamed while the terminal flush is held.
+//!    If Git itself fails, the task sends a Git `ERR` pkt-line when possible.
 //! 6. After a successful receive-pack, for each accepted
 //!    `refs/nostr/<event-id>` ref, re-runs the shared pre-validation as a
 //!    **race safety net** — an event for one of the pushed ids may have arrived
@@ -51,9 +47,10 @@
 //!    errors, client disconnects, and subprocess I/O failures, so a failed push
 //!    that has just initialised an empty repo does not leak it.
 //! 8. Finally, on successful pushes where the repo still exists, the detached
-//!    task triggers the standard purgatory-release path via
-//!    [`crate::git::sync::process_newly_available_git_data`] so PR events already
-//!    in purgatory waiting for these commits get promoted.
+//!    task triggers the standard purgatory-release path and verifies every PR
+//!    event that authorized the push by exact ID. The retained flush is released
+//!    only after verification; otherwise a protocol error reports that Git refs
+//!    changed but GRASP finalization failed.
 
 use std::collections::HashSet;
 use std::io;
@@ -64,7 +61,7 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use hyper::body::{Bytes, Frame};
 use hyper::Response;
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::*;
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
@@ -76,13 +73,14 @@ use crate::git::authorization::{
 };
 use crate::git::handlers::{
     build_git_protocol_error_response, err_pktline_frame, is_git_protocol_error,
-    pump_stdout_to_channel, read_stderr_to_end, record_git_operation, streaming_response, GitError,
-    PumpResult, STREAM_CHANNEL_DEPTH,
+    pump_receive_pack_stdout_to_channel, read_stderr_to_end, record_git_operation,
+    streaming_response, verify_required_promotions, GitError, PumpResult, ReceivePackKeepalive,
+    POST_PUSH_FINALIZATION_ERROR_MESSAGE, POST_PUSH_KEEPALIVE_INTERVAL, STREAM_CHANNEL_DEPTH,
 };
 use crate::git::protocol::GitService;
 use crate::git::subprocess::GitSubprocess;
 use crate::git::sync::process_newly_available_git_data;
-use crate::git::{delete_ref, list_refs, GitResponseBody};
+use crate::git::{delete_ref_if_matches, get_ref_commit, list_refs, GitResponseBody};
 use crate::grasp06::endpoint::PrsUrl;
 use crate::grasp06::paths::prs_repo_path;
 use crate::metrics::Metrics;
@@ -178,6 +176,9 @@ pub async fn handle_prs_receive_pack(
     domain: &str,
     metrics: Option<Arc<Metrics>>,
 ) -> Result<Response<GitResponseBody>, GitError> {
+    let operation_guard = purgatory
+        .track_git_operation()
+        .ok_or(GitError::ShuttingDown)?;
     // 1. Pre-scan refs and reject the whole push if any ref name is not
     //    `refs/nostr/<64-lowercase-hex>`. We use the same parser as the
     //    standard receive-pack path so behaviour stays in lock-step.
@@ -227,6 +228,7 @@ pub async fn handle_prs_receive_pack(
         identifier: &prs.identifier,
         domain,
     };
+    let mut required_events = Vec::new();
     for (_, new_oid, ref_name) in &pushed_refs {
         match pre_validate_refs_nostr_push(
             &database,
@@ -251,7 +253,33 @@ pub async fn handle_prs_receive_pack(
                     Some(&request_body),
                 ));
             }
-            NostrRefPreValidation::Authorized { .. } | NostrRefPreValidation::Unknown => {}
+            NostrRefPreValidation::Error { reason } => {
+                warn!(
+                    "/prs/ receive-pack: validation error for {}/{} — {}",
+                    prs.submitter.to_hex(),
+                    prs.identifier,
+                    reason
+                );
+                record_git_operation(&metrics, "push", "error");
+                return Ok(build_git_protocol_error_response(
+                    GitService::ReceivePack,
+                    &format!("GRASP-06: {reason}"),
+                    Some(&request_body),
+                ));
+            }
+            NostrRefPreValidation::Authorized {
+                event_from_purgatory,
+            } => {
+                if let Some(event) = event_from_purgatory {
+                    if !required_events
+                        .iter()
+                        .any(|required: &Event| required.id == event.id)
+                    {
+                        required_events.push(event);
+                    }
+                }
+            }
+            NostrRefPreValidation::Unknown => {}
         }
     }
 
@@ -339,6 +367,7 @@ pub async fn handle_prs_receive_pack(
         repo_path,
         state,
         pushed_refs,
+        required_events,
         database,
         relay,
         purgatory,
@@ -350,6 +379,7 @@ pub async fn handle_prs_receive_pack(
         prs.identifier.clone(),
         domain.to_string(),
         metrics,
+        operation_guard,
     ));
 
     Ok(streaming_response(GitService::ReceivePack, rx))
@@ -471,6 +501,7 @@ async fn stream_prs_receive_pack_output<S, E>(
     repo_path: PathBuf,
     state: Arc<PrsPathState>,
     pushed_refs: Vec<(String, String, String)>,
+    mut required_events: Vec<Event>,
     database: SharedDatabase,
     relay: LocalRelay,
     purgatory: Arc<Purgatory>,
@@ -482,6 +513,7 @@ async fn stream_prs_receive_pack_output<S, E>(
     identifier: String,
     domain: String,
     metrics: Option<Arc<Metrics>>,
+    _operation_guard: crate::purgatory::GitOperationGuard,
 ) where
     S: tokio::io::AsyncRead + Unpin + Send + 'static,
     E: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -490,7 +522,7 @@ async fn stream_prs_receive_pack_output<S, E>(
     // fill its stderr pipe while still producing stdout; draining both prevents
     // child-process deadlock and preserves stderr for protocol-error reporting.
     let stderr_task = stderr.map(|stderr| tokio::spawn(read_stderr_to_end(stderr)));
-    let pump_result = pump_stdout_to_channel(stdout, &tx).await;
+    let (pump_result, terminal_flush) = pump_receive_pack_stdout_to_channel(stdout, &tx).await;
 
     // If the client goes away or stdout read fails, stop Git rather than letting
     // it continue writing into a response nobody can receive. Cleanup below will
@@ -526,39 +558,42 @@ async fn stream_prs_receive_pack_output<S, E>(
     if !status.success() {
         record_git_operation(&metrics, "push", "error");
         let stderr_str = String::from_utf8_lossy(&stderr_output);
+        if terminal_flush.is_none() && sent_stdout {
+            warn!(
+                "/prs/ git-receive-pack failed without a retained packet boundary; closing response"
+            );
+            finish_prs_receive_pack(&state, &repo_path);
+            return;
+        }
         if is_git_protocol_error(status.code(), &stderr_output) {
             warn!(
                 "/prs/ git-receive-pack protocol error (returning ERR pkt-line): {}",
                 stderr_str.trim()
             );
-            if !sent_stdout {
-                let _ = tx
-                    .send(Ok(err_pktline_frame(
-                        GitService::ReceivePack,
-                        &stderr_str,
-                        Some(&request_body),
-                    )))
-                    .await;
-            }
+            let _ = tx
+                .send(Ok(err_pktline_frame(
+                    GitService::ReceivePack,
+                    &stderr_str,
+                    Some(&request_body),
+                )))
+                .await;
         } else {
             error!(
                 "/prs/ git-receive-pack failed (transport): {}",
                 stderr_str.trim()
             );
-            if !sent_stdout {
-                let msg = if stderr_str.trim().is_empty() {
-                    format!("git receive-pack failed with code {:?}", status.code())
-                } else {
-                    stderr_str.to_string()
-                };
-                let _ = tx
-                    .send(Ok(err_pktline_frame(
-                        GitService::ReceivePack,
-                        &msg,
-                        Some(&request_body),
-                    )))
-                    .await;
-            }
+            let msg = if stderr_str.trim().is_empty() {
+                format!("git receive-pack failed with code {:?}", status.code())
+            } else {
+                stderr_str.to_string()
+            };
+            let _ = tx
+                .send(Ok(err_pktline_frame(
+                    GitService::ReceivePack,
+                    &msg,
+                    Some(&request_body),
+                )))
+                .await;
         }
         // Whether or not an ERR frame could be sent, the HTTP headers are
         // already committed as a streaming 200 response. The only remaining
@@ -568,12 +603,23 @@ async fn stream_prs_receive_pack_output<S, E>(
     }
 
     debug!("/prs/ git-receive-pack stream completed successfully");
-    record_git_operation(&metrics, "push", "success");
+
+    let keepalive_task = if terminal_flush.is_some()
+        && crate::git::handlers::client_negotiated_sideband_64k(&request_body)
+    {
+        Some(ReceivePackKeepalive::spawn(
+            tx.clone(),
+            POST_PUSH_KEEPALIVE_INTERVAL,
+        ))
+    } else {
+        None
+    };
 
     // Race safety net. The pre-validation in `handle_prs_receive_pack` was
     // performed before `git-receive-pack` ran, so an event with one of the
     // pushed ids may have arrived via WebSocket during the receive-pack window.
     // Re-run the same shared check now and delete the ref on any mismatch.
+    let mut finalization_error = None;
     for (_, new_oid, ref_name) in &pushed_refs {
         let event_id_hex = ref_name
             .strip_prefix("refs/nostr/")
@@ -583,7 +629,7 @@ async fn stream_prs_receive_pack_output<S, E>(
             identifier: &identifier,
             domain: &domain,
         };
-        post_push_validate(
+        match post_push_validate(
             &database,
             &purgatory,
             &repo_path,
@@ -592,7 +638,21 @@ async fn stream_prs_receive_pack_output<S, E>(
             new_oid,
             ref_name,
         )
-        .await;
+        .await
+        {
+            Ok(Some(event)) => {
+                if !required_events
+                    .iter()
+                    .any(|required| required.id == event.id)
+                {
+                    required_events.push(event);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                finalization_error.get_or_insert_with(|| anyhow::anyhow!(error));
+            }
+        }
     }
 
     finish_prs_receive_pack(&state, &repo_path);
@@ -614,7 +674,7 @@ async fn stream_prs_receive_pack_output<S, E>(
             Some(relay.clone()),
         );
 
-        if let Err(e) = process_newly_available_git_data(
+        match process_newly_available_git_data(
             &repo_path,
             &new_oids,
             &database,
@@ -625,14 +685,59 @@ async fn stream_prs_receive_pack_output<S, E>(
         )
         .await
         {
-            warn!(
-                "/prs/ receive-pack: post-push processing failed for {}/{}: {}",
-                submitter.to_hex(),
-                identifier,
-                e
-            );
+            Ok(result) => {
+                for error in result.errors {
+                    warn!(
+                        submitter = %submitter.to_hex(),
+                        identifier = %identifier,
+                        error = %error,
+                        "/prs/ post-push processing warning"
+                    );
+                }
+            }
+            Err(error) => finalization_error = Some(error),
         }
     }
+
+    if finalization_error.is_none() {
+        finalization_error = verify_required_promotions(&database, &purgatory, &required_events)
+            .await
+            .err();
+    }
+    if finalization_error.is_none() {
+        finalization_error = verify_pushed_refs(&repo_path, &pushed_refs).err();
+    }
+
+    if let Some(task) = keepalive_task {
+        task.stop().await;
+    }
+
+    if let Some(error) = finalization_error {
+        warn!(
+            submitter = %submitter.to_hex(),
+            identifier = %identifier,
+            error = %error,
+            "/prs/ Git refs were updated but required event promotion failed"
+        );
+        let _ = tx
+            .send(Ok(err_pktline_frame(
+                GitService::ReceivePack,
+                POST_PUSH_FINALIZATION_ERROR_MESSAGE,
+                Some(&request_body),
+            )))
+            .await;
+        record_git_operation(&metrics, "push", "error");
+        return;
+    }
+
+    if let Some(flush) = terminal_flush {
+        if tx.send(Ok(Frame::data(Bytes::from(flush)))).await.is_err() {
+            record_git_operation(&metrics, "push", "error");
+            return;
+        }
+    }
+
+    record_git_operation(&metrics, "push", "success");
 }
 
 /// Race safety net for the `/prs/` receive-pack post-push phase.
@@ -650,11 +755,9 @@ async fn stream_prs_receive_pack_output<S, E>(
 /// - was held in purgatory with a populated entry that also mismatches
 ///   (delete the ref AND drop the purgatory entry — its event is wrong).
 ///
-/// Anything left here is best-effort: errors deleting refs are logged and the
-/// push response is not changed. By the time this runs the response body has
-/// already streamed Git's success output, so the only safe correction is to fix
-/// repository state before `finish_prs_receive_pack` decides whether the bare
-/// repo is now empty.
+/// A race-window rejection is fatal to finalization even if deleting the ref
+/// succeeds. The caller retains Git's terminal flush until this result has been
+/// handled, so it can replace success with an explicit protocol error.
 async fn post_push_validate(
     database: &SharedDatabase,
     purgatory: &Purgatory,
@@ -663,7 +766,7 @@ async fn post_push_validate(
     event_id_hex: &str,
     pushed_commit: &str,
     ref_name: &str,
-) {
+) -> Result<Option<Event>, String> {
     match pre_validate_refs_nostr_push(
         database,
         purgatory,
@@ -678,7 +781,7 @@ async fn post_push_validate(
                 "/prs/ post-push: deleting {} — race-window mismatch ({})",
                 ref_name, reason
             );
-            let _ = delete_ref(repo_path, ref_name);
+            let delete_error = delete_ref_if_matches(repo_path, ref_name, pushed_commit).err();
             // If the rejection came from a populated purgatory entry whose
             // event is itself wrong for this URL, drop it so the
             // 30-minute sweep doesn't try to re-validate it again.
@@ -687,8 +790,16 @@ async fn post_push_validate(
                     purgatory.remove_pr(event_id_hex);
                 }
             }
+            let mut error = format!("{} failed race-window validation: {}", ref_name, reason);
+            if let Some(delete_error) = delete_error {
+                error.push_str(&format!("; failed to delete rejected ref: {delete_error}"));
+            }
+            Err(error)
         }
-        NostrRefPreValidation::Authorized { .. } => {
+        NostrRefPreValidation::Error { reason } => Err(reason),
+        NostrRefPreValidation::Authorized {
+            event_from_purgatory,
+        } => {
             debug!(
                 "/prs/ post-push: {} validated against DB/purgatory",
                 ref_name
@@ -723,6 +834,7 @@ async fn post_push_validate(
                     );
                 }
             }
+            Ok(event_from_purgatory)
         }
         NostrRefPreValidation::Unknown => {
             // No event known. Register a scoped placeholder so the
@@ -740,6 +852,28 @@ async fn post_push_validate(
                 "/prs/ post-push: added scoped PR placeholder for {} awaiting matching event",
                 ref_name
             );
+            Ok(None)
         }
     }
+}
+
+fn verify_pushed_refs(
+    repo_path: &Path,
+    pushed_refs: &[(String, String, String)],
+) -> anyhow::Result<()> {
+    const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+    for (_, expected, ref_name) in pushed_refs {
+        let current = get_ref_commit(repo_path, ref_name);
+        if (expected == ZERO_OID && current.is_some())
+            || (expected != ZERO_OID && current.as_deref() != Some(expected))
+        {
+            anyhow::bail!(
+                "{} changed during post-push finalization (expected {}, found {:?})",
+                ref_name,
+                expected,
+                current
+            );
+        }
+    }
+    Ok(())
 }

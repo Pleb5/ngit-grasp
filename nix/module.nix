@@ -6,7 +6,7 @@ let
   # Build ngit-grasp package (shared across all instances)
   ngit-grasp = pkgs.rustPlatform.buildRustPackage {
     pname = "ngit-grasp";
-    version = "1.2.0";
+    version = "2.0.0";
     src = ../.;
     cargoLock = {
       lockFile = ../Cargo.lock;
@@ -19,6 +19,8 @@ let
     # Tests run successfully in dev environment and CI where git is available
     doCheck = false;
   };
+
+  relayOwnerNsecCredential = "relay_owner_nsec";
 
   # Per-instance options
   instanceOptions = { name, ... }: {
@@ -67,11 +69,18 @@ let
       relayOwnerNsecFile = mkOption {
         type = types.nullOr types.path;
         default = null;
-        example = "/persistent/ngit-grasp/relay-owner.nsec";
+        example = "/run/agenix/ngit-grasp-relay-owner-nsec";
         description = ''
-          Path to file containing relay owner's nsec (private key).
-          If file doesn't exist, ngit-grasp will auto-generate a random nsec and save it.
-          Takes precedence over relayOwnerNsec if both are set.
+          Runtime secret file containing the relay owner's nsec (private key).
+          The service receives it as a systemd credential named
+          `${relayOwnerNsecCredential}`, so the secret is never placed in the
+          process command line.
+
+          Leave this null to use relayOwnerNsec or to load/generate
+          .relay-owner.nsec in dataDir. If set, point it at a runtime secret
+          file (agenix, sops-nix, etc.), not a Nix-store path.
+          ngit-grasp does not modify this external source file; its ownership
+          and permissions remain the operator or secret manager's responsibility.
         '';
       };
 
@@ -158,6 +167,18 @@ let
         description = "Disable NIP-77 negentropy sync (use REQ+EOSE instead)";
       };
 
+      syncAllowNonGlobalTargets = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Allow event-directed sync targets that are not globally reachable
+          (loopback, private, link-local addresses and local hostnames).
+          Disables the SSRF protection for untrusted announcement/PR URLs;
+          intended only for tests and closed development networks. The
+          operator-configured bootstrap relay is always allowed regardless.
+        '';
+      };
+
       rejectedHotCacheDurationSecs = mkOption {
         type = types.int;
         default = 120;
@@ -189,7 +210,55 @@ let
         type = types.int;
         default = 86400;
         description =
-          "Interval in seconds between holding DB cleanup passes (default: 24 hours)";
+          "Interval in seconds between holding DB and deletion-request retention cleanup passes (default: 24 hours)";
+      };
+
+      deletionRequestRetention = {
+        unusedServedSecs = mkOption {
+          type = types.ints.positive;
+          default = 2592000;
+          description = ''
+            Time in seconds an unused deletion or vanish request remains served
+            from relay-observed first_seen_at (default: 30 days). Production
+            periods should be at least one day; sub-day values are for tests.
+          '';
+        };
+
+        unusedUnservedGatingAdditionalSecs = mkOption {
+          type = types.ints.positive;
+          default = 15552000;
+          description = ''
+            Additional time in seconds after unused serving ends that a deletion
+            or vanish request remains unserved but eligible to gate admission
+            (default: 180 days). Production periods should be at least one day;
+            sub-day values are for tests.
+          '';
+        };
+
+        usedServedAfterLastUsedSecs = mkOption {
+          type = types.ints.positive;
+          default = 23328000;
+          description = ''
+            Normal-mode time in seconds a used deletion or vanish request
+            remains served after last_used_at (default: 270 days, 9 fixed
+            30-day months). Used requests remain served indefinitely when
+            deletionRequestDisrespector is enabled. Production periods should
+            be at least one day; sub-day values are for tests.
+          '';
+        };
+
+        usedUnservedGatingAdditionalSecs = mkOption {
+          type = types.ints.positive;
+          default = 7776000;
+          description = ''
+            Additional normal-mode time in seconds after used serving ends that
+            a deletion or vanish request remains unserved but continues gating
+            admission (default: 90 days, 3 fixed 30-day months). This duration
+            does not expire used requests when deletionRequestDisrespector is
+            enabled. Production periods should be at least one day; sub-day
+            values are for tests.
+          '';
+        };
       };
 
       archiveAll = mkOption {
@@ -275,19 +344,20 @@ let
         type = types.bool;
         default = false;
         description = ''
-          Ignore NIP-09 deletion requests and act as an archival server.
+          Ignore NIP-09 deletion requests and NIP-62 request-to-vanish events
+          and act as an archival server.
 
-          When enabled, incoming NIP-09 (kind 5) deletion requests are stored
-          but NOT acted upon: targeted events remain fully accessible. This
-          preserves content and prevents "left-pad" scenarios. NIP-11
-          supported_nips will NOT advertise NIP-09 (deletion) or NIP-62
-          (request to vanish).
+          When enabled, incoming NIP-09 (kind 5) deletion requests and NIP-62
+          request-to-vanish events are stored but NOT acted upon: their targets
+          remain fully accessible. This preserves content and prevents
+          "left-pad" scenarios. NIP-11 supported_nips will NOT advertise NIP-09
+          (deletion) or NIP-62 (request to vanish).
 
-          This ONLY affects NIP-09 user-initiated deletions. It does NOT prevent
-          blacklist-triggered deletions (operator moderation).
+          This ONLY affects NIP-09 and NIP-62 user-initiated requests. It does
+          NOT prevent blacklist-triggered deletions (operator moderation).
 
-          When disabled (default), deletion requests are honoured and NIP-09 and
-          NIP-62 are advertised in NIP-11.
+          When disabled (default), both request types are honoured and NIP-09
+          and NIP-62 are advertised in NIP-11.
 
           See: docs/explanation/repository-lifecycle.md
         '';
@@ -367,7 +437,11 @@ let
   };
 
   # Create systemd service config for an instance
-  mkService = name: cfg: {
+  mkService = name: cfg:
+  let
+    loadCredentials = optional (cfg.relayOwnerNsecFile != null)
+      "${relayOwnerNsecCredential}:${toString cfg.relayOwnerNsecFile}";
+  in {
     description = "ngit-grasp GRASP relay (${name})";
     after = [ "network.target" "ngit-grasp-${name}-setup.service" ];
     requires = [ "ngit-grasp-${name}-setup.service" ];
@@ -396,6 +470,14 @@ let
       NGIT_HOLDING_RETENTION_SECS = toString cfg.holdingRetentionSecs;
       NGIT_HOLDING_CLEANUP_INTERVAL_SECS =
         toString cfg.holdingCleanupIntervalSecs;
+      NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS =
+        toString cfg.deletionRequestRetention.unusedServedSecs;
+      NGIT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS =
+        toString cfg.deletionRequestRetention.unusedUnservedGatingAdditionalSecs;
+      NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS =
+        toString cfg.deletionRequestRetention.usedServedAfterLastUsedSecs;
+      NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS =
+        toString cfg.deletionRequestRetention.usedUnservedGatingAdditionalSecs;
       NGIT_ARCHIVE_ALL = if cfg.archiveAll then "true" else "false";
       NGIT_ARCHIVE_WHITELIST = concatStringsSep "," cfg.archiveWhitelist;
       NGIT_ARCHIVE_GRASP_SERVICES =
@@ -420,6 +502,8 @@ let
         NGIT_SYNC_BOOTSTRAP_RELAY_URL = cfg.syncBootstrapRelayUrl;
       } // optionalAttrs cfg.syncDisableNegentropy {
         NGIT_SYNC_DISABLE_NEGENTROPY = "true";
+      } // optionalAttrs cfg.syncAllowNonGlobalTargets {
+        NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS = "true";
       } // optionalAttrs
       (cfg.relayOwnerNsec != null && cfg.relayOwnerNsecFile == null) {
         # Only set inline nsec if file is not specified
@@ -441,17 +525,14 @@ let
       Environment =
         "PATH=${pkgs.git}/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin";
 
-      # Command to run
-      ExecStart = if cfg.relayOwnerNsecFile != null then
-      # Use nsec from file - need to use shell to read the file
-        "${pkgs.bash}/bin/bash -c '${ngit-grasp}/bin/ngit-grasp --relay-owner-nsec \"$(${pkgs.coreutils}/bin/cat ${cfg.relayOwnerNsecFile})\"'"
-      else
-      # Let ngit-grasp auto-generate nsec in .relay-owner.nsec file in dataDir
-        "${ngit-grasp}/bin/ngit-grasp";
+      # The binary reads systemd credentials and environment configuration
+      # itself, keeping relay-owner secrets out of process arguments.
+      ExecStart = "${ngit-grasp}/bin/ngit-grasp";
 
       # Restart policy
       Restart = "always";
       RestartSec = "10s";
+      UMask = "0077";
 
       # Hardening
       NoNewPrivileges = true;
@@ -459,10 +540,6 @@ let
       ProtectSystem = "strict";
       ProtectHome = true;
       ReadWritePaths = [ cfg.dataDir ];
-
-      # If using nsecFile, grant read access
-      ReadOnlyPaths =
-        optionals (cfg.relayOwnerNsecFile != null) [ cfg.relayOwnerNsecFile ];
 
       # Additional hardening
       ProtectKernelTunables = true;
@@ -482,6 +559,8 @@ let
       # System call filtering
       SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
       SystemCallErrorNumber = "EPERM";
+    } // optionalAttrs (loadCredentials != [ ]) {
+      LoadCredential = loadCredentials;
     };
 
     # Directory creation handled by both ExecStartPre (above) and tmpfiles (below)

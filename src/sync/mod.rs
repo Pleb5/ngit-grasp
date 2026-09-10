@@ -40,20 +40,117 @@ pub use self_subscriber::SelfSubscriber;
 
 // Re-export health tracking types
 pub use health::RelayHealthTracker;
-use tokio::time::sleep;
-
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use nostr_sdk::prelude::*;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 
 use crate::config::Config;
 use crate::nostr::builder::Nip34WritePolicy;
 use crate::nostr::SharedDatabase;
-use nostr_relay_builder::prelude::LocalRelay;
+use crate::outbound::{OutboundTargetKind, OutboundTargetPolicy, RelayTargetSource};
+use nostr_sdk::prelude::LocalRelay;
+
+const MAX_PURGATORY_DEPENDENCY_EVENTS_PER_TICK: usize = 32;
+const MAX_PURGATORY_FILTER_ACTIONS_PER_TICK: usize = 1;
+
+fn purgatory_dependency_retry_after() -> Duration {
+    if std::env::var("NGIT_TEST").as_deref() == Ok("1") {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
+fn dependency_relay_retention() -> Duration {
+    if std::env::var("NGIT_TEST").as_deref() == Ok("1") {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+fn select_purgatory_dependency_events(
+    mut events: Vec<Event>,
+    attempts: &mut HashMap<EventId, Instant>,
+    now: Instant,
+    retry_after: Duration,
+    limit: usize,
+) -> Vec<Event> {
+    let current_ids: HashSet<EventId> = events.iter().map(|event| event.id).collect();
+    attempts.retain(|event_id, _| current_ids.contains(event_id));
+
+    events.sort_by(|left, right| {
+        let left_is_new = !attempts.contains_key(&left.id);
+        let right_is_new = !attempts.contains_key(&right.id);
+        right_is_new
+            .cmp(&left_is_new)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+
+    let selected: Vec<Event> = events
+        .into_iter()
+        .filter(|event| {
+            attempts
+                .get(&event.id)
+                .is_none_or(|attempted_at| now.duration_since(*attempted_at) >= retry_after)
+        })
+        .take(limit)
+        .collect();
+
+    for event in &selected {
+        attempts.insert(event.id, now);
+    }
+
+    selected
+}
+
+/// Return one stable identity for a relay URL throughout all sync indexes.
+///
+/// URL parsers represent a root path as `/`, so announcements that alternate
+/// between `wss://relay.example` and `wss://relay.example/` must not create
+/// separate connections and duplicate subscription work. Non-root paths remain
+/// distinct relay endpoints.
+pub(crate) fn canonical_relay_key(relay_url: &str) -> Result<String, String> {
+    let normalized = if relay_url.starts_with("wss://") || relay_url.starts_with("ws://") {
+        relay_url.to_string()
+    } else {
+        format!("wss://{relay_url}")
+    };
+    let relay = RelayUrl::parse(&normalized).map_err(|error| error.to_string())?;
+    let mut canonical = relay.to_string();
+    let after_scheme = canonical
+        .split_once("://")
+        .map(|(_, value)| value)
+        .unwrap_or(canonical.as_str());
+    if after_scheme.ends_with('/') && after_scheme.matches('/').count() == 1 {
+        canonical.pop();
+    }
+    Ok(canonical)
+}
+
+fn connections_for_relay_urls<T: Clone>(
+    connections: &HashMap<String, T>,
+    relay_urls: &[String],
+) -> Vec<(String, T)> {
+    let mut seen = HashSet::new();
+    relay_urls
+        .iter()
+        .filter_map(|relay_url| canonical_relay_key(relay_url).ok())
+        .filter(|relay_url| seen.insert(relay_url.clone()))
+        .filter_map(|relay_url| {
+            connections
+                .get(&relay_url)
+                .cloned()
+                .map(|connection| (relay_url, connection))
+        })
+        .collect()
+}
 
 // =============================================================================
 // Type Aliases for Index Structures
@@ -144,8 +241,10 @@ impl ConnectionStatus {
 /// Complete state for a single relay - combines sync needs with connection lifecycle
 #[derive(Debug)]
 pub struct RelayState {
-    /// Repos we have confirmed syncing from this relay
+    /// Repos we have confirmed full L2/L3 syncing from this relay
     pub repos: HashSet<String>,
+    /// Repos we have confirmed state-only syncing from this relay
+    pub state_only_repos: HashSet<String>,
     /// Root events we have confirmed tracking
     pub root_events: HashSet<EventId>,
     /// If true, never disconnect this relay
@@ -174,6 +273,7 @@ impl Default for RelayState {
     fn default() -> Self {
         Self {
             repos: HashSet::new(),
+            state_only_repos: HashSet::new(),
             root_events: HashSet::new(),
             is_bootstrap: false,
             connection_status: ConnectionStatus::Disconnected,
@@ -188,6 +288,30 @@ impl Default for RelayState {
 }
 
 impl RelayState {
+    /// Whether this relay has no remaining sync work and can be disconnected.
+    ///
+    /// A newly connected relay has no *confirmed* repos until its historic
+    /// subscriptions complete. Treating that temporary state as empty races
+    /// the two-second disconnect checker against the historic sync (whose
+    /// completion is deliberately delayed to cover the subscriber batch
+    /// window). Pending batches and an active incomplete historic sync must
+    /// therefore keep the relay connected.
+    fn is_disconnect_candidate(&self, has_pending_batches: bool, has_desired_work: bool) -> bool {
+        if self.is_bootstrap
+            || self.connection_status == ConnectionStatus::Connecting
+            || self.connection_status == ConnectionStatus::Disconnecting
+            || !self.repos.is_empty()
+            || !self.state_only_repos.is_empty()
+            || !self.root_events.is_empty()
+            || has_pending_batches
+            || has_desired_work
+        {
+            return false;
+        }
+
+        self.connection_status == ConnectionStatus::Disconnected || self.historic_sync_completed
+    }
+
     /// Check if state should be cleared based on 15-minute rule
     pub fn should_clear_state(&self) -> bool {
         match self.disconnected_at {
@@ -202,6 +326,7 @@ impl RelayState {
     /// Clear repos and root_events - called when reconnect takes > 15 minutes
     pub fn clear_sync_state(&mut self) {
         self.repos.clear();
+        self.state_only_repos.clear();
         self.root_events.clear();
         self.announcements_synced = false;
         self.historic_sync_completed = false;
@@ -247,13 +372,68 @@ pub struct ReprocessingStats {
 
 /// Pagination state for a subscription in non-Negentropy historic sync
 #[derive(Debug, Clone)]
-pub struct PaginationState {
-    /// Number of events received for this subscription
+pub struct FilterPaginationState {
+    /// Number of events received for this filter
     pub event_count: usize,
-    /// Smallest created_at timestamp seen (for pagination with `until`)
+    /// Smallest created_at timestamp seen for this filter
     pub min_created_at: Option<Timestamp>,
     /// Original filter to reconstruct for next page
     pub original_filter: Filter,
+}
+
+/// Pagination state for every OR filter carried by one subscription.
+#[derive(Debug, Clone)]
+pub struct PaginationState {
+    pub filters: Vec<FilterPaginationState>,
+}
+
+impl PaginationState {
+    fn new(filters: Vec<Filter>) -> Self {
+        Self {
+            filters: filters
+                .into_iter()
+                .map(|original_filter| FilterPaginationState {
+                    event_count: 0,
+                    min_created_at: None,
+                    original_filter,
+                })
+                .collect(),
+        }
+    }
+
+    fn record_event(&mut self, event: &Event) {
+        for state in &mut self.filters {
+            if state
+                .original_filter
+                .match_event(event, MatchEventOptions::new())
+            {
+                state.event_count += 1;
+                match state.min_created_at {
+                    None => state.min_created_at = Some(event.created_at),
+                    Some(min) if event.created_at < min => {
+                        state.min_created_at = Some(event.created_at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn next_page_filters(self) -> Vec<Filter> {
+        self.filters
+            .into_iter()
+            .filter_map(|state| {
+                (state.event_count >= PAGINATION_THRESHOLD)
+                    .then_some(state.min_created_at)
+                    .flatten()
+                    .map(|min_created_at| {
+                        state
+                            .original_filter
+                            .until(Timestamp::from(min_created_at.as_secs()))
+                    })
+            })
+            .collect()
+    }
 }
 
 /// A batch of items pending confirmation
@@ -288,10 +468,48 @@ pub struct PendingBatch {
 /// Items included in a pending batch
 #[derive(Debug, Clone, Default)]
 pub struct PendingItems {
-    /// Repos being synced in this batch
+    /// Repos receiving full L2/L3 sync in this batch
     pub repos: HashSet<String>,
+    /// Repos receiving state-only sync in this batch
+    pub state_only_repos: HashSet<String>,
     /// Root events being synced in this batch
     pub root_events: HashSet<EventId>,
+}
+
+fn take_drained_batch_as_failed(
+    pending: &mut HashMap<String, Vec<PendingBatch>>,
+    relay_url: &str,
+    batch_id: u64,
+) -> Option<PendingBatch> {
+    let (batch_index, remove_relay) = {
+        let batches = pending.get(relay_url)?;
+        let batch_index = batches
+            .iter()
+            .position(|batch| batch.batch_id == batch_id)?;
+        if !batches[batch_index].outstanding_subs.is_empty() {
+            return None;
+        }
+        (batch_index, batches.len() == 1)
+    };
+
+    let mut batch = pending.get_mut(relay_url)?.remove(batch_index);
+    batch.failed = true;
+    if remove_relay {
+        pending.remove(relay_url);
+    }
+    Some(batch)
+}
+
+fn mark_deferred_pagination(
+    batch: &mut PendingBatch,
+    completed_sub_id: &SubscriptionId,
+) -> SubscriptionId {
+    let deferred_sub_id = SubscriptionId::new(format!(
+        "deferred-pagination-{}-{completed_sub_id}",
+        batch.batch_id
+    ));
+    batch.outstanding_subs.insert(deferred_sub_id.clone());
+    deferred_sub_id
 }
 
 // =============================================================================
@@ -314,25 +532,150 @@ pub struct EoseNotification {
     pub sub_id: SubscriptionId,
 }
 
-/// Notification from spawned tasks about successful connection
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnectAttemptToken(u64);
+
 #[derive(Debug)]
-pub struct ConnectNotification {
-    /// The relay URL that connected
-    pub relay_url: String,
+enum ConnectAttemptOutcome {
+    Connected,
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct ConnectAttemptResult {
+    relay_url: String,
+    token: ConnectAttemptToken,
+    outcome: ConnectAttemptOutcome,
 }
 
 /// Quick reconnect window in seconds (15 minutes)
 const QUICK_RECONNECT_WINDOW_SECS: u64 = 15 * 60;
 
-/// Maximum filter count before triggering consolidation
+/// Maximum incremental filter fragmentation above the desired live baseline
+/// before triggering consolidation.
 const CONSOLIDATION_THRESHOLD: usize = 70;
 
-/// Maximum time to wait for pending batches (30 seconds)
-const CONSOLIDATION_WAIT_TIMEOUT_SECS: u64 = 30;
+/// Bound concurrent DNS and websocket handshakes so a large relay list cannot
+/// exhaust network resources while keeping the sync actor responsive.
+const MAX_CONCURRENT_CONNECT_ATTEMPTS: usize = 8;
 
-/// Page size threshold for historic sync pagination (non-negentropy)
-/// If a subscription receives >= 75 events, we fetch the next page
+/// Per-filter threshold for historic REQ+EOSE pagination.
+///
+/// Grouped pagination assumes that relays apply result limits independently to
+/// each filter, return at least this many events for a non-exhausted filter,
+/// and do not impose an additional total-result cap across the whole REQ. This
+/// matches NIP-01's per-filter `limit` model and ngit-grasp's relay behavior.
+/// Relays that violate these assumptions can make one filter appear exhausted
+/// after another filter consumes the combined result allowance.
 const PAGINATION_THRESHOLD: usize = 75;
+
+/// Conservative number of OR filters carried by one NIP-01 REQ.
+///
+/// This keeps active subscription counts low without producing unusually
+/// large REQ messages for relays that enforce their own per-REQ filter limits.
+const MAX_FILTERS_PER_REQ: usize = 10;
+
+fn reserve_connect_attempt(
+    in_flight: &mut HashMap<String, ConnectAttemptToken>,
+    next_token: &mut u64,
+    relay_url: &str,
+) -> Option<ConnectAttemptToken> {
+    if in_flight.contains_key(relay_url) {
+        return None;
+    }
+    *next_token = next_token
+        .checked_add(1)
+        .expect("connect attempt token exhausted");
+    let token = ConnectAttemptToken(*next_token);
+    in_flight.insert(relay_url.to_string(), token);
+    Some(token)
+}
+
+fn take_connect_attempt(
+    in_flight: &mut HashMap<String, ConnectAttemptToken>,
+    relay_url: &str,
+    token: ConnectAttemptToken,
+) -> bool {
+    if in_flight.get(relay_url) != Some(&token) {
+        return false;
+    }
+    in_flight.remove(relay_url);
+    true
+}
+
+async fn begin_connect_attempt(
+    semaphore: Arc<Semaphore>,
+    health_tracker: Arc<RelayHealthTracker>,
+    relay_url: &str,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let permit = semaphore.acquire_owned().await.ok()?;
+    health_tracker.record_attempt(relay_url);
+    Some(permit)
+}
+
+fn consolidation_fragmentation(
+    current_count: usize,
+    new_count: usize,
+    desired_baseline: usize,
+) -> usize {
+    current_count
+        .saturating_add(new_count)
+        .saturating_sub(desired_baseline)
+}
+
+fn should_consolidate(current_count: usize, new_count: usize, desired_baseline: usize) -> bool {
+    consolidation_fragmentation(current_count, new_count, desired_baseline)
+        > CONSOLIDATION_THRESHOLD
+}
+
+fn grouped_subscription_count(filter_count: usize) -> usize {
+    filter_count.div_ceil(MAX_FILTERS_PER_REQ)
+}
+
+#[derive(Debug, Default)]
+struct DeferredConsolidations {
+    relays: HashSet<String>,
+}
+
+impl DeferredConsolidations {
+    fn request(&mut self, relay_url: &str, has_pending_batches: bool) -> bool {
+        if has_pending_batches {
+            self.relays.insert(relay_url.to_string());
+            false
+        } else {
+            self.relays.remove(relay_url);
+            true
+        }
+    }
+
+    fn take_ready(&mut self, relay_url: &str, has_pending_batches: bool) -> bool {
+        !has_pending_batches && self.relays.remove(relay_url)
+    }
+
+    fn contains(&self, relay_url: &str) -> bool {
+        self.relays.contains(relay_url)
+    }
+
+    fn cancel(&mut self, relay_url: &str) -> bool {
+        self.relays.remove(relay_url)
+    }
+
+    fn clear(&mut self) {
+        self.relays.clear();
+    }
+}
+
+fn notify_deferred_consolidation_after_batch_completion(
+    deferred: &DeferredConsolidations,
+    sender: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    relay_url: &str,
+) {
+    if deferred.contains(relay_url) {
+        if let Some(sender) = sender {
+            let _ = sender.send(relay_url.to_string());
+        }
+    }
+}
 
 // =============================================================================
 // Daily Timer
@@ -606,16 +949,39 @@ pub struct SyncManager {
     rejected_events_index: Arc<RejectedEventsIndex>,
     /// Active relay connections - keyed by relay URL
     connections: HashMap<String, RelayConnection>,
+    /// Event-directed relay targets rejected by the outbound target policy.
+    ///
+    /// Rejected URLs stay in `repo_sync_index` (they come from stored events),
+    /// so without this memo every sync pass would re-derive, re-reject, and
+    /// re-log the same forbidden target. Bounded by the set of distinct relay
+    /// URLs in stored/purgatory events, which the indexes already carry.
+    rejected_relay_targets: HashSet<String>,
+    /// Last exact-ID dependency recovery attempt, used to bound retries.
+    dependency_refetch_attempts: Arc<std::sync::Mutex<HashMap<EventId, Instant>>>,
+    /// Last dependency pass for each purgatory announcement.
+    purgatory_dependency_attempts: HashMap<EventId, Instant>,
+    /// Temporary source relays retained while rejected dependencies are recovered.
+    dependency_relay_deadlines: HashMap<String, Instant>,
     /// Health tracker for relay connection state
     health_tracker: Arc<RelayHealthTracker>,
     /// Counter for generating unique batch IDs
     next_batch_id: u64,
+    /// Monotonic identity for rejecting stale connection results.
+    next_connect_attempt_token: u64,
+    /// One active or queued connection attempt per canonical relay URL.
+    in_flight_connect_attempts: HashMap<String, ConnectAttemptToken>,
+    /// Shared bound for DNS and websocket handshakes.
+    connect_attempt_semaphore: Arc<Semaphore>,
+    /// Relays whose subscription consolidation waits for in-flight batches to drain.
+    deferred_consolidations: DeferredConsolidations,
     /// Channel for disconnect notifications (set during run)
     disconnect_tx: Option<tokio::sync::mpsc::Sender<DisconnectNotification>>,
     /// Channel for EOSE notifications (set during run)
     eose_tx: Option<tokio::sync::mpsc::Sender<EoseNotification>>,
-    /// Channel for connect notifications (set during run)
-    connect_tx: Option<tokio::sync::mpsc::Sender<ConnectNotification>>,
+    /// Returns connection outcomes to the sync actor for serialized state changes.
+    connect_attempt_result_tx: Option<tokio::sync::mpsc::UnboundedSender<ConnectAttemptResult>>,
+    /// Wakes the actor when a batch completion may unblock consolidation.
+    deferred_consolidation_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Channel for broadcasting shutdown signal to all background tasks
     shutdown_tx: Option<broadcast::Sender<()>>,
     /// Prometheus metrics for sync operations (None if metrics disabled)
@@ -691,11 +1057,20 @@ impl SyncManager {
             pending_sync_index: Arc::new(RwLock::new(HashMap::new())),
             rejected_events_index,
             connections: HashMap::new(),
+            rejected_relay_targets: HashSet::new(),
+            dependency_refetch_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            purgatory_dependency_attempts: HashMap::new(),
+            dependency_relay_deadlines: HashMap::new(),
             health_tracker: Arc::new(RelayHealthTracker::new(config)),
             next_batch_id: 0,
+            next_connect_attempt_token: 0,
+            in_flight_connect_attempts: HashMap::new(),
+            connect_attempt_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECT_ATTEMPTS)),
+            deferred_consolidations: DeferredConsolidations::default(),
             disconnect_tx: None,
             eose_tx: None,
-            connect_tx: None,
+            connect_attempt_result_tx: None,
+            deferred_consolidation_tx: None,
             shutdown_tx: None,
             metrics: sync_metrics,
         }
@@ -818,114 +1193,103 @@ impl SyncManager {
 
         // Check for pagination: if this subscription hit the threshold, fetch next page
         if let Some(pagination_state) = batch.pagination_state.remove(&sub_id) {
-            if pagination_state.event_count >= PAGINATION_THRESHOLD {
-                if let Some(min_created_at) = pagination_state.min_created_at {
-                    tracing::info!(
-                        relay = %relay_url,
-                        sub_id = %sub_id,
-                        batch_id = batch.batch_id,
-                        event_count = pagination_state.event_count,
-                        min_created_at = %min_created_at,
-                        "Subscription hit pagination threshold, fetching next page"
-                    );
+            let next_filters = pagination_state.next_page_filters();
+            if !next_filters.is_empty() {
+                let relay_url_for_pagination = relay_url.to_string();
+                let batch_id = batch.batch_id;
+                tracing::info!(
+                    relay = %relay_url,
+                    sub_id = %sub_id,
+                    batch_id,
+                    filter_count = next_filters.len(),
+                    "Grouped subscription hit pagination threshold, fetching next page"
+                );
 
-                    // Create next page filter: same as original but with .until(min_created_at)
-                    // dont subtract 1 second to avoid duplicate events at the boundary
-                    // as this would lead to missed events with the same created_at timestamp
-                    let until_timestamp = Timestamp::from(min_created_at.as_secs());
-                    let mut next_filter = pagination_state.original_filter.clone();
-                    next_filter = next_filter.until(until_timestamp);
-
-                    // Store relay_url for spawning the subscription after releasing the lock
-                    let relay_url_for_pagination = relay_url.to_string();
-                    let batch_id = batch.batch_id;
-
-                    // Drop the lock before async operations
+                // A NOTICE can arrive immediately before this page's EOSE.
+                // Keep a sentinel in the batch and let a detached worker
+                // resume the exact grouped page after the cooldown.
+                if self.health_tracker.is_rate_limited(relay_url) {
+                    let deferred_sub_id = mark_deferred_pagination(batch, &sub_id);
                     drop(pending);
 
-                    // Wait for rate limiting to clear before pagination continues
-                    if self.health_tracker.is_rate_limited(relay_url) {
-                        tracing::debug!(
-                            relay = %relay_url,
-                            batch_id = batch_id,
-                            "Relay is rate limited, waiting before pagination"
+                    let Some(connection) = self.connections.get(&relay_url_for_pagination).cloned()
+                    else {
+                        tracing::error!(
+                            relay = %relay_url_for_pagination,
+                            batch_id,
+                            "Cannot defer rate-limited pagination without a relay connection"
                         );
-
-                        // Loop until rate limit clears, sleeping with jitter between checks
-                        while self.health_tracker.is_rate_limited(relay_url) {
-                            let jitter_secs = 1 + (rand::random::<u64>() % 5); // 1-5 seconds
-                            sleep(Duration::from_secs(jitter_secs)).await;
-                        }
-
-                        tracing::debug!(
-                            relay = %relay_url,
-                            batch_id = batch_id,
-                            "Rate limit cleared, continuing pagination"
-                        );
-                        let batch_exists = {
-                            let pending = self.pending_sync_index.read().await;
-                            pending
-                                .get(&relay_url_for_pagination)
-                                .map(|batches| batches.iter().any(|b| b.batch_id == batch_id))
-                                .unwrap_or(false)
-                        };
-
-                        // If we were rate limited, verify batch still exists after waiting
-                        // (batches are wiped during disconnect, so avoid orphaned pagination)
-                        if !batch_exists {
-                            tracing::debug!(
-                                relay = %relay_url_for_pagination,
-                                batch_id = batch_id,
-                                "Batch no longer exists after rate limit wait, skipping pagination"
-                            );
-                            return;
-                        }
-                    }
-
-                    // Subscribe to next page and add to outstanding_subs
-                    if let Some(conn) = self.connections.get(&relay_url_for_pagination) {
-                        match conn.subscribe_filter(next_filter.clone(), true).await {
-                            Ok(new_sub_id) => {
-                                // Re-acquire lock to update the batch
-                                let mut pending = self.pending_sync_index.write().await;
-                                if let Some(batches) = pending.get_mut(&relay_url_for_pagination) {
-                                    if let Some(batch) =
-                                        batches.iter_mut().find(|b| b.batch_id == batch_id)
-                                    {
-                                        batch.outstanding_subs.insert(new_sub_id.clone());
-                                        // Initialize pagination state for new subscription
-                                        batch.pagination_state.insert(
-                                            new_sub_id.clone(),
-                                            PaginationState {
-                                                event_count: 0,
-                                                min_created_at: None,
-                                                original_filter: next_filter,
-                                            },
-                                        );
-                                        tracing::info!(
-                                            relay = %relay_url_for_pagination,
-                                            new_sub_id = %new_sub_id,
-                                            batch_id = batch_id,
-                                            until = %until_timestamp,
-                                            "Next page subscription created"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    relay = %relay_url_for_pagination,
-                                    batch_id = batch_id,
-                                    error = %e,
-                                    "Failed to create pagination subscription, continuing without next page"
-                                );
-                            }
-                        }
-                    }
-
-                    // Early return since we've released and re-acquired locks
+                        return;
+                    };
+                    Self::spawn_deferred_pagination(
+                        connection,
+                        self.health_tracker.clone(),
+                        self.pending_sync_index.clone(),
+                        relay_url_for_pagination,
+                        batch_id,
+                        deferred_sub_id,
+                        next_filters,
+                    );
                     return;
                 }
+
+                drop(pending);
+
+                let mut next_page_started = false;
+                if let Some(conn) = self.connections.get(&relay_url_for_pagination) {
+                    match conn.subscribe_filters(next_filters.clone(), true).await {
+                        Ok(new_sub_id) => {
+                            let mut pending = self.pending_sync_index.write().await;
+                            if let Some(batches) = pending.get_mut(&relay_url_for_pagination) {
+                                if let Some(batch) =
+                                    batches.iter_mut().find(|b| b.batch_id == batch_id)
+                                {
+                                    batch.outstanding_subs.insert(new_sub_id.clone());
+                                    next_page_started = true;
+                                    batch.pagination_state.insert(
+                                        new_sub_id.clone(),
+                                        PaginationState::new(next_filters),
+                                    );
+                                    tracing::info!(
+                                        relay = %relay_url_for_pagination,
+                                        new_sub_id = %new_sub_id,
+                                        batch_id,
+                                        "Next grouped page subscription created"
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                relay = %relay_url_for_pagination,
+                                batch_id,
+                                error = %error,
+                                "Failed to create grouped pagination subscription"
+                            );
+                        }
+                    }
+                }
+
+                if !next_page_started {
+                    let completed_batch = {
+                        let mut pending = self.pending_sync_index.write().await;
+                        take_drained_batch_as_failed(
+                            &mut pending,
+                            &relay_url_for_pagination,
+                            batch_id,
+                        )
+                    };
+                    if let Some(batch) = completed_batch {
+                        tracing::warn!(
+                            relay = %relay_url_for_pagination,
+                            batch_id,
+                            "Pagination could not continue; completing drained batch as failed"
+                        );
+                        self.confirm_batch(&relay_url_for_pagination, batch).await;
+                    }
+                }
+
+                return;
             }
         }
 
@@ -977,7 +1341,8 @@ impl SyncManager {
                         // (not ID-based queries which already failed)
                         let relay_url_for_fallback = relay_url.to_string();
                         let batch_id = batch.batch_id;
-                        let batch_repos = batch.items.repos.clone();
+                        let batch_full_repos = batch.items.repos.clone();
+                        let batch_state_only_repos = batch.items.state_only_repos.clone();
                         let batch_root_events = batch.items.root_events.clone();
                         let missing_count = missing.len();
 
@@ -987,28 +1352,12 @@ impl SyncManager {
                         // Create REQ+EOSE subscriptions using original semantic filters
                         // This queries by kind/author/tags instead of by ID, which may
                         // succeed even when ID-based queries fail.
-                        // Split batch_repos by SyncLevel to avoid sending Layer 2 filters
-                        // (#a/#A/#q) for StateOnly (purgatory) repos - those PRs would be
-                        // rejected as orphan and then silently dropped by nostr-sdk deduplication.
-                        let (full_repos, state_only_repos) = {
-                            let repo_index = self.repo_sync_index.read().await;
-                            let mut full = HashSet::new();
-                            let mut state_only = HashSet::new();
-                            for repo_ref in &batch_repos {
-                                match repo_index.get(repo_ref).map(|n| n.sync_level) {
-                                    Some(SyncLevel::StateOnly) => {
-                                        state_only.insert(repo_ref.clone());
-                                    }
-                                    _ => {
-                                        full.insert(repo_ref.clone());
-                                    }
-                                }
-                            }
-                            (full, state_only)
-                        };
+                        // Preserve the level this batch was created with. The desired
+                        // level may have advanced from StateOnly to Full while the
+                        // historic request was in flight.
                         let fallback_filters = filters::build_sync_level_aware_filters(
-                            &full_repos,
-                            &state_only_repos,
+                            &batch_full_repos,
+                            &batch_state_only_repos,
                             &batch_root_events,
                             None,
                         );
@@ -1017,7 +1366,8 @@ impl SyncManager {
                             tracing::warn!(
                                 relay = %relay_url_for_fallback,
                                 batch_id = batch_id,
-                                repos = batch_repos.len(),
+                                full_repos = batch_full_repos.len(),
+                                state_only_repos = batch_state_only_repos.len(),
                                 root_events = batch_root_events.len(),
                                 "Cannot create semantic fallback filters - no repos or root_events in batch"
                             );
@@ -1026,8 +1376,8 @@ impl SyncManager {
 
                         let mut new_sub_ids = HashSet::new();
                         if let Some(conn) = self.connections.get(&relay_url_for_fallback) {
-                            for filter in fallback_filters {
-                                match conn.subscribe_filter(filter, true).await {
+                            for filter_group in fallback_filters.chunks(MAX_FILTERS_PER_REQ) {
+                                match conn.subscribe_filters(filter_group.to_vec(), true).await {
                                     Ok(sub_id) => {
                                         new_sub_ids.insert(sub_id);
                                     }
@@ -1216,6 +1566,82 @@ impl SyncManager {
         self.confirm_batch(relay_url, completed_batch).await;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_deferred_pagination(
+        connection: RelayConnection,
+        health_tracker: Arc<RelayHealthTracker>,
+        pending_sync_index: PendingSyncIndex,
+        relay_url: String,
+        batch_id: u64,
+        deferred_sub_id: SubscriptionId,
+        next_filters: Vec<Filter>,
+    ) {
+        tokio::spawn(async move {
+            tracing::info!(
+                relay = %relay_url,
+                batch_id,
+                filter_count = next_filters.len(),
+                "Rate limited during historic pagination; deferring the exact next page without blocking the sync actor"
+            );
+
+            loop {
+                if let Some(remaining) = health_tracker.get_remaining_backoff(&relay_url) {
+                    tokio::time::sleep(remaining + Duration::from_millis(10)).await;
+                    continue;
+                }
+
+                // Hold only the pending-index lock while subscribing. This
+                // prevents a very fast EOSE from reaching the actor before its
+                // new subscription ID is registered, without blocking the
+                // SyncManager mutex or the purgatory timer.
+                let mut pending = pending_sync_index.write().await;
+                let Some(batch) = pending.get_mut(&relay_url).and_then(|batches| {
+                    batches.iter_mut().find(|batch| batch.batch_id == batch_id)
+                }) else {
+                    tracing::debug!(
+                        relay = %relay_url,
+                        batch_id,
+                        "Deferred pagination batch no longer exists"
+                    );
+                    return;
+                };
+                if !batch.outstanding_subs.contains(&deferred_sub_id) {
+                    return;
+                }
+
+                match connection
+                    .subscribe_filters(next_filters.clone(), true)
+                    .await
+                {
+                    Ok(new_sub_id) => {
+                        batch.outstanding_subs.remove(&deferred_sub_id);
+                        batch.outstanding_subs.insert(new_sub_id.clone());
+                        batch
+                            .pagination_state
+                            .insert(new_sub_id.clone(), PaginationState::new(next_filters));
+                        tracing::info!(
+                            relay = %relay_url,
+                            new_sub_id = %new_sub_id,
+                            batch_id,
+                            "Deferred pagination resumed after rate-limit cooldown"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        drop(pending);
+                        tracing::warn!(
+                            relay = %relay_url,
+                            batch_id,
+                            error = %error,
+                            "Deferred pagination subscription failed; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
+    }
+
     /// Confirm a completed batch by moving items to RelayState
     ///
     /// This method is used by both sync paths (REQ+EOSE and Negentropy) to
@@ -1230,16 +1656,30 @@ impl SyncManager {
     /// * `batch` - The completed batch to confirm
     async fn confirm_batch(&self, relay_url: &str, batch: PendingBatch) {
         let batch_id = batch.batch_id;
-        let repos_count = batch.items.repos.len();
+        let full_repos_count = batch.items.repos.len();
+        let state_only_repos_count = batch.items.state_only_repos.len();
         let events_count = batch.items.root_events.len();
         let sync_method = batch.sync_method;
-        let is_generic_filter = repos_count == 0 && events_count == 0;
+        let is_generic_filter =
+            full_repos_count == 0 && state_only_repos_count == 0 && events_count == 0;
 
         let mut relay_index = self.relay_sync_index.write().await;
 
         if let Some(state) = relay_index.get_mut(relay_url) {
-            // Move repos to confirmed
+            // A completed Full batch upgrades any earlier StateOnly
+            // confirmation. A late StateOnly completion must not downgrade a
+            // repository whose Full batch already completed.
+            state
+                .state_only_repos
+                .retain(|repo| !batch.items.repos.contains(repo));
             state.repos.extend(batch.items.repos);
+            state.state_only_repos.extend(
+                batch
+                    .items
+                    .state_only_repos
+                    .into_iter()
+                    .filter(|repo| !state.repos.contains(repo)),
+            );
             // Move root_events to confirmed
             state.root_events.extend(batch.items.root_events.clone());
 
@@ -1288,10 +1728,12 @@ impl SyncManager {
                 relay = %relay_url,
                 batch_id = batch_id,
                 sync_method = ?sync_method,
-                repos_confirmed = repos_count,
+                full_repos_confirmed = full_repos_count,
+                state_only_repos_confirmed = state_only_repos_count,
                 root_events_confirmed = events_count,
                 root_events_ids = ?batch.items.root_events.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
-                total_repos = state.repos.len(),
+                total_full_repos = state.repos.len(),
+                total_state_only_repos = state.state_only_repos.len(),
                 total_root_events = state.root_events.len(),
                 all_root_events = ?state.root_events.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
                 is_generic_filter = is_generic_filter,
@@ -1309,6 +1751,12 @@ impl SyncManager {
 
         // Release lock before checking if historic sync is complete
         drop(relay_index);
+
+        notify_deferred_consolidation_after_batch_completion(
+            &self.deferred_consolidations,
+            self.deferred_consolidation_tx.as_ref(),
+            relay_url,
+        );
 
         // Spawn background task to check if historic sync is complete
         // This avoids blocking the confirm_batch flow for 6 seconds
@@ -1400,7 +1848,8 @@ impl SyncManager {
 
                 tracing::info!(
                     relay = %relay_url,
-                    repos_synced = state.repos.len(),
+                    full_repos_synced = state.repos.len(),
+                    state_only_repos_synced = state.state_only_repos.len(),
                     root_events_synced = state.root_events.len(),
                     had_failures = state.historic_sync_had_failures,
                     status = ?new_status,
@@ -1427,6 +1876,7 @@ impl SyncManager {
     /// This is triggered by the daily timer to detect state drift over time.
     async fn daily_sync(&mut self, relay_url: &str) {
         tracing::info!(relay = %relay_url, "Starting daily sync");
+        self.cancel_deferred_consolidation(relay_url, "daily sync reset");
 
         // Get connection
         let connection = match self.connections.get(relay_url) {
@@ -1453,7 +1903,7 @@ impl SyncManager {
         {
             let mut index = self.relay_sync_index.write().await;
             if let Some(state) = index.get_mut(relay_url) {
-                let repos_cleared = state.repos.len();
+                let repos_cleared = state.repos.len() + state.state_only_repos.len();
                 let events_cleared = state.root_events.len();
                 state.clear_sync_state();
                 tracing::debug!(
@@ -1482,7 +1932,7 @@ impl SyncManager {
     /// 2. Spawns daily timer for periodic fresh syncs
     /// 3. Connects to bootstrap relay if configured
     /// 4. Handles relay actions from self-subscriber
-    /// 5. Handles disconnect, EOSE, and connect notifications from spawned relay tasks
+    /// 5. Handles disconnect/EOSE notifications and connection-worker results
     pub async fn run(mut self) {
         use tokio::sync::mpsc;
 
@@ -1501,8 +1951,15 @@ impl SyncManager {
         // 3. Create EOSE channel for spawned tasks -> manager communication
         let (eose_tx, mut eose_rx) = mpsc::channel::<EoseNotification>(100);
 
-        // 4. Create connect channel for spawned tasks -> manager communication
-        let (connect_tx, mut connect_rx) = mpsc::channel::<ConnectNotification>(100);
+        // 4. Connection workers never mutate manager state. Their unbounded
+        // result channel cannot make a completed worker wait behind the actor.
+        let (connect_attempt_result_tx, mut connect_attempt_result_rx) =
+            mpsc::unbounded_channel::<ConnectAttemptResult>();
+
+        // Batch completion can be synchronous, so use a non-blocking wakeup
+        // instead of waiting for pending work while holding the actor lock.
+        let (deferred_consolidation_tx, mut deferred_consolidation_rx) =
+            mpsc::unbounded_channel::<String>();
 
         // 4b. Create shutdown broadcast channel for graceful shutdown
         let (shutdown_tx, _shutdown_rx) = broadcast::channel(1);
@@ -1521,13 +1978,26 @@ impl SyncManager {
         // 5b. Store channel senders for use by handlers
         self.disconnect_tx = Some(disconnect_tx.clone());
         self.eose_tx = Some(eose_tx.clone());
-        self.connect_tx = Some(connect_tx.clone());
+        self.connect_attempt_result_tx = Some(connect_attempt_result_tx);
+        self.deferred_consolidation_tx = Some(deferred_consolidation_tx);
         self.shutdown_tx = Some(shutdown_tx.clone());
 
         // 6. Connect to bootstrap relay if configured
         if let Some(ref bootstrap_url) = self.bootstrap_relay_url.clone() {
-            self.register_relay(bootstrap_url.clone(), true).await;
-            self.try_connect_relay(bootstrap_url).await;
+            match canonical_relay_key(bootstrap_url) {
+                Ok(relay_url) => {
+                    if self.register_relay(relay_url.clone(), true).await {
+                        self.schedule_connect_relay(&relay_url).await;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        relay = %bootstrap_url,
+                        error = %error,
+                        "Rejecting invalid bootstrap relay target"
+                    );
+                }
+            }
         }
 
         // 7. Wrap self in Arc<Mutex> for sharing with timer task
@@ -1566,16 +2036,21 @@ impl SyncManager {
             run_purgatory_announcement_sync(purgatory_sync_manager, purgatory_sync_shutdown).await;
         });
 
-        // 12. Main loop - handle actions from self-subscriber, disconnect, EOSE, and connect notifications
+        // 12. Main loop - handle actions, lifecycle notifications, and worker results
         loop {
             // Wait for an event without holding the lock
             tokio::select! {
                 action = action_rx.recv() => {
                     match action {
                         Some(add_filters) => {
-                            // Process AddFilters action directly
+                            // SelfSubscriber actions are dirty-relay signals.
+                            // Recompute against current pending and confirmed
+                            // state instead of trusting a queued full-index
+                            // snapshot that may already be stale.
                             let mut manager = sync_manager.lock().await;
-                            manager.handle_new_sync_filters(add_filters).await;
+                            manager
+                                .recompute_new_sync_filters_for_relay(&add_filters.relay_url)
+                                .await;
                         }
                         None => break,
                     }
@@ -1606,17 +2081,22 @@ impl SyncManager {
                         }
                     }
                 }
-                connect = connect_rx.recv() => {
-                    match connect {
-                        Some(notification) => {
-                            // Acquire lock to process connect
+                result = connect_attempt_result_rx.recv() => {
+                    match result {
+                        Some(result) => {
+                            // Connection state changes remain serialized through the actor.
                             let mut manager = sync_manager.lock().await;
-                            manager.handle_connect_or_reconnect(&notification.relay_url).await;
+                            manager.handle_connect_attempt_result(result).await;
                         }
                         None => {
-                            // All connect senders dropped - unlikely but handle gracefully
-                            tracing::debug!("Connect channel closed");
+                            tracing::debug!("Connect attempt result channel closed");
                         }
+                    }
+                }
+                relay_url = deferred_consolidation_rx.recv() => {
+                    if let Some(relay_url) = relay_url {
+                        let mut manager = sync_manager.lock().await;
+                        manager.process_deferred_consolidation(&relay_url).await;
                     }
                 }
             }
@@ -1629,7 +2109,30 @@ impl SyncManager {
     /// - For new relays: creates entry with Connecting status, spawns connection
     /// - For existing connected relays: subscribes to filters, creates PendingBatch
     /// - For disconnected/connecting relays: returns (will be handled on connection)
-    async fn handle_new_sync_filters(&mut self, action: AddFilters) {
+    async fn handle_new_sync_filters(&mut self, mut action: AddFilters) {
+        action.relay_url = match canonical_relay_key(&action.relay_url) {
+            Ok(relay_url) => relay_url,
+            Err(error) => {
+                tracing::warn!(
+                    relay = %action.relay_url,
+                    error = %error,
+                    "Rejecting invalid sync relay target"
+                );
+                return;
+            }
+        };
+
+        // Targets already rejected by the outbound policy stay in the sync
+        // indexes (they come from stored events); skip them quietly instead
+        // of re-rejecting on every recomputation.
+        if self.rejected_relay_targets.contains(&action.relay_url) {
+            tracing::debug!(
+                relay = %action.relay_url,
+                "Skipping relay target rejected by outbound policy"
+            );
+            return;
+        }
+
         // Step 1: Check if relay exists in relay_sync_index
         let connection_status = {
             let index = self.relay_sync_index.read().await;
@@ -1641,13 +2144,15 @@ impl SyncManager {
                 // New relay - register and connect
                 tracing::info!(
                     relay = %action.relay_url,
-                    repos = action.items.repos.len(),
+                    full_repos = action.items.repos.len(),
+                    state_only_repos = action.items.state_only_repos.len(),
                     "Registering and connecting to new relay"
                 );
 
                 // Register relay (creates RelayConnection, initializes RelayState, updates metrics)
-                self.register_relay(action.relay_url.clone(), false).await;
-                self.try_connect_relay(&action.relay_url).await;
+                if self.register_relay(action.relay_url.clone(), false).await {
+                    self.schedule_connect_relay(&action.relay_url).await;
+                }
                 // Connection will trigger handle_connect_or_reconnect which will process items
                 return;
             }
@@ -1673,7 +2178,8 @@ impl SyncManager {
         if self.health_tracker.is_rate_limited(&action.relay_url) {
             tracing::debug!(
                 relay = %action.relay_url,
-                repos = action.items.repos.len(),
+                full_repos = action.items.repos.len(),
+                state_only_repos = action.items.state_only_repos.len(),
                 root_events = action.items.root_events.len(),
                 "Skipping AddFilters for rate-limited relay, will recompute after cooldown"
             );
@@ -1681,14 +2187,18 @@ impl SyncManager {
         }
 
         // Step 3: Check if consolidation is needed BEFORE adding new filters
-        self.maybe_consolidate(&action.relay_url, action.filters.len())
-            .await;
+        self.maybe_consolidate(
+            &action.relay_url,
+            grouped_subscription_count(action.filters.len()),
+        )
+        .await;
 
         // Subscribe to each filter and collect subscription IDs
         tracing::info!(
             relay = %action.relay_url,
             filter_count = action.filters.len(),
-            repo_count = action.items.repos.len(),
+            full_repo_count = action.items.repos.len(),
+            state_only_repo_count = action.items.state_only_repos.len(),
             root_event_count = action.items.root_events.len(),
             "handle_add_filters: calling sync_live and historic_sync"
         );
@@ -1848,15 +2358,7 @@ impl SyncManager {
                                     if let Some(state) =
                                         batch.pagination_state.get_mut(&subscription_id)
                                     {
-                                        state.event_count += 1;
-                                        // Track minimum created_at timestamp
-                                        match state.min_created_at {
-                                            None => state.min_created_at = Some(event.created_at),
-                                            Some(min) if event.created_at < min => {
-                                                state.min_created_at = Some(event.created_at);
-                                            }
-                                            _ => {}
-                                        }
+                                        state.record_event(&event);
                                     }
 
                                     // Track received event IDs (negentropy path)
@@ -2011,6 +2513,7 @@ impl SyncManager {
         let _now = Timestamp::now();
 
         tracing::info!(relay = %relay_url, "Starting fresh_start");
+        self.cancel_deferred_consolidation(relay_url, "fresh start");
 
         // Step 1: Clear PendingSyncIndex for this relay
         {
@@ -2027,7 +2530,7 @@ impl SyncManager {
         {
             let mut index = self.relay_sync_index.write().await;
             if let Some(state) = index.get_mut(relay_url) {
-                let repos_cleared = state.repos.len();
+                let repos_cleared = state.repos.len() + state.state_only_repos.len();
                 let events_cleared = state.root_events.len();
                 state.clear_sync_state();
                 if repos_cleared > 0 || events_cleared > 0 {
@@ -2074,6 +2577,8 @@ impl SyncManager {
     /// Basic connection state and metrics are managed by handle_connect_or_reconnect.
     /// This method handles reconnect-specific concerns (health tracking, reconnect metrics).
     async fn quick_reconnect(&mut self, relay_url: &str, since: Timestamp) {
+        self.cancel_deferred_consolidation(relay_url, "quick reconnect");
+
         // Step 1: Clear PendingSyncIndex for this relay
         // Old subscriptions are dead after disconnect
         {
@@ -2114,7 +2619,7 @@ impl SyncManager {
         self.recompute_new_sync_filters_for_relay(relay_url).await;
     }
 
-    /// Rebuild Layer 2 and Layer 3 subscriptions for a relay
+    /// Rebuild level-aware repository subscriptions for a relay
     ///
     /// Uses the confirmed repos and root_events from RelayState to build filters.
     /// If since is provided, applies it to all filters for incremental sync.
@@ -2122,13 +2627,15 @@ impl SyncManager {
     /// CRITICAL: This method now creates a PendingBatch to track subscriptions,
     /// ensuring EOSE handling works correctly for live sync scenarios.
     async fn rebuild_layer2_and_layer3(&mut self, relay_url: &str, since: Option<Timestamp>) {
-        use crate::sync::filters::build_layer2_and_layer3_filters;
-
         // Get confirmed state from relay_sync_index
-        let (repos, root_events) = {
+        let (full_repos, state_only_repos, root_events) = {
             let index = self.relay_sync_index.read().await;
             match index.get(relay_url) {
-                Some(state) => (state.repos.clone(), state.root_events.clone()),
+                Some(state) => (
+                    state.repos.clone(),
+                    state.state_only_repos.clone(),
+                    state.root_events.clone(),
+                ),
                 None => {
                     tracing::warn!(
                         relay = %relay_url,
@@ -2140,7 +2647,7 @@ impl SyncManager {
         };
 
         // Nothing to rebuild if no confirmed items
-        if repos.is_empty() && root_events.is_empty() {
+        if full_repos.is_empty() && state_only_repos.is_empty() && root_events.is_empty() {
             tracing::debug!(
                 relay = %relay_url,
                 "No confirmed items to rebuild Layer 2/3 for"
@@ -2148,8 +2655,12 @@ impl SyncManager {
             return;
         }
 
-        // Build Layer 2 and Layer 3 filters
-        let filters = build_layer2_and_layer3_filters(&repos, &root_events, since);
+        let filters = filters::build_sync_level_aware_filters(
+            &full_repos,
+            &state_only_repos,
+            &root_events,
+            since,
+        );
 
         if filters.is_empty() {
             tracing::debug!(
@@ -2165,11 +2676,56 @@ impl SyncManager {
     ///
     /// Creates a RelayConnection object and stores it in the connections HashMap.
     /// Also initializes RelayState if it doesn't exist.
-    /// Does NOT connect - connection happens via try_connect_relay or retry_disconnected_relays.
+    /// Does NOT connect - connection happens via the bounded scheduler.
     /// The RelayConnection persists forever and is reused on reconnects.
-    async fn register_relay(&mut self, relay_url: String, is_bootstrap: bool) {
+    ///
+    /// Returns `false` when the target was rejected and no connection exists,
+    /// so callers must not schedule a connection attempt. Event-directed URLs
+    /// are vetted by the outbound target policy; the operator-configured
+    /// bootstrap relay is exempt. An event URL identical to an already
+    /// registered connection (e.g. the bootstrap relay itself) reuses that
+    /// connection rather than being re-authorized, which keeps the configured
+    /// exception exact: only URLs that canonicalize to the same key share it.
+    async fn register_relay(&mut self, relay_url: String, is_bootstrap: bool) -> bool {
+        let relay_url = match canonical_relay_key(&relay_url) {
+            Ok(relay_url) => relay_url,
+            Err(error) => {
+                tracing::warn!(
+                    relay = %relay_url,
+                    error = %error,
+                    "Rejecting invalid relay registration"
+                );
+                return false;
+            }
+        };
+
         // Create RelayConnection if not exists
         if !self.connections.contains_key(&relay_url) {
+            let policy = self.outbound_target_policy();
+            let source = if is_bootstrap {
+                RelayTargetSource::OperatorConfigured
+            } else {
+                RelayTargetSource::EventDirected
+            };
+
+            // Refuse to even register unauthorized event-directed targets so
+            // they never enter the reconnect lifecycle. The connection worker
+            // re-checks (with DNS vetting) immediately before every dial.
+            if source == RelayTargetSource::EventDirected {
+                if let Err(reason) = policy.authorize(OutboundTargetKind::EventRelay, &relay_url) {
+                    // Warn once per target; sync passes keep re-deriving the
+                    // same URLs from stored events.
+                    if self.rejected_relay_targets.insert(relay_url.clone()) {
+                        tracing::warn!(
+                            relay = %relay_url,
+                            reason = %reason,
+                            "Rejecting event-directed sync relay target"
+                        );
+                    }
+                    return false;
+                }
+            }
+
             // Get relay owner keys for NIP-42 authentication
             let keys = self
                 .config
@@ -2180,6 +2736,8 @@ impl SyncManager {
                 relay_url.clone(),
                 Arc::clone(&self.database),
                 keys,
+                source,
+                policy,
             );
             self.connections.insert(relay_url.clone(), connection);
             tracing::debug!(relay = %relay_url, "Registered new relay connection");
@@ -2195,6 +2753,7 @@ impl SyncManager {
                     last_connected: None,
                     disconnected_at: None,
                     repos: HashSet::new(),
+                    state_only_repos: HashSet::new(),
                     root_events: HashSet::new(),
                     announcements_synced: false,
                     historic_sync_completed: false,
@@ -2223,111 +2782,194 @@ impl SyncManager {
             }
             tracing::info!(relay = %relay_url, "Registered new relay for tracking");
         }
+
+        true
     }
 
-    /// Attempt a single connection to a registered relay
+    /// Outbound target policy derived from operator configuration.
+    fn outbound_target_policy(&self) -> OutboundTargetPolicy {
+        OutboundTargetPolicy {
+            allow_non_global: self.config.sync_allow_non_global_targets,
+        }
+    }
+
+    /// Queue one connection attempt without blocking the sync actor.
     ///
-    /// Uses the existing RelayConnection from the HashMap and attempts to connect.
-    /// On success, sends ConnectNotification which triggers handle_connect_or_reconnect.
-    /// On failure, updates state and health tracker.
-    async fn try_connect_relay(&mut self, relay_url: &str) {
-        // 1. Mark attempting and update metrics
-        {
-            let mut index = self.relay_sync_index.write().await;
-            if let Some(state) = index.get_mut(relay_url) {
-                state.connection_status = ConnectionStatus::Connecting;
+    /// DNS and the websocket handshake run in a spawned worker, bounded globally
+    /// by `MAX_CONCURRENT_CONNECT_ATTEMPTS`. The actor owns every lifecycle
+    /// transition when it receives the worker result.
+    async fn schedule_connect_relay(&mut self, relay_url: &str) {
+        let relay_url = match canonical_relay_key(relay_url) {
+            Ok(relay_url) => relay_url,
+            Err(error) => {
+                tracing::warn!(relay = %relay_url, error = %error, "Rejecting invalid sync relay target");
+                return;
             }
+        };
+        let Some(result_tx) = self.connect_attempt_result_tx.clone() else {
+            tracing::error!(relay = %relay_url, "Connection scheduler is not running");
+            return;
+        };
+        let Some(connection) = self.connections.get(&relay_url).cloned() else {
+            tracing::error!(relay = %relay_url, "No RelayConnection registered");
+            return;
+        };
+
+        let can_schedule = {
+            let mut index = self.relay_sync_index.write().await;
+            let can_schedule = index
+                .get(&relay_url)
+                .is_some_and(|state| state.connection_status == ConnectionStatus::Disconnected);
+            if can_schedule {
+                index
+                    .get_mut(&relay_url)
+                    .expect("relay state checked immediately above")
+                    .connection_status = ConnectionStatus::Connecting;
+            }
+            can_schedule
+        };
+        if !can_schedule {
+            tracing::trace!(relay = %relay_url, "Relay does not need another connection attempt");
+            return;
         }
 
-        // Update metrics to show connecting status
-        if let Some(ref metrics) = self.metrics {
-            metrics.record_connection_status(relay_url, ConnectionStatus::Connecting);
-        }
-
-        // 2. Record attempt in health tracker
-        self.health_tracker.record_attempt(relay_url);
-
-        // 3. Get connection and attempt
-        let connection = match self.connections.get(relay_url) {
-            Some(c) => c,
+        let token = match reserve_connect_attempt(
+            &mut self.in_flight_connect_attempts,
+            &mut self.next_connect_attempt_token,
+            &relay_url,
+        ) {
+            Some(token) => token,
             None => {
-                tracing::error!(relay = %relay_url, "No RelayConnection registered");
+                tracing::trace!(relay = %relay_url, "Connection attempt already queued");
                 return;
             }
         };
 
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_connection_status(&relay_url, ConnectionStatus::Connecting);
+        }
+
+        let health_tracker = Arc::clone(&self.health_tracker);
+        let semaphore = Arc::clone(&self.connect_attempt_semaphore);
         let timeout = self.health_tracker.base_backoff_secs();
-
-        match connection.connect(timeout).await {
-            Ok(()) => {
-                // Success - record and send notification
-                self.health_tracker.record_success(relay_url);
-
-                if let Some(ref metrics) = self.metrics {
-                    metrics.record_connection_attempt(relay_url, true);
+        let Some(mut shutdown_rx) = self.shutdown_tx.as_ref().map(|sender| sender.subscribe())
+        else {
+            tracing::error!(relay = %relay_url, "Connection scheduler has no shutdown signal");
+            return;
+        };
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                permit = begin_connect_attempt(semaphore, health_tracker, &relay_url) => permit,
+                _ = shutdown_rx.recv() => return,
+            };
+            let Some(_permit) = permit else {
+                return;
+            };
+            let outcome = tokio::select! {
+                result = connection.connect(timeout) => match result {
+                    Ok(()) => ConnectAttemptOutcome::Connected,
+                    Err(error) => ConnectAttemptOutcome::Failed(error),
+                },
+                _ = shutdown_rx.recv() => {
+                    connection.disconnect().await;
+                    return;
                 }
-
-                if let Some(ref connect_tx) = self.connect_tx {
-                    let _ = connect_tx
-                        .send(ConnectNotification {
-                            relay_url: relay_url.to_string(),
-                        })
-                        .await;
-                }
+            };
+            if result_tx
+                .send(ConnectAttemptResult {
+                    relay_url,
+                    token,
+                    outcome,
+                })
+                .is_err()
+            {
+                connection.disconnect().await;
             }
-            Err(e) => {
-                // Classify error to determine if it's a naughty relay or transient issue
-                let error_str = e.to_string();
+        });
+    }
 
-                if let Some(category) = naughty_list::NaughtyListTracker::classify_error(&error_str)
-                {
-                    // Persistent infrastructure issue - use naughty list
+    async fn handle_connect_attempt_result(&mut self, result: ConnectAttemptResult) {
+        if !take_connect_attempt(
+            &mut self.in_flight_connect_attempts,
+            &result.relay_url,
+            result.token,
+        ) {
+            tracing::debug!(
+                relay = %result.relay_url,
+                token = result.token.0,
+                "Ignoring stale connection attempt result"
+            );
+            return;
+        }
+
+        let still_connecting = self
+            .relay_sync_index
+            .read()
+            .await
+            .get(&result.relay_url)
+            .is_some_and(|state| state.connection_status == ConnectionStatus::Connecting);
+        if !still_connecting {
+            tracing::debug!(
+                relay = %result.relay_url,
+                token = result.token.0,
+                "Ignoring connection result after lifecycle state changed"
+            );
+            return;
+        }
+
+        match result.outcome {
+            ConnectAttemptOutcome::Connected => {
+                self.health_tracker.record_success(&result.relay_url);
+                if let Some(ref metrics) = self.metrics {
+                    metrics.record_connection_attempt(&result.relay_url, true);
+                }
+                self.handle_connect_or_reconnect(&result.relay_url).await;
+            }
+            ConnectAttemptOutcome::Failed(error) => {
+                if let Some(category) = naughty_list::NaughtyListTracker::classify_error(&error) {
                     if let Some(ref naughty_list) = self.health_tracker.naughty_list() {
-                        let is_new = naughty_list.record(relay_url, category, error_str.clone());
-
+                        let is_new =
+                            naughty_list.record(&result.relay_url, category, error.clone());
                         if is_new {
                             tracing::warn!(
-                                relay = %relay_url,
+                                relay = %result.relay_url,
                                 category = ?category,
-                                error = %e,
+                                error = %error,
                                 "Relay has persistent configuration issue, added to naughty list"
                             );
                         } else {
                             tracing::debug!(
-                                relay = %relay_url,
+                                relay = %result.relay_url,
                                 category = ?category,
                                 "Naughty relay failure (already tracked)"
                             );
                         }
                     }
                 } else {
-                    // Transient network issue - use existing backoff flow
                     tracing::debug!(
-                        relay = %relay_url,
-                        error = %e,
+                        relay = %result.relay_url,
+                        error = %error,
                         "Connection failed (transient issue, backoff active)"
                     );
                 }
-
-                // 4. Update state back to Disconnected on failure
-                {
-                    let mut index = self.relay_sync_index.write().await;
-                    if let Some(state) = index.get_mut(relay_url) {
-                        state.connection_status = ConnectionStatus::Disconnected;
-                    }
-                }
-
-                // 5. Record failure in health tracker
-                self.health_tracker.record_failure(relay_url);
-
-                // 6. Update metrics
-                if let Some(ref metrics) = self.metrics {
-                    metrics.record_connection_attempt(relay_url, false);
-                    metrics.record_connection_status(relay_url, ConnectionStatus::Disconnected);
-                    metrics
-                        .record_health_state(relay_url, self.health_tracker.get_state(relay_url));
-                }
+                self.record_connection_attempt_failure(&result.relay_url)
+                    .await;
             }
+        }
+    }
+
+    async fn record_connection_attempt_failure(&self, relay_url: &str) {
+        {
+            let mut index = self.relay_sync_index.write().await;
+            if let Some(state) = index.get_mut(relay_url) {
+                state.connection_status = ConnectionStatus::Disconnected;
+            }
+        }
+        self.health_tracker.record_failure(relay_url);
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_connection_attempt(relay_url, false);
+            metrics.record_connection_status(relay_url, ConnectionStatus::Disconnected);
+            metrics.record_health_state(relay_url, self.health_tracker.get_state(relay_url));
         }
     }
 
@@ -2338,6 +2980,18 @@ impl SyncManager {
     async fn recompute_new_sync_filters_for_relay(&mut self, relay_url: &str) {
         use crate::sync::algorithms::{compute_actions, derive_relay_targets};
 
+        let relay_url = match canonical_relay_key(relay_url) {
+            Ok(relay_url) => relay_url,
+            Err(error) => {
+                tracing::warn!(
+                    relay = %relay_url,
+                    error = %error,
+                    "Ignoring invalid dirty relay signal"
+                );
+                return;
+            }
+        };
+
         // Get current state from indexes (need to collect to avoid holding locks)
         let all_targets = {
             let repo_index = self.repo_sync_index.read().await;
@@ -2345,7 +2999,7 @@ impl SyncManager {
         };
 
         // Filter to only targets for this specific relay
-        let relay_target = match all_targets.get(relay_url) {
+        let relay_target = match all_targets.get(&relay_url) {
             Some(target) => target.clone(),
             None => {
                 tracing::debug!(
@@ -2358,7 +3012,7 @@ impl SyncManager {
 
         // Build single-relay targets map for compute_actions
         let mut single_relay_targets = std::collections::HashMap::new();
-        single_relay_targets.insert(relay_url.to_string(), relay_target);
+        single_relay_targets.insert(relay_url.clone(), relay_target);
 
         // Compute actions for new items
         let actions = {
@@ -2379,7 +3033,8 @@ impl SyncManager {
         for action in actions {
             tracing::info!(
                 relay = %action.relay_url,
-                new_repos = action.items.repos.len(),
+                new_full_repos = action.items.repos.len(),
+                new_state_only_repos = action.items.state_only_repos.len(),
                 new_root_events = action.items.root_events.len(),
                 filters = action.filters.len(),
                 "Processing AddFilters for new items"
@@ -2402,14 +3057,13 @@ impl SyncManager {
 
         // Collect all purgatory announcements (snapshot - no async holds)
         let announcements = self.purgatory.announcements_for_sync();
+        let announcement_events = self.purgatory.announcement_events_for_sync();
 
         if announcements.is_empty() {
             return;
         }
 
-        // Register any new entries in repo_sync_index as StateOnly
-        let mut new_relay_urls: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        // Register any new entries in repo_sync_index as StateOnly.
         {
             let mut index = self.repo_sync_index.write().await;
             for (repo_id, relays) in &announcements {
@@ -2427,38 +3081,427 @@ impl SyncManager {
                 // Don't downgrade an already-Full entry
                 // Add any new relay URLs
                 for relay in relays {
-                    if entry.relays.insert(relay.clone()) {
-                        new_relay_urls.insert(relay.clone());
-                    }
+                    entry.relays.insert(relay.clone());
                 }
             }
         }
 
-        if new_relay_urls.is_empty() {
-            return;
+        // A maintainer announcement or state may have been fetched and rejected
+        // before the reciprocal owner announcement reached this relay. Retry those
+        // dependencies after connecting the owner's relay hints so cold-cache
+        // misses can be fetched directly by event ID.
+        let dependency_events = select_purgatory_dependency_events(
+            announcement_events,
+            &mut self.purgatory_dependency_attempts,
+            Instant::now(),
+            purgatory_dependency_retry_after(),
+            MAX_PURGATORY_DEPENDENCY_EVENTS_PER_TICK,
+        );
+        for event in dependency_events {
+            self.reprocess_purgatory_announcement_dependencies(&event)
+                .await;
         }
 
-        // For any relay URLs that are new, compute and send AddFilters actions
+        // Recompute all outstanding actions on every pass. A bounded pass may
+        // intentionally defer some relays, so restricting this to newly seen
+        // URLs would lose that work on the next tick.
         let all_targets = {
             let repo_index = self.repo_sync_index.read().await;
             derive_relay_targets(&repo_index)
         };
-
-        let actions = {
+        let mut actions = {
             let pending_index = self.pending_sync_index.read().await;
             let relay_index = self.relay_sync_index.read().await;
             compute_actions(&all_targets, &pending_index, &relay_index)
         };
+        // Policy-rejected targets must not consume the bounded per-tick
+        // budget, or a stored event listing forbidden relays could starve
+        // legitimate ones. Compare canonical keys: the rejected set stores
+        // them, while actions still carry raw event-supplied URLs.
+        actions.retain(|action| match canonical_relay_key(&action.relay_url) {
+            Ok(key) => !self.rejected_relay_targets.contains(&key),
+            Err(_) => false,
+        });
+        actions.sort_by_key(|action| {
+            !self
+                .dependency_relay_deadlines
+                .contains_key(&action.relay_url)
+        });
 
-        for action in actions {
-            // Only act on relays that have new URLs (avoids redundant work)
-            if new_relay_urls.contains(&action.relay_url) {
-                tracing::info!(
-                    relay = %action.relay_url,
-                    repos = action.items.repos.len(),
-                    "Purgatory sync timer: connecting to new relay from purgatory announcement"
+        for action in actions
+            .into_iter()
+            .take(MAX_PURGATORY_FILTER_ACTIONS_PER_TICK)
+        {
+            tracing::info!(
+                relay = %action.relay_url,
+                full_repos = action.items.repos.len(),
+                state_only_repos = action.items.state_only_repos.len(),
+                "Purgatory sync timer: processing one bounded relay action"
+            );
+            self.handle_new_sync_filters(action).await;
+        }
+    }
+
+    /// Retry events whose authorization depends on a newly admitted owner announcement.
+    ///
+    /// This mirrors the accepted-announcement dependency handling in
+    /// `process_event_static`, but runs while the owner announcement is still in
+    /// purgatory. Announcement policy already treats purgatory announcements as
+    /// maintainer authority; doing the retry here makes arrival order irrelevant.
+    async fn reprocess_purgatory_announcement_dependencies(&mut self, event: &Event) {
+        let announcement =
+            match crate::nostr::events::RepositoryAnnouncement::from_event(event.clone()) {
+                Ok(announcement) => announcement,
+                Err(error) => {
+                    tracing::warn!(
+                        event_id = %event.id,
+                        error = %error,
+                        "Failed to parse purgatory announcement for dependency retry"
+                    );
+                    return;
+                }
+            };
+
+        let relay_url = format!("ws://{}", self.service_domain);
+        let mut dependency_refetch_ids = HashSet::new();
+        let mut hot_dependency_events = Vec::new();
+        let mut maintainer_queue: VecDeque<String> =
+            announcement.maintainers.iter().cloned().collect();
+        let mut visited_maintainers = HashSet::new();
+        let mut dependency_relay_urls: HashSet<String> =
+            announcement.relays.iter().cloned().collect();
+
+        while let Some(maintainer_hex) = maintainer_queue.pop_front() {
+            let maintainer_pubkey = match PublicKey::from_hex(&maintainer_hex) {
+                Ok(pubkey) => pubkey,
+                Err(error) => {
+                    tracing::warn!(
+                        maintainer_hex = %maintainer_hex,
+                        error = %error,
+                        "Invalid maintainer public key in purgatory announcement"
+                    );
+                    continue;
+                }
+            };
+            if !visited_maintainers.insert(maintainer_pubkey) {
+                continue;
+            }
+
+            for event_type in [
+                rejected_index::EventType::Announcement,
+                rejected_index::EventType::State,
+            ] {
+                dependency_relay_urls.extend(self.rejected_events_index.dependency_relay_hints(
+                    &maintainer_pubkey,
+                    &announcement.identifier,
+                    Some(event_type),
+                ));
+                let (event_ids, hot_events) = self.rejected_events_index.dependency_candidates(
+                    &maintainer_pubkey,
+                    &announcement.identifier,
+                    Some(event_type),
                 );
-                self.handle_new_sync_filters(action).await;
+                let hot_event_ids: HashSet<EventId> =
+                    hot_events.iter().map(|candidate| candidate.id).collect();
+
+                dependency_refetch_ids.extend(
+                    event_ids
+                        .into_iter()
+                        .filter(|event_id| !hot_event_ids.contains(event_id)),
+                );
+                hot_dependency_events.extend(
+                    hot_events
+                        .into_iter()
+                        .map(|candidate| (relay_url.clone(), candidate)),
+                );
+            }
+
+            // Follow already accepted announcements so expired dependencies in
+            // a transitive maintainer chain are recovered on subsequent ticks.
+            match self
+                .database
+                .query(
+                    Filter::new()
+                        .kind(Kind::GitRepoAnnouncement)
+                        .author(maintainer_pubkey)
+                        .identifier(&announcement.identifier),
+                )
+                .await
+            {
+                Ok(events) => {
+                    for accepted_event in events {
+                        if let Ok(accepted_announcement) =
+                            crate::nostr::events::RepositoryAnnouncement::from_event(accepted_event)
+                        {
+                            dependency_relay_urls.extend(accepted_announcement.relays);
+                            maintainer_queue.extend(accepted_announcement.maintainers);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        maintainer = %maintainer_hex,
+                        identifier = %announcement.identifier,
+                        error = %error,
+                        "Failed to resolve accepted transitive maintainer announcements"
+                    );
+                }
+            }
+        }
+
+        // The owner's state may also have arrived before their announcement.
+        dependency_relay_urls.extend(self.rejected_events_index.dependency_relay_hints(
+            &event.pubkey,
+            &announcement.identifier,
+            Some(rejected_index::EventType::State),
+        ));
+        let (event_ids, hot_events) = self.rejected_events_index.dependency_candidates(
+            &event.pubkey,
+            &announcement.identifier,
+            Some(rejected_index::EventType::State),
+        );
+        let hot_event_ids: HashSet<EventId> =
+            hot_events.iter().map(|candidate| candidate.id).collect();
+        dependency_refetch_ids.extend(
+            event_ids
+                .into_iter()
+                .filter(|event_id| !hot_event_ids.contains(event_id)),
+        );
+        hot_dependency_events.extend(
+            hot_events
+                .into_iter()
+                .map(|candidate| (relay_url.clone(), candidate)),
+        );
+
+        let reserved_hot_ids = self.reserve_dependency_refetch_attempts(
+            hot_dependency_events
+                .iter()
+                .map(|(_, candidate)| candidate.id),
+        );
+        hot_dependency_events.retain(|(_, candidate)| reserved_hot_ids.contains(&candidate.id));
+
+        if !hot_dependency_events.is_empty() {
+            Self::process_purgatory_dependency_events(
+                hot_dependency_events,
+                &announcement.identifier,
+                &self.database,
+                &self.write_policy,
+                &self.local_relay,
+                &self.rejected_events_index,
+                &self.dependency_refetch_attempts,
+            )
+            .await;
+        }
+
+        if !dependency_refetch_ids.is_empty() {
+            let mut canonical_dependency_relays = Vec::new();
+            for relay_url in dependency_relay_urls {
+                let relay_url = match canonical_relay_key(&relay_url) {
+                    Ok(relay_url) => relay_url,
+                    Err(error) => {
+                        tracing::warn!(
+                            relay = %relay_url,
+                            error = %error,
+                            "Ignoring invalid rejected dependency source relay"
+                        );
+                        continue;
+                    }
+                };
+                self.dependency_relay_deadlines.insert(
+                    relay_url.clone(),
+                    Instant::now() + dependency_relay_retention(),
+                );
+                if !self.connections.contains_key(&relay_url) {
+                    if !self.register_relay(relay_url.clone(), false).await {
+                        continue;
+                    }
+                    self.schedule_connect_relay(&relay_url).await;
+                }
+                canonical_dependency_relays.push(relay_url);
+            }
+
+            let connected_dependency_relays: Vec<String> = {
+                let relay_index = self.relay_sync_index.read().await;
+                canonical_dependency_relays
+                    .into_iter()
+                    .filter(|relay_url| {
+                        relay_index
+                            .get(relay_url)
+                            .is_some_and(|state| state.connection_status.is_live_sync_active())
+                    })
+                    .collect()
+            };
+            self.spawn_purgatory_dependency_refetch(
+                &connected_dependency_relays,
+                dependency_refetch_ids,
+                &announcement.identifier,
+            );
+        }
+    }
+
+    /// Fetch cold-cache dependency IDs without blocking the sync manager.
+    ///
+    /// Candidate IDs stay in the rejected index until policy processing
+    /// succeeds. Failed or empty requests are retried on a bounded cadence, and
+    /// all relay requests for one repository run in parallel.
+    fn spawn_purgatory_dependency_refetch(
+        &self,
+        relay_urls: &[String],
+        event_ids: HashSet<EventId>,
+        identifier: &str,
+    ) {
+        let connections = connections_for_relay_urls(&self.connections, relay_urls);
+
+        if connections.is_empty() {
+            tracing::debug!(
+                identifier = %identifier,
+                event_count = event_ids.len(),
+                "Cannot refetch purgatory dependencies before a relay connection is available"
+            );
+            return;
+        }
+
+        let event_ids: Vec<EventId> = self
+            .reserve_dependency_refetch_attempts(event_ids)
+            .into_iter()
+            .collect();
+
+        if event_ids.is_empty() {
+            return;
+        }
+
+        let identifier = identifier.to_string();
+        let database = self.database.clone();
+        let write_policy = self.write_policy.clone();
+        let local_relay = self.local_relay.clone();
+        let rejected_events_index = self.rejected_events_index.clone();
+        let dependency_refetch_attempts = self.dependency_refetch_attempts.clone();
+
+        tokio::spawn(async move {
+            let fetches = connections.into_iter().map(|(relay_url, connection)| {
+                let filter = Filter::new().ids(event_ids.clone());
+                async move {
+                    let result = connection
+                        .fetch_events(filter, Duration::from_secs(5))
+                        .await;
+                    (relay_url, result)
+                }
+            });
+
+            let mut fetched_events = Vec::new();
+            for (relay_url, result) in join_all(fetches).await {
+                match result {
+                    Ok(events) => {
+                        tracing::info!(
+                            relay = %relay_url,
+                            identifier = %identifier,
+                            requested_count = event_ids.len(),
+                            fetched_count = events.len(),
+                            "Fetched purgatory dependencies by exact event ID"
+                        );
+                        fetched_events.extend(
+                            events
+                                .into_iter()
+                                .map(|candidate| (relay_url.clone(), candidate)),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            relay = %relay_url,
+                            identifier = %identifier,
+                            event_count = event_ids.len(),
+                            error = %error,
+                            "Failed to refetch purgatory dependencies"
+                        );
+                    }
+                }
+            }
+
+            Self::process_purgatory_dependency_events(
+                fetched_events,
+                &identifier,
+                &database,
+                &write_policy,
+                &local_relay,
+                &rejected_events_index,
+                &dependency_refetch_attempts,
+            )
+            .await;
+        });
+    }
+
+    /// Reserve due dependency IDs so timer ticks cannot create retry storms.
+    fn reserve_dependency_refetch_attempts(
+        &self,
+        event_ids: impl IntoIterator<Item = EventId>,
+    ) -> HashSet<EventId> {
+        let retry_after = if std::env::var("NGIT_TEST").as_deref() == Ok("1") {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(30)
+        };
+        let now = Instant::now();
+        let mut attempts = self.dependency_refetch_attempts.lock().unwrap();
+        attempts.retain(|_, attempted_at| {
+            now.duration_since(*attempted_at) < Duration::from_secs(3600)
+        });
+
+        event_ids
+            .into_iter()
+            .filter(|event_id| {
+                let eligible = attempts
+                    .get(event_id)
+                    .is_none_or(|attempted_at| now.duration_since(*attempted_at) >= retry_after);
+                if eligible {
+                    attempts.insert(*event_id, now);
+                }
+                eligible
+            })
+            .collect()
+    }
+
+    /// Apply dependency events in authorization order and clear only successes.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_purgatory_dependency_events(
+        mut events: Vec<(String, Event)>,
+        identifier: &str,
+        database: &SharedDatabase,
+        write_policy: &Nip34WritePolicy,
+        local_relay: &LocalRelay,
+        rejected_events_index: &Arc<RejectedEventsIndex>,
+        dependency_refetch_attempts: &Arc<std::sync::Mutex<HashMap<EventId, Instant>>>,
+    ) {
+        // Authorization for a state can depend on the reciprocal announcement
+        // returned by the same request. Relays may return matches in any order.
+        events.sort_by_key(|(_, candidate)| candidate.kind != Kind::GitRepoAnnouncement);
+
+        let mut processed_event_ids = HashSet::new();
+        for (relay_url, event) in events {
+            if !processed_event_ids.insert(event.id) {
+                continue;
+            }
+
+            let result = Self::process_event_static(
+                &event,
+                &relay_url,
+                database,
+                write_policy,
+                local_relay,
+                rejected_events_index,
+                crate::nostr::persistence::SaveContext::RelaySync,
+            )
+            .await;
+
+            if result != ProcessResult::Rejected {
+                rejected_events_index.remove(&event.id);
+                dependency_refetch_attempts
+                    .lock()
+                    .unwrap()
+                    .remove(&event.id);
+            }
+
+            if result == ProcessResult::Purgatory && event.kind == Kind::RepoState {
+                write_policy.purgatory().enqueue_sync_immediate(identifier);
             }
         }
     }
@@ -2478,6 +3521,7 @@ impl SyncManager {
                 .map(|s| s.connection_status == ConnectionStatus::Disconnecting)
                 .unwrap_or(false)
         };
+        self.cancel_deferred_consolidation(relay_url, "relay disconnect");
 
         if was_intentional {
             // Intentional disconnect - complete cleanup by removing state
@@ -2536,7 +3580,8 @@ impl SyncManager {
                     state.disconnected_at = Some(Timestamp::now());
                     tracing::info!(
                         relay = %relay_url,
-                        repos_tracked = state.repos.len(),
+                        full_repos_tracked = state.repos.len(),
+                        state_only_repos_tracked = state.state_only_repos.len(),
                         "Relay state updated to disconnected"
                     );
                 } else {
@@ -2627,9 +3672,9 @@ impl SyncManager {
 
             // Recursive call to process_event_static
             // This is safe because:
-            // 1. Event was removed from hot cache before this call
+            // 1. The caller has observed a newly available dependency
             // 2. Second attempt uses new context (different code path)
-            // 3. If second attempt fails, stays in cold index only (no third attempt)
+            // 3. A failed retry remains indexed for a later bounded attempt
             // Use Box::pin to avoid infinitely sized future
             let reprocess_result = Box::pin(Self::process_event_static(
                 &event,
@@ -2668,6 +3713,29 @@ impl SyncManager {
                         "{} added to purgatory (waiting for git data)",
                         context
                     );
+
+                    // Hot-cache retries are sync-originated events. Reset any
+                    // existing backoff so newly available announcement/clone
+                    // metadata is acted on immediately rather than inheriting
+                    // the direct-submission three-minute delay.
+                    let identifier = if event.kind == Kind::RepoState {
+                        event
+                            .tags
+                            .iter()
+                            .find(|tag| tag.kind() == "d")
+                            .and_then(|tag| tag.content())
+                            .map(str::to_owned)
+                    } else if event.kind == Kind::GitPullRequest
+                        || event.kind == Kind::GitPullRequestUpdate
+                    {
+                        crate::git::sync::extract_identifier_from_pr_event(&event)
+                    } else {
+                        None
+                    };
+
+                    if let Some(identifier) = identifier {
+                        write_policy.purgatory().enqueue_sync_immediate(&identifier);
+                    }
                 }
                 ProcessResult::Rejected => {
                     stats.rejected += 1;
@@ -2679,6 +3747,10 @@ impl SyncManager {
                         context
                     );
                 }
+            }
+
+            if reprocess_result != ProcessResult::Rejected {
+                rejected_events_index.remove(&event.id);
             }
         }
 
@@ -2703,7 +3775,7 @@ impl SyncManager {
         rejected_events_index: &Arc<RejectedEventsIndex>,
         save_context: crate::nostr::persistence::SaveContext,
     ) -> ProcessResult {
-        use nostr_relay_builder::prelude::{WritePolicy, WritePolicyResult};
+        use nostr_sdk::prelude::{WritePolicy, WritePolicyResult};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         // Check if event already exists
         match database.event_by_id(&event.id).await {
@@ -2771,20 +3843,20 @@ impl SyncManager {
                                     // Parse maintainer public key
                                     match PublicKey::from_hex(maintainer_hex) {
                                         Ok(maintainer_pubkey) => {
-                                            let (removed, hot_events) = rejected_events_index
-                                                .invalidate_and_get(
+                                            let (event_ids, hot_events) = rejected_events_index
+                                                .dependency_candidates(
                                                     &maintainer_pubkey,
                                                     &announcement.identifier,
                                                     Some(rejected_index::EventType::Announcement),
                                                 );
 
-                                            if removed > 0 {
+                                            if !event_ids.is_empty() {
                                                 tracing::info!(
                                                     maintainer = %maintainer_hex,
                                                     identifier = %announcement.identifier,
-                                                    removed_from_cold_index = removed,
+                                                    dependency_event_count = event_ids.len(),
                                                     hot_cache_events = hot_events.len(),
-                                                    "Invalidated rejected maintainer announcements"
+                                                    "Found rejected maintainer announcement dependencies"
                                                 );
                                             }
 
@@ -2816,19 +3888,20 @@ impl SyncManager {
                             }
 
                             // Re-process rejected state events for this announcement
-                            let (removed, hot_events) = rejected_events_index.invalidate_and_get(
-                                &event.pubkey,
-                                &announcement.identifier,
-                                Some(rejected_index::EventType::State),
-                            );
+                            let (event_ids, hot_events) = rejected_events_index
+                                .dependency_candidates(
+                                    &event.pubkey,
+                                    &announcement.identifier,
+                                    Some(rejected_index::EventType::State),
+                                );
 
-                            if removed > 0 {
+                            if !event_ids.is_empty() {
                                 tracing::info!(
                                     pubkey = %event.pubkey,
                                     identifier = %announcement.identifier,
-                                    removed_from_cold_index = removed,
+                                    dependency_event_count = event_ids.len(),
                                     hot_cache_events = hot_events.len(),
-                                    "Invalidated rejected state events (announcement now exists)"
+                                    "Found rejected state dependencies after announcement acceptance"
                                 );
                             }
 
@@ -2871,19 +3944,19 @@ impl SyncManager {
                         .and_then(|t| t.content())
                     {
                         // Get rejected state events for this pubkey + identifier
-                        let (removed, hot_events) = rejected_events_index.invalidate_and_get(
+                        let (event_ids, hot_events) = rejected_events_index.dependency_candidates(
                             &event.pubkey,
                             identifier,
                             Some(rejected_index::EventType::State),
                         );
 
-                        if removed > 0 {
+                        if !event_ids.is_empty() {
                             tracing::info!(
                                 pubkey = %event.pubkey,
                                 identifier = %identifier,
-                                removed_from_cold_index = removed,
+                                dependency_event_count = event_ids.len(),
                                 hot_cache_events = hot_events.len(),
-                                "Invalidated rejected state events (git data now available)"
+                                "Found rejected state dependencies after git data became available"
                             );
                         }
 
@@ -2954,11 +4027,12 @@ impl SyncManager {
 
                             // Use appropriate method based on event kind
                             if event.kind == Kind::RepoState {
-                                rejected_events_index.add_state(
+                                rejected_events_index.add_state_from_relay(
                                     event.clone(),
                                     event.pubkey,
                                     identifier.to_string(),
                                     reason,
+                                    Some(relay_url.to_string()),
                                 );
                                 tracing::debug!(
                                     event_id = %event.id,
@@ -2967,11 +4041,12 @@ impl SyncManager {
                                     "Added rejected state event to two-tier index"
                                 );
                             } else {
-                                rejected_events_index.add_announcement(
+                                rejected_events_index.add_announcement_from_relay(
                                     event.clone(),
                                     event.pubkey,
                                     identifier.to_string(),
                                     reason,
+                                    Some(relay_url.to_string()),
                                 );
                                 tracing::debug!(
                                     event_id = %event.id,
@@ -3000,103 +4075,118 @@ impl SyncManager {
     // Consolidation System
     // =========================================================================
 
-    /// Wait until all pending batches for a relay are complete
-    ///
-    /// Polls the pending_sync_index until the relay has no pending batches.
-    /// Returns error if timeout (30 seconds) is exceeded.
-    async fn wait_pending_complete(&self, relay_url: &str) -> Result<(), String> {
-        use std::time::Duration;
-        use tokio::time::{sleep, Instant};
-
-        let start = Instant::now();
-        let timeout = Duration::from_secs(CONSOLIDATION_WAIT_TIMEOUT_SECS);
-
-        tracing::debug!(
-            relay = %relay_url,
-            timeout_secs = CONSOLIDATION_WAIT_TIMEOUT_SECS,
-            "Waiting for pending batches to complete"
-        );
-
-        loop {
-            // Check if no pending batches
-            {
-                let pending = self.pending_sync_index.read().await;
-                if !pending.contains_key(relay_url) {
-                    tracing::debug!(
-                        relay = %relay_url,
-                        elapsed_ms = start.elapsed().as_millis(),
-                        "All pending batches complete"
-                    );
-                    return Ok(());
-                }
-            }
-
-            // Check timeout
-            if start.elapsed() > timeout {
-                tracing::warn!(
-                    relay = %relay_url,
-                    timeout_secs = CONSOLIDATION_WAIT_TIMEOUT_SECS,
-                    "Timeout waiting for pending batches"
-                );
-                return Err(format!(
-                    "Timeout waiting for pending batches on {} after {}s",
-                    relay_url, CONSOLIDATION_WAIT_TIMEOUT_SECS
-                ));
-            }
-
-            // Short poll interval
-            sleep(Duration::from_millis(100)).await;
-        }
+    async fn has_pending_batches(&self, relay_url: &str) -> bool {
+        self.pending_sync_index
+            .read()
+            .await
+            .get(relay_url)
+            .is_some_and(|batches| !batches.is_empty())
     }
 
-    /// Check if consolidation is needed and trigger if threshold exceeded
+    async fn desired_live_filter_count(&self, relay_url: &str) -> usize {
+        let target = {
+            let repo_index = self.repo_sync_index.read().await;
+            algorithms::derive_relay_targets(&repo_index).remove(relay_url)
+        };
+        let desired_repo_filters = target.map_or(0, |target| {
+            filters::build_sync_level_aware_filters(
+                &target.repos,
+                &target.state_only_repos,
+                &target.root_events,
+                None,
+            )
+            .len()
+        });
+
+        // Every connected relay carries one consolidated generic announcement
+        // subscription in addition to its repository-specific desired filters.
+        1 + grouped_subscription_count(desired_repo_filters)
+    }
+
+    /// Check if incremental fragmentation exceeds the consolidation threshold.
     ///
-    /// Compares current filter count + new filter count against the threshold.
-    /// If exceeded, triggers consolidation before adding new filters.
+    /// The desired live set is an irreducible baseline, so a repository whose
+    /// consolidated filters already exceed 70 must remain stable.
     async fn maybe_consolidate(&mut self, relay_url: &str, new_count: usize) {
         let current_count = if let Some(connection) = self.connections.get(relay_url) {
             connection.subscription_count().await
         } else {
             0
         };
+        let desired_baseline = self.desired_live_filter_count(relay_url).await;
+        let fragmentation = consolidation_fragmentation(current_count, new_count, desired_baseline);
 
-        if current_count + new_count > CONSOLIDATION_THRESHOLD {
+        if should_consolidate(current_count, new_count, desired_baseline) {
+            let has_pending_batches = self.has_pending_batches(relay_url).await;
+            if !self
+                .deferred_consolidations
+                .request(relay_url, has_pending_batches)
+            {
+                tracing::info!(
+                    relay = %relay_url,
+                    current_count,
+                    new_count,
+                    desired_baseline,
+                    fragmentation,
+                    threshold = CONSOLIDATION_THRESHOLD,
+                    "Incremental filter fragmentation exceeds threshold; deferring consolidation until pending batches drain"
+                );
+                return;
+            }
+
             tracing::info!(
                 relay = %relay_url,
                 current_count = current_count,
                 new_count = new_count,
+                desired_baseline,
+                fragmentation,
                 threshold = CONSOLIDATION_THRESHOLD,
-                "Filter count exceeds threshold, consolidating"
+                "Incremental filter fragmentation exceeds threshold, consolidating"
             );
 
-            if let Err(e) = self.consolidate(relay_url).await {
-                tracing::error!(
-                    relay = %relay_url,
-                    error = %e,
-                    "Consolidation failed"
-                );
-            }
+            self.consolidate(relay_url).await;
+        }
+    }
+
+    async fn process_deferred_consolidation(&mut self, relay_url: &str) {
+        let has_pending_batches = self.has_pending_batches(relay_url).await;
+        if !self
+            .deferred_consolidations
+            .take_ready(relay_url, has_pending_batches)
+        {
+            return;
+        }
+
+        tracing::info!(
+            relay = %relay_url,
+            "Pending batches drained; running deferred consolidation"
+        );
+        self.consolidate(relay_url).await;
+    }
+
+    fn cancel_deferred_consolidation(&mut self, relay_url: &str, reason: &'static str) {
+        if self.deferred_consolidations.cancel(relay_url) {
+            tracing::debug!(
+                relay = %relay_url,
+                reason,
+                "Cancelled deferred consolidation"
+            );
         }
     }
 
     /// Consolidate all subscriptions for a relay
     ///
-    /// This method:
-    /// 1. Waits for all pending batches to complete
-    /// 2. Unsubscribes from all active subscriptions
-    /// 3. Rebuilds Layer 2 and Layer 3 with since filter
+    /// The caller must ensure pending batches have drained so EOSE processing
+    /// never waits behind the sync actor lock.
     ///
     /// Layer 1 (announcements) remains active and is NOT unsubscribed.
-    async fn consolidate(&mut self, relay_url: &str) -> Result<(), String> {
+    async fn consolidate(&mut self, relay_url: &str) {
         tracing::info!(
             relay = %relay_url,
             "Starting consolidation"
         );
 
-        // Step 1: Wait for all pending batches to complete
-        self.wait_pending_complete(relay_url).await?;
-
-        // Step 2: Get connection and unsubscribe all
+        // Get connection and unsubscribe all
         let connection = match self.connections.get(relay_url) {
             Some(conn) => conn,
             None => {
@@ -3104,13 +4194,13 @@ impl SyncManager {
                     relay = %relay_url,
                     "No connection found, skipping consolidation"
                 );
-                return Ok(()); // No connection, nothing to consolidate
+                return;
             }
         };
 
         connection.unsubscribe_all().await;
 
-        // Step 3: Rebuild all subscriptions with since filter
+        // Rebuild all subscriptions with since filter
         let now = Timestamp::now();
         let since = Timestamp::from(now.as_secs().saturating_sub(QUICK_RECONNECT_WINDOW_SECS));
 
@@ -3124,8 +4214,6 @@ impl SyncManager {
             since = %since,
             "Consolidation complete - filter count reset"
         );
-
-        Ok(())
     }
 
     /// Check for relays that should be disconnected
@@ -3136,24 +4224,33 @@ impl SyncManager {
     ///
     /// Bootstrap relays are NEVER disconnected, even if empty.
     async fn check_disconnects(&mut self) {
+        let now = Instant::now();
+        self.dependency_relay_deadlines
+            .retain(|_, deadline| *deadline > now);
+
+        let mut desired_relays: HashSet<String> = {
+            let repo_index = self.repo_sync_index.read().await;
+            algorithms::derive_relay_targets(&repo_index)
+                .into_keys()
+                .collect()
+        };
+        desired_relays.extend(self.dependency_relay_deadlines.keys().cloned());
+
         // Collect relays to disconnect
         let to_disconnect: Vec<String> = {
+            let pending = self.pending_sync_index.read().await;
             let index = self.relay_sync_index.read().await;
             index
                 .iter()
                 .filter_map(|(relay_url, state)| {
-                    // Skip bootstrap relays - they stay connected
-                    if state.is_bootstrap {
-                        return None;
-                    }
+                    let has_pending_batches = pending
+                        .get(relay_url)
+                        .is_some_and(|batches| !batches.is_empty());
 
-                    // Skip relays already disconnecting
-                    if state.connection_status == ConnectionStatus::Disconnecting {
-                        return None;
-                    }
-
-                    // Disconnect if no repos and no root events
-                    if state.repos.is_empty() && state.root_events.is_empty() {
+                    if state.is_disconnect_candidate(
+                        has_pending_batches,
+                        desired_relays.contains(relay_url),
+                    ) {
                         Some(relay_url.clone())
                     } else {
                         None
@@ -3228,8 +4325,15 @@ impl SyncManager {
     /// - Have repos or root events to sync (not empty)
     /// - Have passed the exponential backoff period (respects health tracker)
     ///
-    /// For each eligible relay, a reconnection is attempted via try_connect_relay.
+    /// For each eligible relay, a reconnection is queued via schedule_connect_relay.
     async fn retry_disconnected_relays(&mut self) {
+        let desired_relays: HashSet<String> = {
+            let repo_index = self.repo_sync_index.read().await;
+            algorithms::derive_relay_targets(&repo_index)
+                .into_keys()
+                .collect()
+        };
+
         // Collect relays to reconnect
         let to_reconnect: Vec<String> = {
             let index = self.relay_sync_index.read().await;
@@ -3241,8 +4345,13 @@ impl SyncManager {
                         return None;
                     }
 
-                    // Skip empty relays - they'll be cleaned up by check_disconnects
-                    if state.repos.is_empty() && state.root_events.is_empty() {
+                    // A source can have desired StateOnly invitation work before
+                    // its first successful historic batch confirms anything.
+                    if state.repos.is_empty()
+                        && state.state_only_repos.is_empty()
+                        && state.root_events.is_empty()
+                        && !desired_relays.contains(relay_url)
+                    {
                         return None;
                     }
 
@@ -3274,13 +4383,13 @@ impl SyncManager {
                 health_state = %self.health_tracker.get_state(&relay_url),
                 "Attempting reconnection"
             );
-            self.try_connect_relay(&relay_url).await;
+            self.schedule_connect_relay(&relay_url).await;
         }
     }
 
     /// Check for rate-limited relays that have exceeded cooldown
     ///
-    /// This method is called periodically by run_rate_limit_checker (every 1 second).
+    /// This method is called by the health and metrics checker every 2 seconds.
     /// For each relay in RateLimited state that has exceeded the 65-second cooldown:
     /// 1. Clears the rate limit state (sets to Healthy)
     /// 2. Recomputes required actions for that relay
@@ -3325,7 +4434,8 @@ impl SyncManager {
                 for action in actions {
                     tracing::info!(
                         relay = %action.relay_url,
-                        repo_count = action.items.repos.len(),
+                        full_repo_count = action.items.repos.len(),
+                        state_only_repo_count = action.items.state_only_repos.len(),
                         event_count = action.items.root_events.len(),
                         "Submitting recovered actions after rate limit"
                     );
@@ -3373,15 +4483,17 @@ impl SyncManager {
 
         let mut sub_ids = Vec::new();
 
-        for filter in filters.iter() {
+        for filter_group in filters.chunks(MAX_FILTERS_PER_REQ) {
             // Live subscriptions MUST use limit(0) to receive ONLY new events
             // This prevents fetching historic events that would be miscounted as "live" in metrics
             // The caller passes the same filters to both sync_live() and historic_sync()
             // Live subscriptions do NOT auto-close - we want them to stay open for new events
-            match connection
-                .subscribe_filter(filter.clone().limit(0), false)
-                .await
-            {
+            let grouped_filters = filter_group
+                .iter()
+                .cloned()
+                .map(|filter| filter.limit(0))
+                .collect();
+            match connection.subscribe_filters(grouped_filters, false).await {
                 Ok(sub_id) => {
                     sub_ids.push(sub_id);
                 }
@@ -3541,8 +4653,7 @@ impl SyncManager {
                             filter_idx = idx,
                             remote_count = remote_count,
                             local_count = reconciliation.local.len(),
-                            remote_ids = ?remote_excluding_ids,
-                            "[DIAG TRACE] ✓ Negentropy diff results for filter {}", idx
+                            "Negentropy diff completed for filter"
                         );
                         if remote_count > 0 {
                             all_remote_ids.extend(remote_excluding_ids);
@@ -3630,16 +4741,12 @@ impl SyncManager {
                     .map(|c| Filter::new().ids(c.iter().copied()))
                     .collect();
 
-                // DEBUG TRACING: Log that we're requesting events by ID
                 tracing::info!(
                     relay = %relay_url,
                     batch_id = batch_id,
                     total_event_ids = all_remote_ids.len(),
                     filter_chunks = ids_filters.len(),
-                    event_ids = ?all_remote_ids,
-                    "[DIAG TRACE] ✓ Creating {} subscription(s) to fetch {} missing event(s) by ID",
-                    ids_filters.len(),
-                    all_remote_ids.len()
+                    "Creating subscriptions to fetch missing events by ID"
                 );
 
                 let mut subscription_ids = HashSet::new();
@@ -3702,29 +4809,23 @@ impl SyncManager {
             let mut subscription_ids = HashSet::new();
             let mut pagination_state = HashMap::new();
 
-            // DEBUG TRACING: Log each filter in REQ+EOSE path
-            for (idx, filter) in filters_with_since.iter().enumerate() {
+            // Keep several OR filters under each relay-visible subscription.
+            for (idx, filter_group) in filters_with_since.chunks(MAX_FILTERS_PER_REQ).enumerate() {
                 tracing::debug!(
                     relay = %relay_url,
                     batch_id = batch_id,
-                    filter_idx = idx,
-                    filter = ?filter,
-                    "Subscribing to filter in REQ+EOSE path"
+                    group_idx = idx,
+                    filter_count = filter_group.len(),
+                    filters = ?filter_group,
+                    "Subscribing to grouped filters in REQ+EOSE path"
                 );
 
                 if let Some(conn) = self.connections.get(relay_url) {
-                    match conn.subscribe_filter(filter.clone(), true).await {
+                    let grouped_filters = filter_group.to_vec();
+                    match conn.subscribe_filters(grouped_filters.clone(), true).await {
                         Ok(sub_id) => {
                             subscription_ids.insert(sub_id.clone());
-                            // Initialize pagination state for this subscription
-                            pagination_state.insert(
-                                sub_id,
-                                PaginationState {
-                                    event_count: 0,
-                                    min_created_at: None,
-                                    original_filter: filter.clone(),
-                                },
-                            );
+                            pagination_state.insert(sub_id, PaginationState::new(grouped_filters));
                         }
                         Err(e) => {
                             tracing::error!(
@@ -3817,6 +4918,7 @@ impl SyncManager {
             pending.clear();
             tracing::debug!(count = count, "Cleared pending_sync_index");
         }
+        self.deferred_consolidations.clear();
 
         tracing::info!("SyncManager shutdown complete");
     }
@@ -3825,6 +4927,429 @@ impl SyncManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purgatory_dependency_budget_prioritizes_a_fresh_announcement() {
+        let keys = Keys::generate();
+        let now = Instant::now();
+        let retry_after = Duration::from_secs(30);
+        let mut attempts = HashMap::new();
+        let mut events = Vec::new();
+
+        for created_at in 1..=1000 {
+            let event = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+                .tag(Tag::identifier(format!("old-{created_at}")))
+                .custom_created_at(Timestamp::from_secs(created_at))
+                .finalize(&keys)
+                .expect("Failed to create old purgatory announcement");
+            attempts.insert(event.id, now);
+            events.push(event);
+        }
+
+        let fresh = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tag(Tag::identifier("fresh"))
+            .custom_created_at(Timestamp::from_secs(1001))
+            .finalize(&keys)
+            .expect("Failed to create fresh purgatory announcement");
+        events.push(fresh.clone());
+
+        let selected = select_purgatory_dependency_events(
+            events,
+            &mut attempts,
+            now,
+            retry_after,
+            MAX_PURGATORY_DEPENDENCY_EVENTS_PER_TICK,
+        );
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, fresh.id);
+        assert!(
+            select_purgatory_dependency_events(
+                vec![fresh],
+                &mut attempts,
+                now,
+                retry_after,
+                MAX_PURGATORY_DEPENDENCY_EVENTS_PER_TICK,
+            )
+            .is_empty(),
+            "an attempted announcement must wait for its bounded retry deadline"
+        );
+    }
+
+    #[test]
+    fn connect_attempt_tokens_deduplicate_and_reject_stale_results() {
+        let relay = "wss://relay.example";
+        let mut in_flight = HashMap::new();
+        let mut next_token = 0;
+
+        let first = reserve_connect_attempt(&mut in_flight, &mut next_token, relay)
+            .expect("first attempt should be reserved");
+        assert!(
+            reserve_connect_attempt(&mut in_flight, &mut next_token, relay).is_none(),
+            "a queued or running relay must not be scheduled twice"
+        );
+        assert!(
+            !take_connect_attempt(&mut in_flight, relay, ConnectAttemptToken(first.0 + 1)),
+            "a stale worker result must not consume the active attempt"
+        );
+        assert_eq!(in_flight.get(relay), Some(&first));
+        assert!(take_connect_attempt(&mut in_flight, relay, first));
+
+        let second = reserve_connect_attempt(&mut in_flight, &mut next_token, relay)
+            .expect("relay should be schedulable after completion");
+        assert_ne!(first, second, "attempt identities must not be reused");
+    }
+
+    #[tokio::test]
+    async fn connect_attempt_semaphore_caps_parallel_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const WORKERS: usize = MAX_CONCURRENT_CONNECT_ATTEMPTS * 3;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECT_ATTEMPTS));
+        let release = Arc::new(Semaphore::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut workers = Vec::new();
+
+        for _ in 0..WORKERS {
+            let semaphore = Arc::clone(&semaphore);
+            let release = Arc::clone(&release);
+            let active = Arc::clone(&active);
+            let maximum = Arc::clone(&maximum);
+            let started_tx = started_tx.clone();
+            workers.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await.unwrap();
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                maximum.fetch_max(now_active, Ordering::SeqCst);
+                started_tx.send(()).unwrap();
+                let _release = release.acquire().await.unwrap();
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        drop(started_tx);
+
+        for _ in 0..MAX_CONCURRENT_CONNECT_ATTEMPTS {
+            started_rx.recv().await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), started_rx.recv())
+                .await
+                .is_err(),
+            "a ninth worker started while all eight permits were occupied"
+        );
+
+        release.add_permits(WORKERS);
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            MAX_CONCURRENT_CONNECT_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_connect_attempt_records_health_only_when_worker_starts() {
+        let relay = "wss://queued.example";
+        let semaphore = Arc::new(Semaphore::new(0));
+        let health_tracker = Arc::new(RelayHealthTracker::with_defaults());
+        let worker_semaphore = Arc::clone(&semaphore);
+        let worker_health = Arc::clone(&health_tracker);
+
+        let worker = tokio::spawn(async move {
+            begin_connect_attempt(worker_semaphore, worker_health, relay).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            health_tracker.get_health(relay).is_none(),
+            "waiting for scheduler capacity must not start backoff"
+        );
+
+        semaphore.add_permits(1);
+        let _permit = worker
+            .await
+            .unwrap()
+            .expect("worker should start after a permit becomes available");
+        assert!(
+            health_tracker
+                .get_health(relay)
+                .is_some_and(|health| health.last_attempt_time.is_some()),
+            "health attempt time must be recorded when the worker starts"
+        );
+    }
+
+    #[test]
+    fn canonical_relay_keys_dedupe_only_the_root_slash() {
+        assert_eq!(
+            canonical_relay_key("wss://relay.example").unwrap(),
+            "wss://relay.example"
+        );
+        assert_eq!(
+            canonical_relay_key("wss://relay.example/").unwrap(),
+            "wss://relay.example"
+        );
+        assert_eq!(
+            canonical_relay_key("wss://relay.example/nostr/").unwrap(),
+            "wss://relay.example/nostr/"
+        );
+        assert_eq!(
+            canonical_relay_key("relay.example/").unwrap(),
+            "wss://relay.example"
+        );
+    }
+
+    #[test]
+    fn connection_lookup_deduplicates_relay_url_variants() {
+        let canonical = canonical_relay_key("wss://relay.example").unwrap();
+        let connections = HashMap::from([(canonical.clone(), 7_u8)]);
+        let candidates = vec![
+            "wss://relay.example".to_string(),
+            "wss://relay.example/".to_string(),
+        ];
+
+        assert_eq!(
+            connections_for_relay_urls(&connections, &candidates),
+            vec![(canonical, 7)]
+        );
+    }
+
+    #[test]
+    fn desired_baseline_above_threshold_does_not_reconsolidate() {
+        let desired_baseline = 178;
+
+        assert!(
+            !should_consolidate(desired_baseline, 1, desired_baseline),
+            "the irreducible desired set must be a stable post-rebuild baseline"
+        );
+        assert!(
+            !should_consolidate(
+                desired_baseline + CONSOLIDATION_THRESHOLD - 1,
+                1,
+                desired_baseline,
+            ),
+            "the configured fragmentation headroom is allowed above the baseline"
+        );
+        assert!(should_consolidate(
+            desired_baseline + CONSOLIDATION_THRESHOLD,
+            1,
+            desired_baseline,
+        ));
+    }
+
+    #[test]
+    fn grouped_pagination_advances_only_filters_that_fill_a_page() {
+        let keys = Keys::generate();
+        let metadata_filter = Filter::new().kind(Kind::Metadata);
+        let note_filter = Filter::new().kind(Kind::TextNote);
+        let mut pagination =
+            PaginationState::new(vec![metadata_filter.clone(), note_filter.clone()]);
+
+        for created_at in 1..=PAGINATION_THRESHOLD {
+            let event = EventBuilder::new(Kind::Metadata, created_at.to_string())
+                .custom_created_at(Timestamp::from_secs(created_at as u64))
+                .finalize(&keys)
+                .expect("build metadata event");
+            pagination.record_event(&event);
+        }
+        let note = EventBuilder::new(Kind::TextNote, "one note")
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&keys)
+            .expect("build text note");
+        pagination.record_event(&note);
+
+        let next_filters = pagination.next_page_filters();
+        assert_eq!(next_filters.len(), 1);
+        assert_eq!(next_filters[0].until, Some(Timestamp::from_secs(1)));
+        assert!(
+            next_filters[0]
+                .kinds
+                .as_ref()
+                .unwrap()
+                .contains(&Kind::Metadata),
+            "the full metadata filter should advance"
+        );
+        assert!(
+            !next_filters[0]
+                .kinds
+                .as_ref()
+                .unwrap()
+                .contains(&Kind::TextNote),
+            "the partial text-note filter should not advance"
+        );
+    }
+
+    #[test]
+    fn deferred_consolidation_runs_only_after_final_batch_completion() {
+        let relay_url = "wss://relay.example";
+        let mut deferred = DeferredConsolidations::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        assert!(
+            !deferred.request(relay_url, true),
+            "an in-flight batch must defer instead of waiting in the sync actor"
+        );
+        notify_deferred_consolidation_after_batch_completion(&deferred, Some(&sender), relay_url);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            relay_url,
+            "batch completion must wake the actor without awaiting under its lock"
+        );
+        assert!(
+            !deferred.take_ready(relay_url, true),
+            "consolidation must remain queued while another batch is pending"
+        );
+
+        notify_deferred_consolidation_after_batch_completion(&deferred, Some(&sender), relay_url);
+        assert_eq!(receiver.try_recv().unwrap(), relay_url);
+        assert!(
+            deferred.take_ready(relay_url, false),
+            "the final batch completion must make consolidation runnable"
+        );
+        assert!(
+            !deferred.take_ready(relay_url, false),
+            "taking deferred work must be idempotent"
+        );
+    }
+
+    #[test]
+    fn reset_or_disconnect_cancels_deferred_consolidation_and_stale_wakeup() {
+        for reason in ["reset", "disconnect"] {
+            let relay_url = format!("wss://{reason}.example");
+            let mut deferred = DeferredConsolidations::default();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+            assert!(!deferred.request(&relay_url, true));
+            notify_deferred_consolidation_after_batch_completion(
+                &deferred,
+                Some(&sender),
+                &relay_url,
+            );
+            assert!(deferred.cancel(&relay_url));
+            assert_eq!(receiver.try_recv().unwrap(), relay_url);
+            assert!(
+                !deferred.take_ready(&relay_url, false),
+                "a queued wakeup must not resurrect consolidation after {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_pagination_completes_only_a_fully_drained_batch() {
+        let relay_url = "wss://pagination.example";
+        let still_pending = SubscriptionId::new("still-pending");
+        let make_batch = |batch_id, outstanding_subs| PendingBatch {
+            batch_id,
+            items: PendingItems::default(),
+            outstanding_subs,
+            sync_method: SyncMethod::ReqEose,
+            pagination_state: HashMap::new(),
+            requested_event_ids: None,
+            received_event_ids: None,
+            retry_count: 0,
+            failed: false,
+        };
+        let mut pending = HashMap::from([(
+            relay_url.to_string(),
+            vec![
+                make_batch(41, HashSet::new()),
+                make_batch(42, HashSet::from([still_pending])),
+            ],
+        )]);
+
+        let completed = take_drained_batch_as_failed(&mut pending, relay_url, 41)
+            .expect("failed pagination must complete a drained batch");
+        assert!(completed.failed);
+        assert!(take_drained_batch_as_failed(&mut pending, relay_url, 42).is_none());
+        assert_eq!(pending[relay_url].len(), 1);
+        assert!(!pending[relay_url][0].failed);
+    }
+
+    #[test]
+    fn rate_limited_pagination_keeps_batch_pending_without_actor_wait() {
+        let relay_url = "wss://pagination.example";
+        let completed_sub = SubscriptionId::new("completed-page");
+        let mut batch = PendingBatch {
+            batch_id: 73,
+            items: PendingItems::default(),
+            outstanding_subs: HashSet::new(),
+            sync_method: SyncMethod::ReqEose,
+            pagination_state: HashMap::new(),
+            requested_event_ids: None,
+            received_event_ids: None,
+            retry_count: 0,
+            failed: false,
+        };
+
+        let deferred = mark_deferred_pagination(&mut batch, &completed_sub);
+        assert!(batch.outstanding_subs.contains(&deferred));
+
+        let mut pending = HashMap::from([(relay_url.to_string(), vec![batch])]);
+        assert!(
+            take_drained_batch_as_failed(&mut pending, relay_url, 73).is_none(),
+            "the deferred exact page must prevent a generic historic batch from being confirmed early"
+        );
+    }
+
+    #[test]
+    fn relay_disconnect_waits_for_pending_and_historic_sync_work() {
+        let mut source = RelayState {
+            connection_status: ConnectionStatus::Syncing,
+            ..RelayState::default()
+        };
+
+        assert!(
+            !source.is_disconnect_candidate(true, false),
+            "a source with missing-ID subscriptions in flight must stay connected"
+        );
+        assert!(
+            !source.is_disconnect_candidate(false, false),
+            "the historic-sync batch window must stay connected even between batches"
+        );
+
+        source.connection_status = ConnectionStatus::Connected;
+        assert!(
+            !source.is_disconnect_candidate(false, false),
+            "an active relay cannot be disconnected before historic sync settles"
+        );
+
+        source.historic_sync_completed = true;
+        assert!(
+            source.is_disconnect_candidate(false, false),
+            "an empty relay can be released after historic sync settles"
+        );
+        assert!(
+            !source.is_disconnect_candidate(true, false),
+            "a later pending batch still keeps an otherwise empty relay connected"
+        );
+        assert!(
+            !source.is_disconnect_candidate(false, true),
+            "unconfirmed desired invitation work keeps its source connected"
+        );
+
+        source
+            .repos
+            .insert("30617:maintainer:repository".to_string());
+        assert!(
+            !source.is_disconnect_candidate(false, false),
+            "confirmed repository work keeps the source connected"
+        );
+    }
+
+    #[test]
+    fn disconnected_empty_relay_can_still_be_cleaned_up() {
+        let mut source = RelayState::default();
+
+        assert!(source.is_disconnect_candidate(false, false));
+        assert!(!source.is_disconnect_candidate(false, true));
+
+        source.historic_sync_completed = true;
+        source.connection_status = ConnectionStatus::Connecting;
+        assert!(
+            !source.is_disconnect_candidate(false, false),
+            "cleanup must not race an in-flight connection worker"
+        );
+    }
 
     #[tokio::test]
     async fn test_rejected_events_index_tracks_announcements() {

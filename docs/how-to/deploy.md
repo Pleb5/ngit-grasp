@@ -79,7 +79,7 @@ Create a new file for your ngit-grasp service (e.g., `services/ngit-grasp.nix`):
     # Identity
     relayName = "My GRASP Relay";
     relayDescription = "A Rust GRASP implementation with proactive sync";
-    relayOwnerNsecFile = "/persistent/ngit-grasp/relay-owner.nsec";
+    relayOwnerNsecFile = "/run/agenix/ngit-grasp-relay-owner-nsec";
     
     # Sync - bootstrap from relay.ngit.dev
     syncBootstrapRelayUrl = "wss://relay.ngit.dev";
@@ -110,8 +110,11 @@ Create a new file for your ngit-grasp service (e.g., `services/ngit-grasp.nix`):
 - **port**: Local port (use reverse proxy for HTTPS)
 - **dataDir**: Where git repos and database are stored
 - **relayOwnerNsecFile**: Path to file containing relay owner's nsec
-  - If file doesn't exist, ngit-grasp will auto-generate one
+  - Passed to ngit-grasp as a protected systemd credential, not a process argument
+  - The runtime secret file must already exist (for example through agenix or sops-nix)
+  - Permissions on that external source file remain the operator or secret manager's responsibility
   - Alternative: `relayOwnerNsec = "nsec1..."` (less secure, in nix store)
+  - If neither option is set, ngit-grasp loads or creates `.relay-owner.nsec` in `dataDir`
 - **syncBootstrapRelayUrl**: Bootstrap relay to sync from on startup
 
 See [nix/example-configuration.nix](../../nix/example-configuration.nix) for more examples.
@@ -147,10 +150,45 @@ git commit -m "Add ngit-grasp and update flake.lock"
 
 ### Step 5: Validate Configuration
 
-Before deploying, validate the configuration builds:
+Before deploying, validate that the flake evaluates without starting its builds:
 
 ```bash
-nix flake check
+nix flake check --no-build
+```
+
+#### Resource-safe module validation
+
+Nix copies path-valued build inputs into the store when they are forced. A Git
+flake is materialized from its tracked files first, but a standalone path into a
+working tree does not inherit that Git filtering.
+
+This matters when testing ngit-grasp's NixOS module locally. Importing
+`nix/module.nix` is lazy by itself, but rendering an enabled service forces the
+module-built package through `ExecStart`. The package's `src = ../.` then
+resolves relative to that module. If the module was imported directly from a
+working tree, Nix may recursively hash or copy ignored `target/`, `.git`, and
+linked-worktree data while it appears to be evaluating the configuration.
+
+Use `inputs.ngit-grasp.nixosModules.default` from a Git-backed flake input, as
+shown above. For local module changes, commit them to a temporary Git branch and
+use that Git source, or replace `buildRustPackage` with a test stub that ignores
+all build attributes so `src` remains unforced. Do not use a direct
+working-tree module import for a test that enables an instance.
+
+Inspect the derivation plan before starting a build:
+
+```bash
+nixos-rebuild dry-build --flake .#your-hostname
+```
+
+Multiple ngit-grasp instances should normally share one ngit-grasp package
+derivation. Avoid service-level `ExecStart` overrides that force another flake
+package or Rust toolchain. If distinct versions are intentional, build them
+sequentially or on appropriately sized remote builders. For an initial local
+build, constrain Nix while confirming the plan behaves as expected:
+
+```bash
+nixos-rebuild build --flake .#your-hostname --max-jobs 1 --cores 2
 ```
 
 ---
@@ -238,7 +276,7 @@ git ls-remote https://ngit.example.com/<npub>/<repo>.git
 ### Identity
 - `relayName` - Relay name for NIP-11 (default: "{domain} grasp relay")
 - `relayDescription` - Relay description
-- `relayOwnerNsecFile` - Path to file with relay owner nsec (recommended)
+- `relayOwnerNsecFile` - Runtime secret file loaded as a systemd credential (recommended)
 - `relayOwnerNsec` - Inline nsec (less secure)
 
 ### Sync
@@ -420,11 +458,16 @@ The NixOS module includes systemd hardening:
 
 Additional recommendations:
 
-1. **Use nsec file instead of inline:**
+1. **Use a runtime secret file instead of an inline key:**
    ```nix
-   relayOwnerNsecFile = "/persistent/ngit-grasp/relay-owner.nsec";
+   relayOwnerNsecFile = "/run/agenix/ngit-grasp-relay-owner-nsec";
    # NOT: relayOwnerNsec = "nsec1...";  # Ends up in nix store!
    ```
+
+   The module exposes the file to ngit-grasp as the `relay_owner_nsec`
+   systemd credential. The key does not appear in `ExecStart` or the process
+   command line. ngit-grasp does not modify the external source file; keep its
+   ownership and permissions restricted through your secret manager.
 
 2. **Restrict data directory permissions:**
    ```bash

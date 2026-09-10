@@ -48,6 +48,7 @@
 //! sleep before the ref-mirror probe — keeps the total wait close to
 //! the original 2 s while making the two failure modes attributable.
 
+use crate::git_command;
 use crate::specs::grasp06::SpecRef;
 use crate::{
     create_commit, init_local_repo, try_push_to_ref, AuditClient, FixtureKind, TestContext,
@@ -56,7 +57,6 @@ use crate::{
 use nostr_sdk::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 pub struct MirroringTests;
@@ -557,7 +557,7 @@ impl MirroringTests {
     /// ## Pass condition
     ///
     /// `ls-remote` exits 0 with empty stdout for the filtered refname.
-    /// Per 06.md line 13 the endpoint MUST respond as an empty bare repo
+    /// Per 06.md line 11 the endpoint MUST respond as an empty bare repo
     /// when nothing was pushed to it; an absent ref + clean exit is exactly
     /// the "empty repo" shape. A non-empty stdout for the filter means the
     /// reverse-mirror fired — that's the regression this test guards.
@@ -619,9 +619,8 @@ impl MirroringTests {
             //    had ample time to run. A negative result here is a real
             //    "didn't happen, won't happen" signal.
             let refname = format!("refs/nostr/{}", pr_event_id);
-            let out = Command::new("git")
+            let out = git_command()
                 .args(["ls-remote", &prs_url, &refname])
-                .env("GIT_TERMINAL_PROMPT", "0")
                 .output()
                 .map_err(|e| format!("Failed to execute git ls-remote {}: {}", prs_url, e))?;
 
@@ -634,7 +633,7 @@ impl MirroringTests {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(format!(
                     "git ls-remote {} {} failed (exit {}): {} — /prs/ endpoint must be reachable \
-                     for this test to assert the reverse-mirror contract (06.md line 13 requires \
+                     for this test to assert the reverse-mirror contract (06.md line 11 requires \
                      an empty-bare-repo response for any well-formed /prs/ path)",
                     prs_url,
                     refname,
@@ -707,9 +706,5 @@ impl Drop for TempPath {
 /// Run a `git` command in `cwd` and return the [`std::process::Output`]
 /// unchanged. The caller decides whether non-zero exit is failure.
 fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+    git_command().args(args).current_dir(cwd).output()
 }

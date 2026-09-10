@@ -10,7 +10,7 @@
 //!
 //! ## Specification Reference
 //!
-//! Per GRASP-01 line 36-43, implementations MUST:
+//! Per GRASP-01 line 40, implementations MUST:
 //! - Include `allow-reachable-sha1-in-want` in advertisement
 //! - Include `allow-tip-sha1-in-want` in advertisement  
 //! - Include uploadpack.allowFilter in advertisement
@@ -22,11 +22,11 @@
 //! cd grasp-audit && nix develop -c bash test-ngit-relay.sh --mode test
 //! ```
 
+use crate::git_command;
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
 use std::fs;
-use std::process::Command;
 
 /// Test suite for Git filter capability operations
 pub struct GitFilterTests;
@@ -45,7 +45,7 @@ impl GitFilterTests {
 
     /// Test that filter capability is advertised in git-upload-pack
     ///
-    /// Spec: Line 36 of ../grasp/01.md (updated requirement)
+    /// Spec: Line 40 of ../grasp/01.md
     /// GRASP-01 requires:
     /// "MUST include `allow-reachable-sha1-in-want`, `allow-tip-sha1-in-want`,
     /// and uploadpack.allowFilter in advertisement and serve available oids and
@@ -172,7 +172,7 @@ impl GitFilterTests {
 
     /// Test that filtered clone with blob:none works
     ///
-    /// Spec: Line 36 of ../grasp/01.md
+    /// Spec: Line 40 of ../grasp/01.md
     /// This test verifies:
     /// 1. A repository can be cloned with --filter=blob:none
     /// 2. The clone succeeds without downloading blob objects
@@ -223,14 +223,13 @@ impl GitFilterTests {
         let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
 
         // Attempt filtered clone with blob:none
-        let output = Command::new("git")
+        let output = git_command()
             .args([
                 "clone",
                 "--filter=blob:none",
                 &clone_url,
                 clone_path.to_str().unwrap(),
             ])
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output();
 
         // Clean up
@@ -284,7 +283,7 @@ impl GitFilterTests {
 
     /// Test that filtered fetch with tree:0 works
     ///
-    /// Spec: Line 36 of ../grasp/01.md
+    /// Spec: Line 40 of ../grasp/01.md
     /// This test verifies:
     /// 1. An existing repository can fetch with --filter=tree:0
     /// 2. The fetch succeeds without downloading tree objects
@@ -334,14 +333,13 @@ impl GitFilterTests {
         let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
 
         // First do a shallow clone to have a repository to fetch into
-        let clone_output = Command::new("git")
+        let clone_output = git_command()
             .args([
                 "clone",
                 "--depth=1",
                 &clone_url,
                 clone_path.to_str().unwrap(),
             ])
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output();
 
         // Clean up
@@ -360,10 +358,9 @@ impl GitFilterTests {
         }
 
         // Now attempt a filtered fetch
-        let output = Command::new("git")
+        let output = git_command()
             .args(["fetch", "--filter=tree:0", "origin"])
             .current_dir(&clone_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output();
 
         let output = match output {

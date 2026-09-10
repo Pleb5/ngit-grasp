@@ -3,14 +3,24 @@
 /// Handles validation of NIP-34 PR events (kind 1618) and PR Update events (kind 1619)
 /// according to GRASP-01 specification.
 use anyhow::{bail, Result};
-use nostr_relay_builder::prelude::Event;
+use nostr_sdk::prelude::Event;
+use std::collections::{BTreeSet, HashMap};
 
 use super::PolicyContext;
 use crate::git;
 use crate::git::authorization::{
-    collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
+    collect_authorized_maintainers, fetch_repository_data_excluding_purgatory, RepositoryData,
 };
 use crate::grasp06::receive::RepoInitLocks;
+use crate::nostr::lifecycle::{DeletionService, RecoveryScope};
+use crate::nostr::persistence::{EventPersistence, SaveContext};
+use crate::purgatory::PrsPlaceholderScope;
+
+pub enum PrGitDataStatus {
+    Missing,
+    Ready,
+    Persisted,
+}
 
 /// Policy for validating PR and PR Update events
 #[derive(Clone)]
@@ -20,14 +30,146 @@ pub struct PrEventPolicy {
     /// scoped-placeholder cleanup path. This is intentionally a narrow PR-policy
     /// capability rather than part of the shared policy context.
     repo_init_locks: RepoInitLocks,
+    deletion: DeletionService,
 }
 
 impl PrEventPolicy {
-    pub fn new(ctx: PolicyContext, repo_init_locks: RepoInitLocks) -> Self {
+    pub fn new(
+        ctx: PolicyContext,
+        repo_init_locks: RepoInitLocks,
+        deletion: DeletionService,
+    ) -> Self {
         Self {
             ctx,
             repo_init_locks,
+            deletion,
         }
+    }
+
+    fn lifecycle_scopes(
+        event: &Event,
+        prs_scope: Option<&PrsPlaceholderScope>,
+    ) -> Vec<RecoveryScope> {
+        let mut scopes = BTreeSet::new();
+        for tag in event.tags.iter() {
+            let values = tag.as_slice();
+            if values.len() < 2 || values[0] != "a" {
+                continue;
+            }
+            let parts: Vec<_> = values[1].splitn(3, ':').collect();
+            if parts.len() != 3 || parts[0] != "30617" {
+                continue;
+            }
+            scopes.insert(RecoveryScope {
+                owner_pubkey_hex: parts[1].to_string(),
+                identifier: parts[2].to_string(),
+            });
+            scopes.insert(RecoveryScope {
+                owner_pubkey_hex: event.pubkey.to_hex(),
+                identifier: parts[2].to_string(),
+            });
+        }
+        if let Some(scope) = prs_scope {
+            scopes.insert(RecoveryScope {
+                owner_pubkey_hex: scope.submitter.to_hex(),
+                identifier: scope.identifier.clone(),
+            });
+        }
+        scopes.into_iter().collect()
+    }
+
+    async fn lock_lifecycle_scopes(
+        &self,
+        event: &Event,
+        prs_scope: Option<&PrsPlaceholderScope>,
+    ) -> Result<(
+        Vec<crate::nostr::lifecycle::LifecycleWriteGuard>,
+        HashMap<String, RepositoryData>,
+    )> {
+        let mut scopes = Self::lifecycle_scopes(event, prs_scope)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let identifiers = scopes
+            .iter()
+            .map(|scope| scope.identifier.clone())
+            .collect::<BTreeSet<_>>();
+        let tagged_owners = event
+            .tags
+            .iter()
+            .filter_map(|tag| {
+                let values = tag.as_slice();
+                if values.len() < 2 || values[0] != "a" {
+                    return None;
+                }
+                let parts: Vec<_> = values[1].splitn(3, ':').collect();
+                (parts.len() == 3 && parts[0] == "30617").then(|| parts[1].to_string())
+            })
+            .collect::<BTreeSet<_>>();
+
+        loop {
+            for identifier in &identifiers {
+                let snapshot =
+                    fetch_repository_data_excluding_purgatory(&self.ctx.database, identifier)
+                        .await?;
+                scopes.extend(
+                    collect_authorized_maintainers(&snapshot.announcements)
+                        .into_iter()
+                        .filter(|(_, maintainers)| {
+                            maintainers
+                                .iter()
+                                .any(|maintainer| tagged_owners.contains(maintainer))
+                        })
+                        .map(|(owner_pubkey_hex, _)| RecoveryScope {
+                            owner_pubkey_hex,
+                            identifier: identifier.clone(),
+                        }),
+                );
+            }
+
+            let guards = self
+                .deletion
+                .lifecycle()
+                .write_repositories(scopes.iter().cloned())
+                .await;
+            let mut current_scopes = Self::lifecycle_scopes(event, prs_scope)
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            let mut current_snapshots = HashMap::new();
+            for identifier in &identifiers {
+                let current =
+                    fetch_repository_data_excluding_purgatory(&self.ctx.database, identifier)
+                        .await?;
+                current_scopes.extend(
+                    collect_authorized_maintainers(&current.announcements)
+                        .into_iter()
+                        .filter(|(_, maintainers)| {
+                            maintainers
+                                .iter()
+                                .any(|maintainer| tagged_owners.contains(maintainer))
+                        })
+                        .map(|(owner_pubkey_hex, _)| RecoveryScope {
+                            owner_pubkey_hex,
+                            identifier: identifier.clone(),
+                        }),
+                );
+                current_snapshots.insert(identifier.clone(), current);
+            }
+            if current_scopes.is_subset(&scopes) {
+                return Ok((guards, current_snapshots));
+            }
+            drop(guards);
+            scopes.extend(current_scopes);
+        }
+    }
+
+    async fn persist_claimed_event(&self, event: &Event) -> Result<()> {
+        EventPersistence::new(&self.ctx.database)
+            .save_accepted_event(event, SaveContext::DirectWritePolicyFinalization)
+            .await?;
+        if let Some(relay) = self.ctx.get_local_relay() {
+            relay.notify_event(event.clone());
+        }
+        Ok(())
     }
 
     /// Check if git data exists for a PR event
@@ -43,7 +185,7 @@ impl PrEventPolicy {
     /// - `Ok(true)` if git data ready (commit exists and is synced to all repos)
     /// - `Ok(false)` if git data missing (should add to purgatory)
     /// - `Err(msg)` on errors
-    pub async fn git_data_check(&self, event: &Event) -> Result<bool> {
+    pub async fn git_data_check(&self, event: &Event) -> Result<PrGitDataStatus> {
         let event_id = event.id.to_hex();
 
         // Extract the `c` tag (commit hash) from the PR event
@@ -63,6 +205,10 @@ impl PrEventPolicy {
             }
         };
 
+        let mut placeholder_claim = None;
+        let mut _lifecycle_guards = None;
+        let mut lifecycle_snapshots = None;
+
         // Check for placeholder first (git-data-first scenario)
         if let Some(placeholder_commit) = self.ctx.purgatory.find_pr_placeholder(&event_id) {
             // Read the full entry so we can inspect any GRASP-06 scope
@@ -72,10 +218,44 @@ impl PrEventPolicy {
                 .purgatory
                 .find_pr(&event_id)
                 .and_then(|entry| entry.prs_scope);
+            let Some(claim) = self.ctx.purgatory.claim_pr_placeholder(
+                &event_id,
+                &placeholder_commit,
+                prs_scope.as_ref(),
+                event,
+            ) else {
+                tracing::debug!(
+                    event_id = %event_id,
+                    "PR placeholder changed or expired during validation"
+                );
+                return Ok(PrGitDataStatus::Missing);
+            };
+            placeholder_claim = Some(claim);
+            let (guards, snapshots) = self
+                .lock_lifecycle_scopes(event, prs_scope.as_ref())
+                .await?;
+            _lifecycle_guards = Some(guards);
+            lifecycle_snapshots = Some(snapshots);
+
+            if self.deletion.gate(event).await.is_some() {
+                if let Some(claim) = placeholder_claim.take() {
+                    claim.complete();
+                }
+                bail!("PR event is blocked by deletion or vanish semantics");
+            }
+            if self
+                .ctx
+                .purgatory
+                .find_pr(&event_id)
+                .and_then(|entry| entry.event)
+                .is_none_or(|claimed| claimed.id != event.id)
+            {
+                return Ok(PrGitDataStatus::Missing);
+            }
 
             if let Some(scope) = prs_scope {
                 // The placeholder was created by a /prs/<submitter>/<id>.git
-                // push (06.md line 14). The arriving event MUST be signed by
+                // push (06.md line 12). The arriving event MUST be signed by
                 // the URL submitter AND carry an `a` tag with d-tag equal to
                 // the URL identifier — otherwise this event was published by
                 // someone else and merely shares an id with a ref the
@@ -169,8 +349,6 @@ impl PrEventPolicy {
                             }
                         }
                     }
-                    self.ctx.purgatory.remove_pr(&event_id);
-
                     // Fall through: this arriving event was NOT served by
                     // the placeholder. The standard processing below treats
                     // it like any other PR event (find_relevant_repo_paths,
@@ -203,17 +381,21 @@ impl PrEventPolicy {
                     // repo on this relay). For typical contributor pushes
                     // this is a no-op; we run it for symmetry with the
                     // event-first path in `process_newly_available_git_data`.
-                    let db_repo_data = fetch_repository_data_excluding_purgatory(
-                        &self.ctx.database,
-                        &scope.identifier,
-                    )
-                    .await?;
+                    let db_repo_data = lifecycle_snapshots
+                        .as_ref()
+                        .and_then(|snapshots| snapshots.get(&scope.identifier))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Missing locked repository snapshot for {}",
+                                scope.identifier
+                            )
+                        })?;
 
                     let process_result = crate::git::process::process_pr_with_git_data(
                         event,
                         &commit,
                         &prs_repo,
-                        &db_repo_data,
+                        db_repo_data,
                         &self.ctx.git_data_path,
                         // /prs/ has no owner-in-the-maintainer-sense; pass
                         // empty so the tagged-owner sync doesn't skip a
@@ -235,11 +417,17 @@ impl PrEventPolicy {
                         &commit,
                         &self.ctx.database,
                         &self.ctx.git_data_path,
+                        lifecycle_snapshots.as_ref(),
                         &mut mirror_result,
                     )
                     .await;
 
-                    self.ctx.purgatory.remove_pr(&event_id);
+                    if !process_result.errors.is_empty() || !mirror_result.errors.is_empty() {
+                        if let Some(claim) = placeholder_claim.take() {
+                            claim.complete();
+                        }
+                        return Ok(PrGitDataStatus::Missing);
+                    }
 
                     tracing::info!(
                         event_id = %event_id,
@@ -251,11 +439,11 @@ impl PrEventPolicy {
                         "Promoted GRASP-06 PR event matching scoped /prs/ placeholder (git-first)",
                     );
 
-                    // Ok(true) makes the write policy Accept this event,
-                    // which routes through the nostr-relay-builder
-                    // framework's normal save+broadcast path. We do not
-                    // re-add the event to purgatory.
-                    return Ok(true);
+                    self.persist_claimed_event(event).await?;
+                    if let Some(claim) = placeholder_claim.take() {
+                        claim.complete();
+                    }
+                    return Ok(PrGitDataStatus::Persisted);
                 }
             } else if placeholder_commit == commit {
                 // Standard endpoint placeholder, matching commit — original
@@ -265,7 +453,6 @@ impl PrEventPolicy {
                     event_id,
                     commit
                 );
-                self.ctx.purgatory.remove_pr(&event_id);
             } else {
                 // Standard endpoint placeholder, mismatched commit — original
                 // behaviour: incoming event supersedes.
@@ -275,16 +462,20 @@ impl PrEventPolicy {
                     commit,
                     placeholder_commit
                 );
-                self.ctx.purgatory.remove_pr(&event_id);
                 // Delete incorrect git data (refs/nostr/<event-id>) will be handled below
             }
         }
 
-        let repo_paths = self.find_relevant_repo_paths(event).await?;
+        let repo_paths = self
+            .find_relevant_repo_paths(event, lifecycle_snapshots.as_ref())
+            .await?;
 
         if repo_paths.is_empty() {
             tracing::debug!("No repository paths found for PR event {}", event_id);
-            return Ok(false);
+            if let Some(claim) = placeholder_claim.take() {
+                claim.complete();
+            }
+            return Ok(PrGitDataStatus::Missing);
         }
 
         // Delete incorrect refs/nostr/<event-id>
@@ -333,8 +524,18 @@ impl PrEventPolicy {
             // only be accepted for announcements that have been promoted (validated).
             // If the announcement is still in purgatory, the PR event should also go
             // to purgatory and wait for the announcement to be promoted.
-            let db_repo_data =
-                fetch_repository_data_excluding_purgatory(&self.ctx.database, &identifier).await?;
+            let fetched_repo_data;
+            let db_repo_data = if let Some(snapshot) = lifecycle_snapshots
+                .as_ref()
+                .and_then(|snapshots| snapshots.get(&identifier))
+            {
+                snapshot
+            } else {
+                fetched_repo_data =
+                    fetch_repository_data_excluding_purgatory(&self.ctx.database, &identifier)
+                        .await?;
+                &fetched_repo_data
+            };
 
             // Extract owner pubkey from source repo path
             let owner_pubkey = crate::git::sync::extract_owner_from_repo_path(
@@ -348,7 +549,7 @@ impl PrEventPolicy {
                 event,
                 &commit,
                 &source_repo,
-                &db_repo_data,
+                db_repo_data,
                 &self.ctx.git_data_path,
                 &owner_pubkey,
             );
@@ -372,18 +573,36 @@ impl PrEventPolicy {
                 }
             }
 
-            Ok(true)
+            if !result.errors.is_empty() {
+                if let Some(claim) = placeholder_claim.take() {
+                    claim.complete();
+                }
+                return Ok(PrGitDataStatus::Missing);
+            }
+            if let Some(claim) = placeholder_claim.take() {
+                self.persist_claimed_event(event).await?;
+                claim.complete();
+                return Ok(PrGitDataStatus::Persisted);
+            }
+            Ok(PrGitDataStatus::Ready)
         } else {
             tracing::debug!(
                 "No git data found for PR event {} with commit {}",
                 event_id,
                 commit
             );
-            Ok(false)
+            if let Some(claim) = placeholder_claim.take() {
+                claim.complete();
+            }
+            Ok(PrGitDataStatus::Missing)
         }
     }
 
-    async fn find_relevant_repo_paths(&self, event: &Event) -> Result<Vec<std::path::PathBuf>> {
+    async fn find_relevant_repo_paths(
+        &self,
+        event: &Event,
+        lifecycle_snapshots: Option<&HashMap<String, RepositoryData>>,
+    ) -> Result<Vec<std::path::PathBuf>> {
         // Extract ALL `a` tags (repository references) from the PR event
         let repo_refs: Vec<String> = event
             .tags
@@ -414,8 +633,16 @@ impl PrEventPolicy {
         // only be accepted for announcements that have been promoted (validated).
         // If the announcement is still in purgatory, the PR event should also go
         // to purgatory and wait for the announcement to be promoted.
-        let db_repo_data =
-            fetch_repository_data_excluding_purgatory(&self.ctx.database, identifier).await?;
+        let fetched_repo_data;
+        let db_repo_data = if let Some(snapshot) =
+            lifecycle_snapshots.and_then(|snapshots| snapshots.get(identifier))
+        {
+            snapshot
+        } else {
+            fetched_repo_data =
+                fetch_repository_data_excluding_purgatory(&self.ctx.database, identifier).await?;
+            &fetched_repo_data
+        };
 
         // 3. Extract list of maintainers from "a 30617:<maintainer>:<identifier>" tags
         let mut maintainer_pubkeys = std::collections::HashSet::new();

@@ -4,16 +4,18 @@
 /// Deletion behaviour is owned by the `nostr::lifecycle` subsystem;
 /// this module keeps top-level `admit_event`
 /// dispatch and non-deletion admission/router policy logic.
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use nostr::nips::nip19::ToBech32;
 use nostr_lmdb::NostrLmdb;
 use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::*;
+use nostr_sdk::prelude::*;
 
 use crate::config::{Config, DatabaseBackend};
 use crate::nostr::events::RepositoryAnnouncement;
@@ -29,6 +31,7 @@ use crate::nostr::policy::{
 };
 use crate::nostr::SharedDatabase;
 use crate::purgatory::promotion_hooks::NostrPurgatoryPromotionHooks;
+use crate::sync::rejected_index::RejectedEventsIndex;
 
 /// NIP-34 Write Policy — admission and routing for GRASP-01 events
 ///
@@ -53,6 +56,7 @@ pub struct Nip34WritePolicy {
     pr_event_policy: PrEventPolicy,
     related_event_policy: RelatedEventPolicy,
     deletion: DeletionService,
+    rejected_events_index: Arc<RwLock<Option<Arc<RejectedEventsIndex>>>>,
 }
 
 impl std::fmt::Debug for Nip34WritePolicy {
@@ -94,12 +98,14 @@ impl Nip34WritePolicy {
         );
 
         let ctx = PolicyContext::new(domain, database, git_data_path, purgatory, config.clone());
+        let deletion = DeletionService::new(deletion_ctx);
         Self {
             announcement_policy: AnnouncementPolicy::new(ctx.clone(), config.clone()),
             state_policy: StatePolicy::new(ctx.clone()),
-            pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks),
+            pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks, deletion.clone()),
             related_event_policy: RelatedEventPolicy::new(ctx.clone()),
-            deletion: DeletionService::new(deletion_ctx),
+            deletion,
+            rejected_events_index: Arc::new(RwLock::new(None)),
             ctx,
         }
     }
@@ -140,8 +146,28 @@ impl Nip34WritePolicy {
     ///
     /// This must be called after the relay is created since the relay depends
     /// on this policy, but purgatory sync needs the relay to notify subscribers.
-    pub fn set_local_relay(&self, relay: nostr_relay_builder::LocalRelay) {
+    pub fn set_local_relay(&self, relay: nostr_sdk::local_relay::LocalRelay) {
         self.ctx.set_local_relay(relay);
+    }
+
+    /// Make sync's rejected-event dependencies available to direct-write
+    /// purgatory promotions.
+    pub fn set_rejected_events_index(&self, index: Arc<RejectedEventsIndex>) {
+        *self
+            .rejected_events_index
+            .write()
+            .expect("rejected events index lock poisoned") = Some(index);
+    }
+
+    pub(crate) fn rejected_events_index(&self) -> Option<Arc<RejectedEventsIndex>> {
+        self.rejected_events_index
+            .read()
+            .expect("rejected events index lock poisoned")
+            .clone()
+    }
+
+    pub(crate) fn local_relay(&self) -> Option<nostr_sdk::local_relay::LocalRelay> {
+        self.ctx.get_local_relay()
     }
 
     /// Access the deletion subsystem directly.
@@ -310,6 +336,13 @@ impl Nip34WritePolicy {
                 // New announcement - add to purgatory
                 match self.announcement_policy.add_to_purgatory(event) {
                     Ok(()) => {
+                        // The server may already have the repository's owner-authored state
+                        // and Git objects. Reapply that stored state now so a newly accepted
+                        // maintainer announcement can be promoted without waiting for the
+                        // same replaceable state event to arrive over sync again.
+                        self.reconcile_stored_state_events_for_identifier(&announcement.identifier)
+                            .await;
+
                         tracing::info!(
                             "Accepted announcement to purgatory: {} (waiting for git data)",
                             event_id_str
@@ -482,7 +515,7 @@ impl Nip34WritePolicy {
 
         // Reject PRs unrelated to stored repositories / events.
         //
-        // GRASP-06 (06.md lines 21–24) relaxes this: a PR / PR-Update event
+        // GRASP-06 (06.md lines 19–22) relaxes this: a PR / PR-Update event
         // whose `clone` tag names this relay's
         // `/prs/<signer-npub>/<d>.git` endpoint (and which carries a
         // matching `a` tag of the form `30617:<hex>:<d>`) MUST be accepted
@@ -507,7 +540,7 @@ impl Nip34WritePolicy {
 
         // Check if git data exists (delete any incorrect commits at refs/nostr/<event-id>, copies correct data to relivant repositories)
         match self.pr_event_policy.git_data_check(event).await {
-            Ok(false) => {
+            Ok(crate::nostr::policy::PrGitDataStatus::Missing) => {
                 // Only reject expired events if they're from sync (not user-submitted)
                 // User-submitted events should be allowed to retry in case git data became available
                 if is_synced && self.ctx.purgatory.is_expired(&event.id) {
@@ -551,10 +584,13 @@ impl Nip34WritePolicy {
                     commit
                 ))
             }
-            Ok(true) => {
+            Ok(crate::nostr::policy::PrGitDataStatus::Ready) => {
                 // Git data exists - proceed with normal validation
                 tracing::debug!("Git data exists for PR event {}", event_id_str);
                 WritePolicyResult::Accept
+            }
+            Ok(crate::nostr::policy::PrGitDataStatus::Persisted) => {
+                duplicate("saved while finalizing PR placeholder")
             }
             Err(e) => {
                 // Error checking git data - reject event
@@ -650,6 +686,55 @@ impl Nip34WritePolicy {
         }
     }
 
+    /// Reapply stored state after a new maintainer repository enters purgatory.
+    ///
+    /// A shared GRASP server can already hold the owner's latest state and Git
+    /// objects when an invitee publishes their reciprocal announcement. Since
+    /// the state is replaceable and already stored, sync may not deliver it
+    /// again. Processing stored candidates newest-first lets each maintainer
+    /// chain apply its preferred state before considering older candidates,
+    /// without requiring an invitee-authored state event or push.
+    async fn reconcile_stored_state_events_for_identifier(&self, identifier: &str) {
+        let filter = Filter::new().kind(Kind::RepoState).custom_tag(
+            SingleLetterTag::lowercase(Alphabet::D),
+            identifier.to_string(),
+        );
+        let mut states: Vec<Event> = match self.ctx.database.query(filter).await {
+            Ok(events) => events.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(
+                    identifier = %identifier,
+                    error = %error,
+                    "Failed to query stored state for new maintainer repository"
+                );
+                return;
+            }
+        };
+
+        states.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+
+        for state in states {
+            let promotion_hooks = NostrPurgatoryPromotionHooks::recovery_only(self);
+            if let Err(error) = self
+                .state_policy
+                .process_state_event(&state, true, Some(&promotion_hooks))
+                .await
+            {
+                tracing::warn!(
+                    identifier = %identifier,
+                    event_id = %state.id,
+                    error = %error,
+                    "Failed to reapply stored state to new maintainer repository"
+                );
+            }
+        }
+    }
+
     /// Handle events that must reference accepted repositories or events
     async fn handle_related_event(&self, event: &Event, event_type: &str) -> WritePolicyResult {
         let event_id_str = event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex());
@@ -714,10 +799,14 @@ impl Nip34WritePolicy {
 impl WritePolicy for Nip34WritePolicy {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a nostr_sdk::prelude::Event,
         addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, WritePolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
+            let Some(_operation_guard) = self.purgatory().track_git_operation() else {
+                return reject_error("server is shutting down");
+            };
+
             // Check event blacklist FIRST - it overrides everything
             if let Some(reason) = self.check_event_blacklist(event) {
                 tracing::debug!(
@@ -767,12 +856,6 @@ impl WritePolicy for Nip34WritePolicy {
                 Kind::RequestToVanish => self.deletion.handle_vanish(event).await,
                 _ => self.handle_related_event(event, "Event").await,
             };
-
-            if !matches!(&result, WritePolicyResult::Reject { .. }) {
-                self.deletion
-                    .remove_stale_cross_author_event_deletions(event)
-                    .await;
-            }
 
             result
         })

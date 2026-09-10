@@ -1,14 +1,21 @@
 //! Integration coverage for Git Smart HTTP response streaming.
 
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use clap::Parser;
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Frame};
 use ngit_grasp::config::Config;
 use ngit_grasp::git::handlers::handle_receive_pack;
+use ngit_grasp::git::sync::{
+    process_newly_available_git_data, PurgatoryPromotionHooks, PurgatorySaveContext,
+};
 use ngit_grasp::grasp06::endpoint::PrsUrl;
 use ngit_grasp::grasp06::paths::prs_repo_path;
 use ngit_grasp::grasp06::receive::{handle_prs_receive_pack, new_repo_init_locks};
@@ -19,11 +26,86 @@ use ngit_grasp::nostr::lifecycle::{
 use ngit_grasp::nostr::SharedDatabase;
 use ngit_grasp::purgatory::Purgatory;
 use ngit_grasp::sync::rejected_index::RejectedEventsIndex;
-use nostr_relay_builder::prelude::LocalRelayBuilder;
+use nostr_database::error::Error as DatabaseError;
+use nostr_sdk::prelude::LocalRelayBuilder;
 use nostr_sdk::prelude::*;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 static PATH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug)]
+struct FailingSaveDatabase {
+    inner: nostr_memory::MemoryDatabase,
+}
+
+impl FailingSaveDatabase {
+    fn new() -> Self {
+        Self {
+            inner: nostr_memory::MemoryDatabase::unbounded(),
+        }
+    }
+}
+
+impl NostrDatabase for FailingSaveDatabase {
+    fn backend(&self) -> Backend {
+        Backend::custom("failing-save-test")
+    }
+
+    fn features(&self) -> Features {
+        self.inner.features()
+    }
+
+    fn save_event<'a>(
+        &'a self,
+        _event: &'a Event,
+    ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DatabaseError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(DatabaseError::other(std::io::Error::other(
+                "injected save failure",
+            )))
+        })
+    }
+
+    fn check_id<'a>(
+        &'a self,
+        event_id: &'a EventId,
+    ) -> Pin<Box<dyn Future<Output = Result<DatabaseEventStatus, DatabaseError>> + Send + 'a>> {
+        self.inner.check_id(event_id)
+    }
+
+    fn event_by_id<'a>(
+        &'a self,
+        event_id: &'a EventId,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Event>, DatabaseError>> + Send + 'a>> {
+        self.inner.event_by_id(event_id)
+    }
+
+    fn count(
+        &self,
+        filter: Filter,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, DatabaseError>> + Send + '_>> {
+        self.inner.count(filter)
+    }
+
+    fn query(
+        &self,
+        filter: Filter,
+    ) -> Pin<Box<dyn Future<Output = Result<Events, DatabaseError>> + Send + '_>> {
+        self.inner.query(filter)
+    }
+
+    fn delete(
+        &self,
+        filter: Filter,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DatabaseError>> + Send + '_>> {
+        self.inner.delete(filter)
+    }
+
+    fn wipe(&self) -> Pin<Box<dyn Future<Output = Result<(), DatabaseError>> + Send + '_>> {
+        self.inner.wipe()
+    }
+}
 
 struct PathOverride {
     original: Option<std::ffi::OsString>,
@@ -92,7 +174,11 @@ async fn receive_pack_response_streams_stdout_before_subprocess_exit() {
         .expect("first stdout chunk should arrive before fake git exits")
         .expect("body should still be open")
         .expect("first frame should not be an HTTP body error");
-    assert_eq!(frame_data(first), Bytes::from_static(b"first-progress\n"));
+    let first = frame_data(first);
+    assert!(
+        !first.is_empty(),
+        "first progress frame should contain data"
+    );
 
     let no_second_yet = timeout(Duration::from_millis(250), body.frame()).await;
     assert!(
@@ -101,12 +187,459 @@ async fn receive_pack_response_streams_stdout_before_subprocess_exit() {
          this test needs the first frame to be observed before subprocess EOF"
     );
 
-    let second = timeout(Duration::from_secs(3), body.frame())
+    let mut streamed = first.to_vec();
+    loop {
+        let frame = timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("remaining stdout should arrive after fake git wakes");
+        let Some(frame) = frame else {
+            break;
+        };
+        streamed.extend_from_slice(
+            &frame
+                .expect("remaining frame should not be an HTTP body error")
+                .into_data()
+                .expect("remaining frame should contain data"),
+        );
+    }
+    assert_eq!(streamed, b"first-progress\nsecond-progress\n");
+}
+
+#[tokio::test]
+async fn receive_pack_nonzero_exit_replaces_terminal_flush_with_error() {
+    let _env_lock = PATH_ENV_LOCK.lock().await;
+    let fake_bin = tempfile::tempdir().expect("fake git bin tempdir");
+    write_fake_git_with_terminal_flush_failure(fake_bin.path());
+    let _path = PathOverride::prepend(fake_bin.path());
+
+    let keys = Keys::generate();
+    let identifier = "failed-receive-pack";
+    let git_data = tempfile::tempdir().expect("git data tempdir");
+    let repo_path = git_data
+        .path()
+        .join(keys.public_key().to_bech32().expect("encode owner npub"))
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).expect("create fake bare repo path");
+    let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+
+    let response = handle_receive_pack(
+        repo_path,
+        receive_pack_request_body(),
+        database,
+        LocalRelayBuilder::default().build(),
+        identifier,
+        &keys.public_key().to_hex(),
+        Arc::new(Purgatory::new(git_data.path())),
+        git_data.path().to_str().expect("utf-8 temp path"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("receive-pack handler should start fake subprocess");
+
+    let streamed = response
+        .into_body()
+        .collect()
         .await
-        .expect("second stdout chunk should arrive after fake git wakes")
-        .expect("body should still be open for second chunk")
-        .expect("second frame should not be an HTTP body error");
-    assert_eq!(frame_data(second), Bytes::from_static(b"second-progress\n"));
+        .expect("collect failed receive-pack response")
+        .to_bytes();
+    assert!(!streamed.ends_with(b"0000"));
+    assert!(streamed
+        .windows(b"\x03ERR git receive-pack failed".len())
+        .any(|window| window == b"\x03ERR git receive-pack failed"));
+}
+
+#[derive(Clone)]
+struct BlockingAnnouncementPromotion {
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl PurgatoryPromotionHooks for BlockingAnnouncementPromotion {
+    async fn before_announcement_promote(&self, _event: &Event, _identifier: &str) {
+        self.entered.add_permits(1);
+        self.release
+            .acquire()
+            .await
+            .expect("promotion release semaphore should remain open")
+            .forget();
+    }
+}
+
+#[derive(Clone)]
+struct ReplaceAnnouncementBeforeSave {
+    database: SharedDatabase,
+    replacement: Event,
+}
+
+#[derive(Clone)]
+struct BlockAnnouncementPromotion;
+
+#[async_trait]
+impl PurgatoryPromotionHooks for BlockAnnouncementPromotion {
+    async fn announcement_promotion_blocked(&self, _event: &Event) -> bool {
+        true
+    }
+}
+
+#[async_trait]
+impl PurgatoryPromotionHooks for ReplaceAnnouncementBeforeSave {
+    async fn before_event_saved(&self, _event: &Event, context: PurgatorySaveContext) {
+        if context == PurgatorySaveContext::Announcement {
+            self.database
+                .save_event(&self.replacement)
+                .await
+                .expect("save preferred replacement before candidate");
+        }
+    }
+}
+
+#[tokio::test]
+async fn receive_pack_terminal_flush_waits_for_purgatory_promotion() {
+    let _env_lock = PATH_ENV_LOCK.lock().await;
+
+    let fake_bin = tempfile::tempdir().expect("fake git bin tempdir");
+    write_fake_git_with_terminal_flush(fake_bin.path());
+    let _path = PathOverride::prepend(fake_bin.path());
+
+    let keys = Keys::generate();
+    let owner_npub = keys.public_key().to_bech32().expect("encode owner npub");
+    let identifier = "push-readiness";
+    let git_data = tempfile::tempdir().expect("git data tempdir");
+    let repo_path = git_data
+        .path()
+        .join(&owner_npub)
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).expect("create fake bare repo path");
+
+    let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+    let relay = LocalRelayBuilder::default().build();
+    let purgatory = Arc::new(Purgatory::new(git_data.path().to_path_buf()));
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .tags(vec![Tag::identifier(identifier)])
+        .finalize(&keys)
+        .expect("build announcement");
+    purgatory.add_announcement(
+        announcement.clone(),
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let hooks = BlockingAnnouncementPromotion {
+        entered: entered.clone(),
+        release: release.clone(),
+    };
+
+    let response = handle_receive_pack(
+        repo_path,
+        receive_pack_request_body(),
+        database.clone(),
+        relay,
+        identifier,
+        &keys.public_key().to_hex(),
+        purgatory,
+        git_data.path().to_str().expect("utf-8 temp path"),
+        None,
+        None,
+        Some(Arc::new(hooks)),
+        None,
+    )
+    .await
+    .expect("receive-pack handler should start fake subprocess");
+
+    let mut body = response.into_body();
+    let first = timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("receive-pack progress should stream before promotion")
+        .expect("body should contain progress")
+        .expect("progress frame should not be an HTTP body error");
+    let mut streamed = frame_data(first).to_vec();
+
+    timeout(Duration::from_secs(3), entered.acquire())
+        .await
+        .expect("post-push promotion hook should run")
+        .expect("promotion semaphore should remain open")
+        .forget();
+
+    let before_save = database
+        .query(Filter::new().id(announcement.id))
+        .await
+        .expect("query announcement before promotion");
+    assert!(
+        before_save.is_empty(),
+        "announcement must not be queryable while promotion is blocked"
+    );
+
+    while let Ok(Some(frame)) = timeout(Duration::from_millis(25), body.frame()).await {
+        streamed.extend_from_slice(
+            &frame
+                .expect("progress frame should not be an HTTP body error")
+                .into_data()
+                .expect("progress frame should contain data"),
+        );
+    }
+    assert!(
+        !streamed.ends_with(b"0000"),
+        "receive-pack terminal flush must remain hidden while promotion is blocked"
+    );
+
+    let keepalive = timeout(Duration::from_secs(6), body.frame())
+        .await
+        .expect("sideband keepalive should arrive during blocked promotion")
+        .expect("body should remain open while promotion is blocked")
+        .expect("keepalive should not be an HTTP body error");
+    streamed.extend_from_slice(
+        &keepalive
+            .into_data()
+            .expect("keepalive frame should contain data"),
+    );
+    assert!(
+        streamed
+            .windows(b"GRASP is finalizing the push\n".len())
+            .any(|window| window == b"GRASP is finalizing the push\n"),
+        "blocked post-push processing should emit sideband progress"
+    );
+    assert!(
+        !streamed.ends_with(b"0000"),
+        "keepalive must not expose the terminal flush"
+    );
+
+    release.add_permits(1);
+
+    loop {
+        let frame = timeout(Duration::from_secs(1), body.frame())
+            .await
+            .expect("response should finish after promotion is released");
+        let Some(frame) = frame else {
+            break;
+        };
+        streamed.extend_from_slice(
+            &frame
+                .expect("terminal frame should not be an HTTP body error")
+                .into_data()
+                .expect("terminal frame should contain data"),
+        );
+    }
+
+    assert!(
+        streamed.starts_with(b"first-progress\nsecond-progress\n"),
+        "git progress should remain at the start of the response"
+    );
+    assert!(
+        streamed.ends_with(b"0000"),
+        "terminal flush should remain the final client-visible bytes"
+    );
+    let after_save = database
+        .query(Filter::new().id(announcement.id))
+        .await
+        .expect("query announcement after promotion");
+    assert_eq!(
+        after_save.len(),
+        1,
+        "announcement must be queryable before push success is exposed"
+    );
+}
+
+#[tokio::test]
+async fn announcement_save_error_retains_event_for_retry() {
+    let keys = Keys::generate();
+    let owner_npub = keys.public_key().to_bech32().expect("encode owner npub");
+    let identifier = "promotion-save-error";
+    let git_data = tempfile::tempdir().expect("git data tempdir");
+    let repo_path = git_data
+        .path()
+        .join(owner_npub)
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).expect("create fake bare repo path");
+
+    let database: SharedDatabase = Arc::new(FailingSaveDatabase::new());
+    let purgatory = Purgatory::new(git_data.path().to_path_buf());
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .tags(vec![Tag::identifier(identifier)])
+        .finalize(&keys)
+        .expect("build announcement");
+    purgatory.add_announcement(
+        announcement.clone(),
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+
+    let result = process_newly_available_git_data(
+        &repo_path,
+        &HashSet::new(),
+        &database,
+        None,
+        &purgatory,
+        git_data.path(),
+        None,
+    )
+    .await
+    .expect("promotion processing should report save failure in its result");
+
+    assert_eq!(result.announcements_released, 0);
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(
+        purgatory
+            .find_announcement(&keys.public_key(), identifier)
+            .map(|entry| entry.event.id),
+        Some(announcement.id)
+    );
+    assert!(purgatory.has_pending_events(identifier));
+    assert_eq!(purgatory.sync_queue_size(), 1);
+}
+
+#[tokio::test]
+async fn deletion_gate_recheck_blocks_stale_announcement_promotion() {
+    let keys = Keys::generate();
+    let owner_npub = keys.public_key().to_bech32().expect("encode owner npub");
+    let identifier = "promotion-deletion-gate";
+    let git_data = tempfile::tempdir().expect("git data tempdir");
+    let repo_path = git_data
+        .path()
+        .join(owner_npub)
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).expect("create fake bare repo path");
+
+    let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+    let purgatory = Purgatory::new(git_data.path().to_path_buf());
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .tags(vec![Tag::identifier(identifier)])
+        .finalize(&keys)
+        .expect("build announcement");
+    purgatory.add_announcement(
+        announcement.clone(),
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+
+    let result = process_newly_available_git_data(
+        &repo_path,
+        &HashSet::new(),
+        &database,
+        None,
+        &purgatory,
+        git_data.path(),
+        Some(&BlockAnnouncementPromotion),
+    )
+    .await
+    .expect("promotion processing should report the deletion gate rejection");
+
+    assert_eq!(result.announcements_released, 0);
+    assert_eq!(result.errors.len(), 1);
+    assert!(database
+        .event_by_id(&announcement.id)
+        .await
+        .expect("query blocked announcement")
+        .is_none());
+    assert!(purgatory
+        .find_announcement(&keys.public_key(), identifier)
+        .is_none());
+}
+
+#[tokio::test]
+async fn receive_pack_reports_failure_when_exact_announcement_is_rejected() {
+    let _env_lock = PATH_ENV_LOCK.lock().await;
+
+    let fake_bin = tempfile::tempdir().expect("fake git bin tempdir");
+    write_fake_git_with_terminal_flush(fake_bin.path());
+    let _path = PathOverride::prepend(fake_bin.path());
+
+    let keys = Keys::generate();
+    let owner_npub = keys.public_key().to_bech32().expect("encode owner npub");
+    let identifier = "push-promotion-rejected";
+    let git_data = tempfile::tempdir().expect("git data tempdir");
+    let repo_path = git_data
+        .path()
+        .join(&owner_npub)
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).expect("create fake bare repo path");
+
+    let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+    let relay = LocalRelayBuilder::default().build();
+    let purgatory = Arc::new(Purgatory::new(git_data.path().to_path_buf()));
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "candidate")
+        .tags(vec![Tag::identifier(identifier)])
+        .custom_created_at(Timestamp::from_secs(1_000))
+        .finalize(&keys)
+        .expect("build candidate announcement");
+    let replacement = EventBuilder::new(Kind::GitRepoAnnouncement, "replacement")
+        .tags(vec![Tag::identifier(identifier)])
+        .custom_created_at(Timestamp::from_secs(1_001))
+        .finalize(&keys)
+        .expect("build preferred replacement announcement");
+    purgatory.add_announcement(
+        announcement.clone(),
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+
+    let hooks = ReplaceAnnouncementBeforeSave {
+        database: database.clone(),
+        replacement: replacement.clone(),
+    };
+    let response = handle_receive_pack(
+        repo_path,
+        receive_pack_request_body(),
+        database.clone(),
+        relay,
+        identifier,
+        &keys.public_key().to_hex(),
+        purgatory.clone(),
+        git_data.path().to_str().expect("utf-8 temp path"),
+        None,
+        None,
+        Some(Arc::new(hooks)),
+        None,
+    )
+    .await
+    .expect("receive-pack handler should start fake subprocess");
+
+    let mut body = response.into_body();
+    let mut streamed = Vec::new();
+    while let Some(frame) = timeout(Duration::from_secs(4), body.frame())
+        .await
+        .expect("response should finish after rejected promotion")
+    {
+        streamed.extend_from_slice(
+            &frame
+                .expect("response frame should not be an HTTP body error")
+                .into_data()
+                .expect("response frame should contain data"),
+        );
+    }
+
+    assert!(!streamed.ends_with(b"0000"));
+    assert!(streamed
+        .windows(b"\x03ERR GRASP finalization failed".len())
+        .any(|window| window == b"\x03ERR GRASP finalization failed"));
+    assert!(database
+        .event_by_id(&announcement.id)
+        .await
+        .expect("query candidate")
+        .is_none());
+    assert_eq!(
+        database
+            .event_by_id(&replacement.id)
+            .await
+            .expect("query replacement"),
+        Some(replacement)
+    );
+    assert!(purgatory
+        .find_announcement(&keys.public_key(), identifier)
+        .is_none());
 }
 
 #[tokio::test]
@@ -169,7 +702,11 @@ async fn prs_receive_pack_streams_stdout_before_cleanup_removes_empty_repo() {
         .expect("first /prs/ stdout chunk should arrive before fake git exits")
         .expect("/prs/ body should still be open")
         .expect("first /prs/ frame should not be an HTTP body error");
-    assert_eq!(frame_data(first), Bytes::from_static(b"first-progress\n"));
+    let mut streamed = frame_data(first).to_vec();
+    assert!(
+        b"first-progress\n".starts_with(&streamed),
+        "the terminal-aware pump may retain up to four trailing bytes"
+    );
 
     assert!(
         repo_path.exists(),
@@ -183,20 +720,24 @@ async fn prs_receive_pack_streams_stdout_before_cleanup_removes_empty_repo() {
          this test needs the first frame to be observed before subprocess EOF"
     );
 
-    let second = timeout(Duration::from_secs(3), body.frame())
-        .await
-        .expect("second /prs/ stdout chunk should arrive after fake git wakes")
-        .expect("/prs/ body should still be open for second chunk")
-        .expect("second /prs/ frame should not be an HTTP body error");
-    assert_eq!(frame_data(second), Bytes::from_static(b"second-progress\n"));
-
-    let eof = timeout(Duration::from_secs(1), body.frame())
-        .await
-        .expect("/prs/ body should close after cleanup");
-    assert!(
-        eof.is_none(),
-        "/prs/ body should be closed after fake git exits"
-    );
+    loop {
+        let frame = timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("remaining /prs/ stdout should arrive after fake git wakes");
+        let Some(frame) = frame else {
+            break;
+        };
+        streamed.extend_from_slice(
+            &frame
+                .expect("remaining /prs/ frame should not be an HTTP body error")
+                .into_data()
+                .expect("remaining /prs/ frame should contain data"),
+        );
+    }
+    assert!(streamed.starts_with(b"first-progress\nsecond-progress\n"));
+    assert!(streamed
+        .windows(b"\x03ERR GRASP finalization failed".len())
+        .any(|window| window == b"\x03ERR GRASP finalization failed"));
 
     assert!(
         !repo_path.exists(),
@@ -251,7 +792,25 @@ fn test_write_policy(
 }
 
 fn write_fake_git(bin_dir: &Path) {
+    write_fake_git_script(bin_dir, false, false);
+}
+
+fn write_fake_git_with_terminal_flush(bin_dir: &Path) {
+    write_fake_git_script(bin_dir, true, false);
+}
+
+fn write_fake_git_with_terminal_flush_failure(bin_dir: &Path) {
+    write_fake_git_script(bin_dir, true, true);
+}
+
+fn write_fake_git_script(bin_dir: &Path, terminal_flush: bool, fail: bool) {
     let git_path = bin_dir.join("git");
+    let terminal_flush = if terminal_flush {
+        "printf '0000'\n"
+    } else {
+        ""
+    };
+    let exit_status = if fail { 1 } else { 0 };
     std::fs::write(
         &git_path,
         r#"#!/usr/bin/env bash
@@ -269,7 +828,7 @@ cat >/dev/null
 printf 'first-progress\n'
 sleep 2
 printf 'second-progress\n'
-exit 0
+__TERMINAL_FLUSH__exit __EXIT_STATUS__
 fi
 
 if [ "$1" = "init" ]; then
@@ -284,7 +843,9 @@ fi
 
 echo "fake git only supports init, for-each-ref, and receive-pack" >&2
 exit 1
-"#,
+"#
+        .replace("__TERMINAL_FLUSH__", terminal_flush)
+        .replace("__EXIT_STATUS__", &exit_status.to_string()),
     )
     .expect("write fake git executable");
 

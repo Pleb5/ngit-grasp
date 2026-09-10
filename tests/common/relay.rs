@@ -79,6 +79,28 @@ struct RelayOptions {
     repository_blacklist: Option<String>,
     git_data_path: Option<PathBuf>,
     relay_data_path: Option<PathBuf>,
+    deletion_lifecycle: Option<DeletionLifecycleOptions>,
+    rejected_hot_cache_duration_secs: Option<u64>,
+    /// Run with the production outbound target policy (reject non-global
+    /// event-directed sync targets). The fixture default is permissive
+    /// because the entire test infrastructure lives on loopback.
+    enforce_outbound_target_policy: bool,
+}
+
+/// Focused configuration for short-lived deletion-request lifecycle tests.
+///
+/// Explicit paths are owned by the caller, so they can be reused after
+/// [`TestRelay::stop`] to exercise LMDB restart reconciliation.
+#[derive(Clone, Debug)]
+pub struct DeletionLifecycleOptions {
+    pub unused_served_retention_secs: u64,
+    pub unused_gating_additional_secs: u64,
+    pub used_served_after_last_use_secs: u64,
+    pub used_gating_additional_secs: u64,
+    pub cleanup_interval_secs: u64,
+    pub git_data_path: Option<PathBuf>,
+    pub relay_data_path: Option<PathBuf>,
+    pub deletion_request_disrespector: bool,
 }
 
 impl TestRelay {
@@ -121,6 +143,47 @@ impl TestRelay {
             port::reserve_port(),
             RelayOptions {
                 bootstrap_relay_url,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay with the production outbound target policy.
+    ///
+    /// Unlike every other constructor, this does NOT set
+    /// `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS=true`, so event-directed sync
+    /// targets on loopback/private addresses are rejected exactly as they
+    /// would be in production. The operator-configured bootstrap relay is
+    /// still allowed even when it is local.
+    pub async fn start_with_sync_enforced_outbound_policy(
+        bootstrap_relay_url: Option<String>,
+    ) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                enforce_outbound_target_policy: true,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay with a short rejected-event hot-cache lifetime.
+    ///
+    /// This is used by ordering regressions that need an event to leave the
+    /// immediate retry window without making the test wait for the production
+    /// two-minute default.
+    pub async fn start_with_sync_and_rejected_hot_cache(
+        bootstrap_relay_url: Option<String>,
+        rejected_hot_cache_duration_secs: u64,
+    ) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                rejected_hot_cache_duration_secs: Some(rejected_hot_cache_duration_secs),
                 ..RelayOptions::default()
             },
         )
@@ -249,6 +312,25 @@ impl TestRelay {
             port::reserve_port(),
             RelayOptions {
                 lmdb_backend: true,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start an LMDB relay with explicit, short deletion-request lifecycle
+    /// timings. This intentionally groups the retention knobs used by the
+    /// subprocess lifecycle tests rather than expanding the public constructor
+    /// matrix with positional duration arguments.
+    pub async fn start_with_deletion_lifecycle(options: DeletionLifecycleOptions) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                deletion_request_disrespector: options.deletion_request_disrespector,
+                lmdb_backend: true,
+                git_data_path: options.git_data_path.clone(),
+                relay_data_path: options.relay_data_path.clone(),
+                deletion_lifecycle: Some(options),
                 ..RelayOptions::default()
             },
         )
@@ -407,12 +489,12 @@ impl TestRelay {
             .expect("Failed to get grandparent dir")
             .join("ngit-grasp");
 
-        // Generate a test owner npub (using a random keypair)
+        // Give the relay a stable signing identity for NIP-11 and NIP-42.
         let test_keys = nostr_sdk::prelude::Keys::generate();
-        let test_npub = test_keys
-            .public_key()
+        let test_nsec = test_keys
+            .secret_key()
             .to_bech32()
-            .expect("Failed to generate test npub");
+            .expect("Failed to generate test nsec");
 
         // Build the Command *before* releasing the reservation so that
         // none of the env-setting allocations happen while the listener
@@ -422,7 +504,7 @@ impl TestRelay {
             .env("NGIT_DOMAIN", &bind_address) // Set domain to match bind address
             .env("NGIT_GIT_DATA_PATH", &git_data_path)
             .env("NGIT_RELAY_DATA_PATH", &relay_data_path)
-            .env("NGIT_OWNER_NPUB", &test_npub)
+            .env("NGIT_RELAY_OWNER_NSEC", &test_nsec)
             .env("NGIT_TEST", "1") // Enable test mode: fast timers (200ms batch window, 200ms purgatory sync)
             .env("NGIT_SYNC_STARTUP_DELAY_SECS", "0") // No startup delay for faster tests
             .env("NGIT_SYNC_STARTUP_JITTER_MS", "0") // No jitter for tests
@@ -435,7 +517,8 @@ impl TestRelay {
             .stdout(
                 std::fs::OpenOptions::new()
                     .create(true)
-                    .append(true)
+                    .write(true)
+                    .truncate(true)
                     .open(format!("/tmp/relay-{}.log", port))
                     .map(Stdio::from)
                     .unwrap_or(Stdio::null()),
@@ -454,6 +537,21 @@ impl TestRelay {
         // Add bootstrap relay URL if provided
         if let Some(ref bootstrap_url) = options.bootstrap_relay_url {
             cmd.env("NGIT_SYNC_BOOTSTRAP_RELAY_URL", bootstrap_url);
+        }
+
+        // The test infrastructure runs entirely on loopback, which the
+        // production outbound target policy rejects for event-directed sync.
+        // Default to the permissive test policy; policy regression tests opt
+        // back into production behavior via enforce_outbound_target_policy.
+        if !options.enforce_outbound_target_policy {
+            cmd.env("NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS", "true");
+        }
+
+        if let Some(duration_secs) = options.rejected_hot_cache_duration_secs {
+            cmd.env(
+                "NGIT_REJECTED_HOT_CACHE_DURATION_SECS",
+                duration_secs.to_string(),
+            );
         }
 
         // Add negentropy disable flag if requested
@@ -482,6 +580,29 @@ impl TestRelay {
 
         if let Some(ref blacklist) = options.repository_blacklist {
             cmd.env("NGIT_REPOSITORY_BLACKLIST", blacklist);
+        }
+
+        if let Some(lifecycle) = &options.deletion_lifecycle {
+            cmd.env(
+                "NGIT_DELETION_REQUEST_RETENTION_UNUSED_SERVED_SECS",
+                lifecycle.unused_served_retention_secs.to_string(),
+            )
+            .env(
+                "NGIT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS",
+                lifecycle.unused_gating_additional_secs.to_string(),
+            )
+            .env(
+                "NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS",
+                lifecycle.used_served_after_last_use_secs.to_string(),
+            )
+            .env(
+                "NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS",
+                lifecycle.used_gating_additional_secs.to_string(),
+            )
+            .env(
+                "NGIT_HOLDING_CLEANUP_INTERVAL_SECS",
+                lifecycle.cleanup_interval_secs.to_string(),
+            );
         }
 
         // Release the port reservation immediately before spawning the
@@ -522,6 +643,11 @@ impl TestRelay {
     /// Get the relay domain (host:port)
     pub fn domain(&self) -> String {
         format!("127.0.0.1:{}", self.port)
+    }
+
+    /// Get the subprocess log captured by the test harness.
+    pub fn log_path(&self) -> PathBuf {
+        PathBuf::from(format!("/tmp/relay-{}.log", self.port))
     }
 
     /// Get the git data directory path
