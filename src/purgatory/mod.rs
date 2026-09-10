@@ -630,14 +630,21 @@ impl Purgatory {
     /// # Arguments
     /// * `identifier` - The repository identifier
     /// * `event_id` - The specific event ID to remove
-    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId) {
+    ///
+    /// Returns `true` if the event was present and removed.
+    pub fn remove_state_event(&self, identifier: &str, event_id: &EventId) -> bool {
+        let mut removed = false;
         if let Some(mut entries) = self.state_events.get_mut(identifier) {
+            let original_len = entries.len();
             entries.retain(|entry| entry.event.id != *event_id);
+            removed = entries.len() != original_len;
             if entries.is_empty() {
                 drop(entries); // Release lock before removal
-                self.state_events.remove(identifier);
+                self.state_events
+                    .remove_if(identifier, |_, entries| entries.is_empty());
             }
         }
+        removed
     }
 
     /// Find state events that could be satisfied by ref updates.
@@ -702,8 +709,10 @@ impl Purgatory {
     ///
     /// # Arguments
     /// * `event_id` - The event ID to remove
-    pub fn remove_pr(&self, event_id: &str) {
-        self.pr_events.remove(event_id);
+    ///
+    /// Returns `true` if the event or placeholder was present and removed.
+    pub fn remove_pr(&self, event_id: &str) -> bool {
+        self.pr_events.remove(event_id).is_some()
     }
 
     // =========================================================================
@@ -804,6 +813,35 @@ impl Purgatory {
             identifier = %identifier,
             "Removed announcement from purgatory"
         );
+    }
+
+    /// Remove an announcement only if the stored event has the expected ID.
+    ///
+    /// Promotion saves an announcement before removing it from purgatory. The
+    /// ID check prevents a newer announcement inserted during that save from
+    /// being removed with the promoted event.
+    pub fn remove_announcement_event(
+        &self,
+        owner: &PublicKey,
+        identifier: &str,
+        event_id: &EventId,
+    ) -> bool {
+        let key = (*owner, identifier.to_string());
+        let removed = self
+            .announcement_purgatory
+            .remove_if(&key, |_, entry| entry.event.id == *event_id)
+            .is_some();
+
+        if removed {
+            tracing::debug!(
+                owner = %owner,
+                identifier = %identifier,
+                event_id = %event_id,
+                "Removed promoted announcement from purgatory"
+            );
+        }
+
+        removed
     }
 
     /// Promote an announcement from purgatory to active status.

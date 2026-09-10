@@ -35,7 +35,8 @@ use std::process::Command;
 use tracing::{debug, info, warn};
 
 use async_trait::async_trait;
-use nostr_sdk::prelude::Event;
+use nostr_relay_builder::prelude::{RejectedReason, SaveEventStatus};
+use nostr_sdk::prelude::{Event, PublicKey};
 
 use crate::git::authorization::{
     collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
@@ -858,12 +859,19 @@ pub enum PurgatorySaveContext {
     Pr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromotedAnnouncementSaveOutcome {
+    Saved,
+    Duplicate,
+    Replaced,
+}
+
 async fn save_promoted_event(
     database: &SharedDatabase,
     event: &Event,
     context: PurgatorySaveContext,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SaveEventStatus> {
     if let Some(hooks) = promotion_hooks {
         hooks.before_event_saved(event, context).await;
     }
@@ -871,8 +879,119 @@ async fn save_promoted_event(
     database
         .save_event(event)
         .await
-        .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to save promoted event {}: {e}", event.id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn promote_purgatory_announcement(
+    owner: &PublicKey,
+    identifier: &str,
+    database: &SharedDatabase,
+    local_relay: Option<&nostr_relay_builder::LocalRelay>,
+    purgatory: &Purgatory,
+    promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
+) -> ProcessResult {
+    let mut result = ProcessResult::default();
+
+    loop {
+        let Some(entry) = purgatory.find_announcement(owner, identifier) else {
+            break;
+        };
+        let event = &entry.event;
+
+        if let Some(hooks) = promotion_hooks {
+            hooks.before_announcement_promote(event, identifier).await;
+        }
+
+        let save_outcome = match save_promoted_event(
+            database,
+            event,
+            PurgatorySaveContext::Announcement,
+            promotion_hooks,
+        )
+        .await
+        {
+            Ok(SaveEventStatus::Success) => PromotedAnnouncementSaveOutcome::Saved,
+            // Duplicate means this exact event is already durable. Replaced means a
+            // newer winner for the addressable coordinate is durable, so neither
+            // outcome needs continued purgatory retention.
+            Ok(SaveEventStatus::Rejected(RejectedReason::Duplicate)) => {
+                PromotedAnnouncementSaveOutcome::Duplicate
+            }
+            Ok(SaveEventStatus::Rejected(RejectedReason::Replaced)) => {
+                PromotedAnnouncementSaveOutcome::Replaced
+            }
+            Ok(SaveEventStatus::Rejected(reason)) => {
+                let error = format!(
+                    "Database rejected promoted announcement {}: {reason:?}",
+                    event.id
+                );
+                warn!(
+                    identifier = %identifier,
+                    owner = %owner,
+                    event_id = %event.id,
+                    ?reason,
+                    "Failed to save promoted announcement to database"
+                );
+                result.errors.push(error);
+                break;
+            }
+            Err(e) => {
+                warn!(
+                    identifier = %identifier,
+                    owner = %owner,
+                    event_id = %event.id,
+                    error = %e,
+                    "Failed to save promoted announcement to database"
+                );
+                result.errors.push(format!(
+                    "Failed to save promoted announcement for owner {}: {}",
+                    owner, e
+                ));
+                break;
+            }
+        };
+
+        // A Duplicate may be a retry after the first attempt saved the event but
+        // stopped before completing idempotent post-save work.
+        if save_outcome != PromotedAnnouncementSaveOutcome::Replaced {
+            if let Some(hooks) = promotion_hooks {
+                hooks.after_announcement_saved(event).await;
+            }
+        }
+
+        if save_outcome == PromotedAnnouncementSaveOutcome::Saved {
+            if let Some(relay) = local_relay {
+                if relay.notify_event(event.clone()) {
+                    debug!(
+                        identifier = %identifier,
+                        event_id = %event.id,
+                        "Broadcast announcement event to WebSocket listeners"
+                    );
+                }
+            }
+        }
+
+        if purgatory.remove_announcement_event(owner, identifier, &event.id) {
+            result.announcements_released += 1;
+            info!(
+                identifier = %identifier,
+                owner = %owner,
+                event_id = %event.id,
+                ?save_outcome,
+                "Completed announcement purgatory promotion"
+            );
+        } else {
+            debug!(
+                identifier = %identifier,
+                owner = %owner,
+                event_id = %event.id,
+                "Announcement changed during promotion; retrying current purgatory entry"
+            );
+        }
+    }
+
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,8 +1290,9 @@ async fn process_purgatory_state_events(
 
         if has_newer_from_same_author {
             // Just remove from purgatory without saving - a newer event from same author exists
-            purgatory.remove_state_event(identifier, &entry.event.id);
-            result.states_released += 1;
+            if purgatory.remove_state_event(identifier, &entry.event.id) {
+                result.states_released += 1;
+            }
 
             debug!(
                 identifier = %identifier,
@@ -1213,11 +1333,12 @@ async fn process_purgatory_state_events(
                     }
 
                     // Remove from purgatory
-                    purgatory.remove_state_event(identifier, &entry.event.id);
-                    result.states_released += 1;
+                    if purgatory.remove_state_event(identifier, &entry.event.id) {
+                        result.states_released += 1;
+                    }
 
                     // Add the newly saved state to db_repo_data so subsequent iterations
-                    // can correctly determine if they're the latest
+                    // can correctly determine if they're the latest.
                     db_repo_data.states.push(state.clone());
 
                     info!(
@@ -1246,54 +1367,16 @@ async fn process_purgatory_state_events(
                             continue;
                         }
                         let owner = &announcement.event.pubkey;
-                        if let (Some(hooks), Some(entry)) = (
+                        let announcement_result = promote_purgatory_announcement(
+                            owner,
+                            identifier,
+                            database,
+                            local_relay,
+                            purgatory,
                             promotion_hooks,
-                            purgatory.find_announcement(owner, identifier),
-                        ) {
-                            hooks
-                                .before_announcement_promote(&entry.event, identifier)
-                                .await;
-                        }
-
-                        if let Some(ann_event) = purgatory.promote_announcement(owner, identifier) {
-                            match save_promoted_event(
-                                database,
-                                &ann_event,
-                                PurgatorySaveContext::Announcement,
-                                promotion_hooks,
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    info!(
-                                        identifier = %identifier,
-                                        owner = %owner,
-                                        event_id = %ann_event.id,
-                                        "Promoted purgatory announcement for owner whose repo received OIDs via state event copy"
-                                    );
-                                    if let Some(hooks) = promotion_hooks {
-                                        hooks.after_announcement_saved(&ann_event).await;
-                                    }
-                                    if let Some(relay) = local_relay {
-                                        relay.notify_event(ann_event.clone());
-                                    }
-                                    result.announcements_released += 1;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        identifier = %identifier,
-                                        owner = %owner,
-                                        event_id = %ann_event.id,
-                                        error = %e,
-                                        "Failed to save promoted announcement to database"
-                                    );
-                                    result.errors.push(format!(
-                                        "Failed to save promoted announcement for owner {}: {}",
-                                        owner, e
-                                    ));
-                                }
-                            }
-                        }
+                        )
+                        .await;
+                        result.merge(announcement_result);
                     }
                 }
                 Err(e) => {
@@ -1497,8 +1580,9 @@ async fn process_purgatory_pr_events(
 
                 // Remove from purgatory
                 let event_id_hex = event.id.to_hex();
-                purgatory.remove_pr(&event_id_hex);
-                result.prs_released += 1;
+                if purgatory.remove_pr(&event_id_hex) {
+                    result.prs_released += 1;
+                }
                 released.push((event.clone(), entry.commit.clone()));
 
                 info!(
@@ -1570,67 +1654,15 @@ async fn process_purgatory_announcements(
         }
     };
 
-    if let (Some(hooks), Some(entry)) = (
+    promote_purgatory_announcement(
+        &owner,
+        identifier,
+        database,
+        local_relay,
+        purgatory,
         promotion_hooks,
-        purgatory.find_announcement(&owner, identifier),
-    ) {
-        hooks
-            .before_announcement_promote(&entry.event, identifier)
-            .await;
-    }
-
-    // Check if there's an announcement in purgatory for this owner and identifier
-    let announcement_event = purgatory.promote_announcement(&owner, identifier);
-
-    if let Some(event) = announcement_event {
-        // Save to database
-        match save_promoted_event(
-            database,
-            &event,
-            PurgatorySaveContext::Announcement,
-            promotion_hooks,
-        )
-        .await
-        {
-            Ok(_) => {
-                info!(
-                    identifier = %identifier,
-                    event_id = %event.id,
-                    "Promoted announcement from purgatory to database"
-                );
-
-                if let Some(hooks) = promotion_hooks {
-                    hooks.after_announcement_saved(&event).await;
-                }
-
-                // Notify WebSocket subscribers
-                if let Some(relay) = local_relay {
-                    if relay.notify_event(event.clone()) {
-                        debug!(
-                            identifier = %identifier,
-                            event_id = %event.id,
-                            "Broadcast announcement event to WebSocket listeners"
-                        );
-                    }
-                }
-
-                result.announcements_released += 1;
-            }
-            Err(e) => {
-                warn!(
-                    identifier = %identifier,
-                    event_id = %event.id,
-                    error = %e,
-                    "Failed to save announcement to database"
-                );
-                result
-                    .errors
-                    .push(format!("Failed to save announcement: {}", e));
-            }
-        }
-    }
-
-    result
+    )
+    .await
 }
 
 /// Mirror a PR event's `refs/nostr/<event-id>` (and reachable objects)
@@ -1794,7 +1826,319 @@ pub fn extract_owner_from_repo_path(repo_path: &Path, git_data_path: &Path) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_sdk::prelude::Keys;
+    use nostr_database::prelude::{
+        Backend, BoxedFuture, DatabaseEventStatus, Error as DatabaseError, Events, Features,
+        Filter, NostrDatabase,
+    };
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, ToBech32};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct SaveResultDatabase {
+        results: std::sync::Mutex<VecDeque<Result<SaveEventStatus, DatabaseError>>>,
+        saved_event_ids: std::sync::Mutex<Vec<nostr_sdk::prelude::EventId>>,
+    }
+
+    impl SaveResultDatabase {
+        fn new(result: Result<SaveEventStatus, DatabaseError>) -> Self {
+            Self::with_results(vec![result])
+        }
+
+        fn with_results(results: Vec<Result<SaveEventStatus, DatabaseError>>) -> Self {
+            Self {
+                results: std::sync::Mutex::new(results.into()),
+                saved_event_ids: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn saved_event_ids(&self) -> Vec<nostr_sdk::prelude::EventId> {
+            self.saved_event_ids.lock().unwrap().clone()
+        }
+    }
+
+    impl NostrDatabase for SaveResultDatabase {
+        fn backend(&self) -> Backend {
+            Backend::custom("save-result-test")
+        }
+
+        fn features(&self) -> Features {
+            Features {
+                persistent: true,
+                event_expiration: false,
+                full_text_search: false,
+                request_to_vanish: false,
+            }
+        }
+
+        fn save_event<'a>(
+            &'a self,
+            event: &'a Event,
+        ) -> BoxedFuture<'a, Result<SaveEventStatus, DatabaseError>> {
+            self.saved_event_ids.lock().unwrap().push(event.id);
+            let result = self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected announcement save");
+            Box::pin(async move { result })
+        }
+
+        fn check_id<'a>(
+            &'a self,
+            _event_id: &'a nostr_sdk::prelude::EventId,
+        ) -> BoxedFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
+            Box::pin(async { unreachable!("check_id is not used by announcement promotion") })
+        }
+
+        fn event_by_id<'a>(
+            &'a self,
+            _event_id: &'a nostr_sdk::prelude::EventId,
+        ) -> BoxedFuture<'a, Result<Option<Event>, DatabaseError>> {
+            Box::pin(async { unreachable!("event_by_id is not used by announcement promotion") })
+        }
+
+        fn count(&self, _filter: Filter) -> BoxedFuture<'_, Result<usize, DatabaseError>> {
+            Box::pin(async { unreachable!("count is not used by announcement promotion") })
+        }
+
+        fn query(&self, _filter: Filter) -> BoxedFuture<'_, Result<Events, DatabaseError>> {
+            Box::pin(async { unreachable!("query is not used by announcement promotion") })
+        }
+
+        fn delete(&self, _filter: Filter) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+            Box::pin(async { unreachable!("delete is not used by announcement promotion") })
+        }
+
+        fn wipe(&self) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+            Box::pin(async { unreachable!("wipe is not used by announcement promotion") })
+        }
+    }
+
+    async fn run_announcement_promotion(
+        save_result: Result<SaveEventStatus, DatabaseError>,
+        promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
+    ) -> (ProcessResult, Purgatory, Event) {
+        let git_dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let owner = keys.public_key();
+        let identifier = "durability-test";
+        let event = EventBuilder::new(Kind::from(30617), "")
+            .tags([Tag::custom("d", vec![identifier.to_string()])])
+            .finalize(&keys)
+            .unwrap();
+        let repo_path = git_dir
+            .path()
+            .join(owner.to_bech32().unwrap())
+            .join(format!("{identifier}.git"));
+        let purgatory = Purgatory::new(git_dir.path());
+        purgatory.add_announcement(
+            event.clone(),
+            identifier.to_string(),
+            owner,
+            repo_path.clone(),
+            HashSet::new(),
+        );
+        let database: SharedDatabase = std::sync::Arc::new(SaveResultDatabase::new(save_result));
+
+        let result = process_purgatory_announcements(
+            identifier,
+            &repo_path,
+            &database,
+            None,
+            &purgatory,
+            git_dir.path(),
+            promotion_hooks,
+        )
+        .await;
+
+        (result, purgatory, event)
+    }
+
+    #[tokio::test]
+    async fn announcement_promotion_retains_event_on_save_rejection() {
+        let (result, purgatory, event) =
+            run_announcement_promotion(Ok(SaveEventStatus::Rejected(RejectedReason::Other)), None)
+                .await;
+
+        assert_eq!(result.announcements_released, 0);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(
+            purgatory
+                .find_announcement(&event.pubkey, "durability-test")
+                .map(|entry| entry.event.id),
+            Some(event.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn announcement_promotion_retains_event_on_save_error() {
+        let error = DatabaseError::other(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "injected save failure",
+        ));
+        let (result, purgatory, event) = run_announcement_promotion(Err(error), None).await;
+
+        assert_eq!(result.announcements_released, 0);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(
+            purgatory
+                .find_announcement(&event.pubkey, "durability-test")
+                .map(|entry| entry.event.id),
+            Some(event.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn announcement_promotion_removes_event_after_successful_save() {
+        let (result, purgatory, event) =
+            run_announcement_promotion(Ok(SaveEventStatus::Success), None).await;
+
+        assert_eq!(result.announcements_released, 1);
+        assert!(result.errors.is_empty());
+        assert!(purgatory
+            .find_announcement(&event.pubkey, "durability-test")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn announcement_promotion_removes_duplicate_and_replaced_events() {
+        for reason in [RejectedReason::Duplicate, RejectedReason::Replaced] {
+            let (result, purgatory, event) =
+                run_announcement_promotion(Ok(SaveEventStatus::Rejected(reason)), None).await;
+
+            assert_eq!(result.announcements_released, 1, "reason: {reason:?}");
+            assert!(result.errors.is_empty(), "reason: {reason:?}");
+            assert!(
+                purgatory
+                    .find_announcement(&event.pubkey, "durability-test")
+                    .is_none(),
+                "reason: {reason:?}"
+            );
+        }
+    }
+
+    struct CountingPromotionHooks {
+        announcements_saved: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PurgatoryPromotionHooks for CountingPromotionHooks {
+        async fn after_announcement_saved(&self, _event: &Event) {
+            self.announcements_saved.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_completes_announcement_post_save_hook_but_replaced_does_not() {
+        let duplicate_hooks = CountingPromotionHooks {
+            announcements_saved: AtomicUsize::new(0),
+        };
+        run_announcement_promotion(
+            Ok(SaveEventStatus::Rejected(RejectedReason::Duplicate)),
+            Some(&duplicate_hooks),
+        )
+        .await;
+        assert_eq!(
+            duplicate_hooks.announcements_saved.load(Ordering::SeqCst),
+            1
+        );
+
+        let replaced_hooks = CountingPromotionHooks {
+            announcements_saved: AtomicUsize::new(0),
+        };
+        run_announcement_promotion(
+            Ok(SaveEventStatus::Rejected(RejectedReason::Replaced)),
+            Some(&replaced_hooks),
+        )
+        .await;
+        assert_eq!(replaced_hooks.announcements_saved.load(Ordering::SeqCst), 0);
+    }
+
+    struct ReplaceAnnouncementBeforeSave {
+        purgatory: Purgatory,
+        replacement: Event,
+        identifier: String,
+        repo_path: std::path::PathBuf,
+        inserted: AtomicBool,
+    }
+
+    #[async_trait]
+    impl PurgatoryPromotionHooks for ReplaceAnnouncementBeforeSave {
+        async fn before_event_saved(&self, _event: &Event, context: PurgatorySaveContext) {
+            if context == PurgatorySaveContext::Announcement
+                && !self.inserted.swap(true, Ordering::SeqCst)
+            {
+                self.purgatory.add_announcement(
+                    self.replacement.clone(),
+                    self.identifier.clone(),
+                    self.replacement.pubkey,
+                    self.repo_path.clone(),
+                    HashSet::new(),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn announcement_promotion_retries_replacement_after_conditional_remove_loses() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let owner = keys.public_key();
+        let identifier = "replacement-race";
+        let old_event = EventBuilder::new(Kind::from(30617), "old")
+            .tags([Tag::custom("d", vec![identifier.to_string()])])
+            .finalize(&keys)
+            .unwrap();
+        let replacement = EventBuilder::new(Kind::from(30617), "replacement")
+            .tags([Tag::custom("d", vec![identifier.to_string()])])
+            .finalize(&keys)
+            .unwrap();
+        let repo_path = git_dir
+            .path()
+            .join(owner.to_bech32().unwrap())
+            .join(format!("{identifier}.git"));
+        let purgatory = Purgatory::new(git_dir.path());
+        purgatory.add_announcement(
+            old_event.clone(),
+            identifier.to_string(),
+            owner,
+            repo_path.clone(),
+            HashSet::new(),
+        );
+
+        let save_database = std::sync::Arc::new(SaveResultDatabase::with_results(vec![
+            Ok(SaveEventStatus::Success),
+            Ok(SaveEventStatus::Success),
+        ]));
+        let database: SharedDatabase = save_database.clone();
+        let hooks = ReplaceAnnouncementBeforeSave {
+            purgatory: purgatory.clone(),
+            replacement: replacement.clone(),
+            identifier: identifier.to_string(),
+            repo_path,
+            inserted: AtomicBool::new(false),
+        };
+
+        let result = promote_purgatory_announcement(
+            &owner,
+            identifier,
+            &database,
+            None,
+            &purgatory,
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(result.announcements_released, 1);
+        assert!(result.errors.is_empty());
+        assert!(purgatory.find_announcement(&owner, identifier).is_none());
+        assert_eq!(
+            save_database.saved_event_ids(),
+            vec![old_event.id, replacement.id]
+        );
+    }
 
     #[test]
     fn test_process_result_default() {

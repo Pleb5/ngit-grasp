@@ -1293,6 +1293,7 @@ dependencies = [
  "indexmap",
  "lazy_static",
  "nostr",
+ "nostr-database",
  "nostr-lmdb",
  "nostr-memory",
  "nostr-relay-builder",
