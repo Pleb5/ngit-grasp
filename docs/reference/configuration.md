@@ -47,8 +47,57 @@ NGIT_BIND_ADDRESS=127.0.0.1:3000
 **Notes:**
 
 - Use `127.0.0.1` for local development
-- Use `0.0.0.0` for production (behind reverse proxy)
+- Prefer a loopback or private address behind a production reverse proxy
+- Use `0.0.0.0` only when the listener must be directly reachable
 - Ensure firewall rules allow the port
+
+---
+
+#### `NGIT_TRUSTED_PROXY_CIDRS`
+
+**Description:** Comma-separated IPv4 or IPv6 networks whose forwarding
+headers may identify a WebSocket client
+
+**Type:** CIDR list
+
+**Default:** Empty
+
+**Required:** No
+
+**Examples:**
+
+```bash
+# Caddy or nginx connects over IPv4 loopback
+NGIT_TRUSTED_PROXY_CIDRS=127.0.0.1/32
+
+# Reverse proxy may connect over either loopback family
+NGIT_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
+
+# Two private proxy tiers
+NGIT_TRUSTED_PROXY_CIDRS=10.10.0.0/24,10.20.0.0/24
+```
+
+When the TCP peer is in one of these networks, ngit-grasp resolves the client
+from `X-Forwarded-For`, `Forwarded`, or `X-Real-IP`, in that order. Forwarding
+chains are walked from the TCP peer inward and stop at the first untrusted hop.
+This resolved IP is used for relay connection policy, per-IP connection
+metrics, abuse indicators, and WebSocket connection logs.
+
+Forwarding headers are always ignored for untrusted TCP peers. Malformed
+headers also fall back to the peer address rather than a less authoritative
+header. Invalid CIDRs stop startup.
+
+**Security requirements:**
+
+- Leave this empty for a directly exposed ngit-grasp listener.
+- Configure the reverse proxy to append or overwrite forwarding headers rather
+  than passing client-controlled values unchanged.
+- Bind ngit-grasp to loopback/private interfaces or firewall the backend so
+  untrusted clients cannot connect from an address included in this list.
+- Include every proxy hop that should be traversed. The first address outside
+  the trusted ranges is treated as the client.
+
+The corresponding NixOS option is `trustedProxyCidrs`.
 
 ---
 
@@ -78,7 +127,37 @@ NGIT_DOMAIN=localhost:7334  # Development only
 
 - Must be accessible from the internet for production
 - Include port if non-standard (e.g., `localhost:7334`)
-- Used in repository clone URLs: `https://{NGIT_DOMAIN}/{npub}/{repo}.git`
+- Combined with `NGIT_BASE_PATH` in repository clone and relay URLs
+
+---
+
+#### `NGIT_BASE_PATH`
+
+**Description:** Public URL path where this GRASP instance is mounted
+**Type:** String (normalized absolute URL path)
+**Default:** `/`
+**Required:** No
+
+**Examples:**
+
+```bash
+NGIT_BASE_PATH=/
+NGIT_BASE_PATH=/grasp
+NGIT_BASE_PATH=/services/git
+```
+
+When set to a non-root path, every service endpoint is scoped below it. For
+example, `NGIT_DOMAIN=example.org` with `NGIT_BASE_PATH=/grasp` exposes the
+Nostr relay at `wss://example.org/grasp`, Git repositories below
+`https://example.org/grasp/<npub>/<repo>.git`, and metrics at
+`https://example.org/grasp/metrics`. Requests outside the prefix are rejected.
+
+The value must start with `/`, must not end with `/` unless it is exactly `/`,
+and must not contain empty, `.` or `..` segments, a query, or a fragment.
+Path-mounted relays do not serve or advertise the root-domain `_@domain`
+NIP-05 identity. Their generated owner profile omits its `nip05` field.
+
+The corresponding NixOS option is `basePath`.
 
 ---
 
@@ -99,6 +178,20 @@ NGIT_RELAY_OWNER_NSEC=nsec1...
 
 **Used for:**
 
+- Deriving the `_@domain` NIP-05 identity served from `/.well-known/nostr.json`
+  when the relay itself is available at the domain root (`/`)
+- Signing a minimal kind-0 profile containing only the scheme-less public URL
+  as `name`, `nip05: "_@domain"`, and `bot: true`, plus a kind-10002 list
+  naming this relay as its sole read/write relay; a kind with a stored local
+  event keeps the stored version, and nothing is published to
+  `NGIT_USER_INDEX_RELAYS` before at least one of them has been checked for
+  the kind (and never when `NGIT_PRIVATE_MODE` is enabled)
+- Trusted admission of valid events authored by this identity for kinds
+  without a dedicated admission policy, such as `ngit-ci` coordinator and
+  result events that do not reference a repository. Owner-signed NIP-34
+  repository events pass the normal admission policies, NIP-09/NIP-62
+  tombstones still apply, and because the event blacklist cannot block this
+  key, rotating it is the only remediation if it is compromised
 - Deriving the operator pubkey in the NIP-11 relay information document
 - NIP-42 authentication when synchronizing from other relays
 
@@ -286,9 +379,78 @@ NGIT_DATABASE_BACKEND=memory
 
 ---
 
+#### `NGIT_STARTUP_INTEGRITY_IDENTIFIERS`
+
+**Description:** Comma-separated repository identifiers to check during the
+automatic startup storage- and authorization-integrity passes
+
+**Type:** String list
+
+**Default:** Empty, meaning every installed identifier family
+
+**Required:** No
+
+```bash
+# Staged validation of two families
+NGIT_STARTUP_INTEGRITY_IDENTIFIERS=repo-one,repo-two
+```
+
+Use a non-empty value only to validate a release candidate on selected
+families while the relay remains online. Remove the setting for the full
+security sweep: scoped startup logs establish integrity only for the named
+identifiers. Invalid or duplicate identifiers stop startup. The corresponding
+NixOS option is `startupIntegrityIdentifiers`.
+
+---
+
 ### Proactive Sync Configuration (GRASP-02)
 
 These options configure the proactive sync feature that synchronizes events from other relays.
+
+#### `NGIT_SYNC_PLUS_ENABLED`
+
+**Description:** Enable GRASP-03 Sync+ mailbox discovery on top of proactive GRASP-02 sync
+**Type:** Boolean
+**Default:** `true`
+**Required:** No
+
+```bash
+# Opt out of mailbox discovery while retaining ordinary proactive sync
+NGIT_SYNC_PLUS_ENABLED=false
+```
+
+The corresponding NixOS option is `syncPlusEnabled`. The setting is effective
+only while the relay service's proactive sync manager is running. When false,
+the relay retains GRASP-02 sync but does not discover NIP-65 inboxes and omits
+`GRASP-03` from its NIP-11 `supported_grasps` list.
+
+---
+
+#### `NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT`
+
+**Description:** Soft limit on recursive query-frontier members below each event which directly tags a repository root
+**Type:** Positive integer
+**Default:** `500`
+**Required:** No
+
+```bash
+# Exercise branch saturation in a fresh archive or test environment
+NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT=3
+```
+
+Direct repository-root events and events which independently tag a root do not
+consume this allowance. Once the deterministic breadth-first frontier contains
+the configured number of descendants for a branch, none of that branch's
+members are used in further child queries. Already active requests can still
+store more than the configured number, which is why this is a soft limit; those
+extra events do not extend the branch. Startup and historic reconciliation
+derive the same frontier from locally stored events, so a saturated branch does
+not receive a fresh budget. Source relays retain independent connections and
+sync progress; there is no cross-relay counter or coordinator.
+
+The corresponding NixOS option is `syncRecursiveDescendantLimit`.
+
+---
 
 #### `NGIT_SYNC_BOOTSTRAP_RELAY_URL`
 
@@ -320,6 +482,55 @@ NGIT_SYNC_BOOTSTRAP_RELAY_URL=ws://127.0.0.1:8081
 - The bootstrap relay is operator-configured and therefore exempt from the
   outbound target policy (see `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS`), so a
   local bootstrap relay keeps working even with the policy enforced
+
+---
+
+#### `NGIT_USER_INDEX_RELAYS`
+
+**Description:** Comma-separated relay URLs receiving the relay-owner kind 0/10002 identity events and used to discover eligible accepted repository participants' NIP-65 relay lists
+**Type:** String list (comma-separated WebSocket URLs)
+**Default:** `wss://purplepag.es,wss://index.hzrd149.com,wss://indexer.coracle.social`
+**Required:** No
+
+```bash
+NGIT_USER_INDEX_RELAYS=wss://purplepag.es,wss://index.example.com
+```
+
+The corresponding NixOS option is `userIndexRelays`, expressed as a list of
+strings. Empty comma-separated entries and surrounding whitespace are ignored.
+On startup, ngit-grasp publishes the owner's kind-0 and kind-10002 identity
+events to the valid configured user-index relays, gap-filling only: no
+identity event — locally stored or freshly generated — is published before
+at least one user-index relay has been successfully checked for that kind,
+and every send is preceded by a per-relay re-check. An identity found on an
+index relay (for example after a local database wipe) is adopted locally and
+never overwritten, so events reach only index relays that individually
+confirm they hold no identity of that kind. For a kind with no local copy,
+nothing is even seeded until a reachable user-index relay confirms it holds
+none. Transient failures are retried with a capped backoff; terminal
+protocol rejections are logged without retrying. Neither remote outages nor
+local rejections block relay startup. With no user-index relays configured —
+or when `NGIT_PRIVATE_MODE` is enabled — missing identity events are seeded
+locally right away and published nowhere.
+
+---
+
+#### `NGIT_SYNC_PLUS_FALLBACK_RELAYS`
+
+**Description:** Bounded inbox fallback relays for eligible Sync+ authors whose NIP-65 list was not found
+**Type:** String list (comma-separated WebSocket URLs)
+**Default:** `wss://relay.ditto.pub,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net`
+**Required:** No
+
+```bash
+NGIT_SYNC_PLUS_FALLBACK_RELAYS=wss://relay.ditto.pub,wss://nos.lol
+```
+
+The corresponding NixOS option is `syncPlusFallbackRelays`. Fallback coverage
+starts only after a successful user-index query returns no accepted kind
+`10002` for an eligible author. A subsequently discovered relay list replaces
+the fallback in desired coverage without eagerly closing shared subscriptions.
+Set the list empty to disable this recovery while retaining ordinary Sync+.
 
 ---
 
@@ -824,7 +1035,7 @@ NGIT_ARCHIVE_READ_ONLY=true  # Default
 
 ### GRASP-06 Contributor PR Submission
 
-These options control the optional `/prs/<npub>/<identifier>.git` contributor pull-request submission endpoint per the [GRASP-06 specification](https://github.com/DanConwayDev/grasp/blob/main/06.md).
+These options control the optional `/prs/<npub>/<identifier>.git` contributor pull-request submission endpoint per the [GRASP-06 specification](https://github.com/DanConwayDev/grasp/blob/main/06.md). The route is below `NGIT_BASE_PATH` when a non-root mount is configured.
 
 #### `NGIT_GRASP06_ENABLE`
 
@@ -864,6 +1075,62 @@ The `/prs/` endpoint is intentionally unauthenticated — there is no NIP-98 aut
 - Periodic cleanup of orphan repositories with zero refs
 
 Operators should review the design tradeoffs in [`docs/explanation/grasp-06-contributor-pr-submission.md`](../explanation/grasp-06-contributor-pr-submission.md) before enabling.
+
+---
+
+### GRASP-08 Private Service
+
+#### `NGIT_PRIVATE_MODE`
+
+**Description:** Enable authenticated, read-restricted GRASP-08 service mode
+**Type:** Boolean
+**Default:** `false`
+**Required:** No
+
+When enabled, the relay requires successful NIP-42 authentication by a
+whitelisted member before accepting or serving any Nostr events. Standard Git
+repository root, `info/refs`, `git-upload-pack`, and `git-receive-pack`
+requests require the GRASP-08 repository-scoped NIP-98 credential. The
+relay-owner identity events (kind 0/10002) are still seeded and served
+locally but are never published to `NGIT_USER_INDEX_RELAYS`, so a private
+relay does not advertise its existence.
+
+```bash
+NGIT_PRIVATE_MODE=true
+```
+
+Private mode cannot be combined with `NGIT_GRASP06_ENABLE=true`, because the
+GRASP-06 contributor endpoint is intentionally unauthenticated.
+
+#### `NGIT_PRIVATE_MEMBERS`
+
+**Description:** Permanently configured members of the service-wide private-service whitelist
+**Type:** Comma-separated npubs
+**Default:** Empty
+**Required:** Yes when `NGIT_PRIVATE_MODE=true`
+
+```bash
+NGIT_PRIVATE_MEMBERS=npub1alice...,npub1bob...
+```
+
+The effective GRASP-08 whitelist is the union of these configured members and
+the NIP-11 owner pubkeys of relays referenced by accepted repository
+announcements. Relay owners are learned by the NIP-11 request already made for
+sync limits; this does not open another connection or subscription. A relay
+listed only by an unpromoted purgatory announcement cannot grant access.
+
+#### `NGIT_PRIVATE_PUBLIC_ORIGIN`
+
+Optional canonical external HTTP origin for private Git authentication, such
+as `https://private.example`. Configure it when TLS terminates at a reverse
+proxy or when a non-loopback deployment intentionally uses plain HTTP. The
+value must not include a path, query, or fragment. If omitted, the service
+retains the legacy inference of HTTP for loopback domains and HTTPS otherwise.
+
+Whitespace and empty comma-separated elements are ignored. Every non-empty
+entry must be a valid npub. Invalid entries fail startup rather than being
+silently skipped because this setting controls access, not repository
+curation. Changing the environment setting requires a service restart.
 
 ---
 
@@ -1343,13 +1610,29 @@ NGIT_MAX_CONNECTIONS=100
 - When limit is reached, new connections are rejected
 - Existing connections continue to work normally
 
-**Related Limits:**
+#### Embedded relay resource limits
 
-Per-connection limits (built-in to relay-builder, not configurable):
-- Max subscriptions per connection: 500
-- Max events per minute per connection: 60
-- Max subscription ID length: 250 characters
-- Max results per filter: 500
+rust-nostr 0.45 introduced or tightened several local-relay defaults. ngit-grasp
+sets every effective value explicitly in code, but exposes only limits that a
+peer can discover and use to adapt sync, plus the Git-specific event-size
+policy.
+
+| Environment variable | Default | Meaning |
+| --- | ---: | --- |
+| `NGIT_RELAY_MAX_SUBSCRIPTIONS` | `500` | Active REQ subscriptions per WebSocket connection |
+| `NGIT_RELAY_FILTER_LIMIT` | `500` | Explicit and omitted-limit results per filter |
+| `NGIT_RELAY_MAX_EVENT_SIZE_BYTES` | `196608` | Serialized event bytes (192 KiB) |
+
+Every value must be greater than zero. The event limit must not exceed the
+fixed 5 MiB WebSocket message bound. Its default is three times rust-nostr's
+64 KiB default because production history contains a valid NIP-34 patch event
+of about 149 KiB; the bound retains approximately 29% headroom.
+
+The NIP-11 document advertises `NGIT_RELAY_MAX_SUBSCRIPTIONS` as
+`max_subscriptions`, and `NGIT_RELAY_FILTER_LIMIT` as both `max_limit` and
+`default_limit`. ngit-grasp peers already consume these fields for their
+per-connection subscription ledger and adaptive pagination. Event size has no
+equivalent standard NIP-11 field, so it remains documented configuration only.
 
 ---
 
@@ -1357,7 +1640,7 @@ Per-connection limits (built-in to relay-builder, not configurable):
 
 #### `NGIT_LOG_LEVEL`
 
-**Description:** Logging level and filters for application logging  
+**Description:** Application logging level or explicit tracing filter expression
 **Type:** String (log level or filter expression)  
 **Default:** `info`  
 **Required:** No
@@ -1366,11 +1649,11 @@ Per-connection limits (built-in to relay-builder, not configurable):
 
 ```bash
 # Simple levels
-NGIT_LOG_LEVEL=error    # Errors only
-NGIT_LOG_LEVEL=warn     # Warnings and errors
-NGIT_LOG_LEVEL=info     # Info, warnings, errors (default)
-NGIT_LOG_LEVEL=debug    # Debug and above
-NGIT_LOG_LEVEL=trace    # Everything (very verbose)
+NGIT_LOG_LEVEL=error    # ngit-grasp errors; dependency warnings and errors
+NGIT_LOG_LEVEL=warn     # ngit-grasp warnings and errors; dependency warnings and errors
+NGIT_LOG_LEVEL=info     # ngit-grasp info and above; dependency warnings and errors (default)
+NGIT_LOG_LEVEL=debug    # ngit-grasp debug and above; dependency warnings and errors
+NGIT_LOG_LEVEL=trace    # ngit-grasp trace and above; dependency warnings and errors
 
 # Module-specific filtering
 NGIT_LOG_LEVEL=ngit_grasp=debug,actix_web=info
@@ -1378,6 +1661,11 @@ NGIT_LOG_LEVEL=ngit_grasp=debug,actix_web=info
 # Complex filters
 NGIT_LOG_LEVEL=debug,hyper=info,tokio=warn
 ```
+
+Bare levels are expanded to `warn,ngit_grasp=<level>` so application
+diagnostics do not also enable verbose internals from every dependency.
+Expressions containing target directives or commas are passed through
+unchanged, leaving dependency verbosity under explicit operator control.
 
 **Log levels (most to least verbose):**
 
@@ -1402,6 +1690,7 @@ NGIT_LOG_LEVEL=info
 **Notes:**
 
 - Uses Rust's `tracing` crate filter syntax
+- Bare levels apply to ngit-grasp while dependencies remain at `warn`
 - Supports module-level filtering (e.g., `ngit_grasp=debug,hyper=info`)
 - `trace` level can significantly impact performance
 - For production, `info` or `warn` is recommended
@@ -1498,13 +1787,16 @@ NGIT_RELAY_NAME="GitNostr Public Relay"
 NGIT_RELAY_DESCRIPTION="Public GRASP relay for open source projects"
 NGIT_GIT_DATA_PATH=/var/lib/ngit-grasp/git
 NGIT_RELAY_DATA_PATH=/var/lib/ngit-grasp/relay
-NGIT_BIND_ADDRESS=0.0.0.0:7334
+NGIT_BIND_ADDRESS=127.0.0.1:7334
+NGIT_TRUSTED_PROXY_CIDRS=127.0.0.1/32
 RUST_LOG=info,ngit_grasp=debug
 ```
 
 **Additional production considerations:**
 
 - Use reverse proxy (nginx, Caddy) for HTTPS
+- Keep the backend private and set `NGIT_TRUSTED_PROXY_CIDRS` to the actual
+  proxy source networks if client-IP accounting is required
 - Set up log rotation
 - Configure monitoring
 - Implement backup strategy

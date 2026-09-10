@@ -17,14 +17,31 @@ ngit-grasp employs multiple layers of defense:
 
 ### Per-Connection Rate Limits
 
-**Source:** Built-in to rust-nostr relay-builder
+**Source:** Enforced by rust-nostr relay-builder and explicitly selected by
+ngit-grasp. Discoverable sync limits and the Git-specific event bound are
+operator configurable; other dependency hardening is pinned in the builder.
 
 - **Subscription limit:** Max 500 concurrent subscriptions per connection
 - **Event publishing limit:** Max 60 events per minute per connection
 - **Subscription ID length:** Max 250 characters
 - **Filter limit:** Max 500 results per query (default)
+- **Event size:** Max 192 KiB by default, raised from rust-nostr's 64 KiB
+  default because valid NIP-34 patch events in production reach about 149 KiB
 
 These limits prevent individual connections from overwhelming the relay.
+The relay advertises the standard `max_subscriptions`, `max_limit`,
+`default_limit`, `max_message_length`, and `max_subid_length` NIP-11 fields.
+rust-nostr 0.45 also enforces fixed ngit-grasp-selected defaults of 1,200 queries,
+30 authentication events, and 6,000 WebSocket messages per minute; 20 filters
+per REQ; 5 MiB subscription state (raised from rust-nostr's 1 MiB default so
+repository-scale persistent live filters remain admitted); 10 active
+negentropy sessions and 50,000 negentropy items per connection; a 5 MiB
+WebSocket message; and a 10-second handshake deadline. NIP-11 has no standard
+fields for most of those controls.
+The query allowance is a temporary 10× override of rust-nostr's newly added
+120/minute default because NIP-77 currently charges each SDK-managed `NEG-MSG`
+continuation separately; it must be reviewed when upstream revises that
+accounting.
 
 ### Per-IP Connection Monitoring
 
@@ -89,7 +106,7 @@ These limits prevent individual connections from overwhelming the relay.
 - Tracks relays with persistent infrastructure issues (DNS, TLS, protocol errors)
 - Separate from normal connection failures
 - 12-hour expiration (configurable)
-- Reduces retry frequency for broken relays
+- Suppresses connection attempts until the entry expires
 
 **Rate Limit Detection:**
 - Detects when remote relay rate limits us
@@ -120,7 +137,8 @@ outbound sink:
   dial, including reconnects, plus a registration-time gate so forbidden
   targets never enter the reconnect lifecycle.
 - **Git fetches** (`RealSyncContext::fetch_oids`): checked immediately before
-  spawning `git fetch`.
+  spawning the pass's git subprocesses (`git ls-remote` and `git fetch`),
+  with the vetted DNS answers pinned onto each of them.
 
 The policy enforces:
 
@@ -185,9 +203,17 @@ tests and closed development networks. Production relays must leave it unset.
 
 ### Per-IP Rate Limiting
 
-Per-IP connection and event rate limiting were considered but deferred until abuse is detected in production. The current protections (per-connection limits, total connection limit, content filtering) are sufficient for the git relay use case.
+Per-IP connection and event rate limiting remain a separate design concern.
+When `NGIT_MAX_CONNECTIONS` is unset, ngit-grasp deliberately has no
+application-level total connection cap and delegates resource protection to OS
+and infrastructure limits. Operators can set an explicit total cap, but that
+does not provide fairness between clients.
 
-**Decision rationale:** The primary DoS vector is connection exhaustion, which is addressed by the total connection limit (`NGIT_MAX_CONNECTIONS`). Per-IP enforcement would require custom middleware in rust-nostr relay-builder (which currently tracks limits per WebSocket connection, not per IP). If abuse is detected via the per-IP monitoring metrics, enforcement should be implemented as a PR to rust-nostr/relay-builder to benefit the entire Nostr ecosystem.
+**Design constraint:** Per-IP enforcement requires trustworthy client identity
+through the reverse proxy plus aggregation across rust-nostr WebSocket
+sessions. Forwarded-IP headers must only be accepted from configured trusted
+proxies; otherwise clients could spoof addresses and evade or weaponise the
+limit.
 
 **Related:** Git endpoint throttling (issue ff38) is a separate concern with different requirements.
 
@@ -199,7 +225,7 @@ Per-IP connection and event rate limiting were considered but deferred until abu
 | Max subscriptions (500) | ✅ Active | Yes | No (relay-builder default) |
 | Event rate limit (60/min) | ✅ Active | Yes | No (relay-builder default) |
 | **Total Connection Limit** |
-| Max connections (500) | ✅ Active | Yes | Yes (`NGIT_MAX_CONNECTIONS`) |
+| Max connections (unlimited by default) | Optional | When configured | Yes (`NGIT_MAX_CONNECTIONS`) |
 | **Per-IP Monitoring** |
 | Connection tracking | ✅ Active | No (monitor only) | Threshold only |
 | **Content Filtering** |

@@ -31,11 +31,22 @@ mod common;
 
 // Include sync test submodules (located in tests/sync/)
 mod sync {
+    pub mod adaptive_pagination;
     pub mod catchup;
+    pub mod descendant_sync;
     pub mod discovery;
+    pub mod historic_recovery;
     pub mod historic_sync;
     pub mod live_sync;
     pub mod maintainer_reprocessing;
     pub mod metrics;
+    pub mod naughty_list_scheduling;
+    pub mod neg_concurrency;
+    pub mod outbound_auth;
+    pub mod proactive_sync_plus;
+    pub mod purgatory_fetch;
+    pub mod reconnect_backoff;
+    pub mod req_concurrency;
+    pub mod stale_connect_result;
     pub mod tag_variations;
 }

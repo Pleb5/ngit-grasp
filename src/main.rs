@@ -1,10 +1,18 @@
+use std::io::IsTerminal;
+
 use anyhow::Result;
 use clap::Parser;
 use tokio::signal;
 use tracing::info;
-use tracing_subscriber::{EnvFilter, FmtSubscriber};
+use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, EnvFilter, Layer};
 
-use ngit_grasp::{cleanup_empty_repos, config::Config, nostr, server::RelayServer};
+use ngit_grasp::{
+    cleanup_empty_repos,
+    config::Config,
+    logging::{effective_log_filter, SuppressRoutineDisconnects},
+    nostr,
+    server::RelayServer,
+};
 
 /// Top-level CLI dispatcher.
 ///
@@ -28,6 +36,9 @@ enum Cli {
     ///
     /// This is an operator/admin maintenance command and is idempotent.
     HoldingEject(nostr::lifecycle::HoldingEjectArgs),
+
+    /// Queue storage- and event-authorization integrity checks in the running relay.
+    IntegrityCheck(ngit_grasp::git::integrity::IntegrityCheckArgs),
 }
 
 #[tokio::main]
@@ -39,7 +50,13 @@ async fn main() -> Result<()> {
     // If not, prepend the implicit "serve" subcommand so that clap routes to Cli::Serve
     // and all relay flags are parsed normally (preserving backward compatibility).
     let mut args: Vec<String> = std::env::args().collect();
-    let known_subcommands = ["serve", "cleanup-empty-repos", "holding-eject", "help"];
+    let known_subcommands = [
+        "serve",
+        "cleanup-empty-repos",
+        "holding-eject",
+        "integrity-check",
+        "help",
+    ];
     let has_subcommand = args.get(1).is_some_and(|a| {
         known_subcommands.contains(&a.as_str())
             || matches!(a.as_str(), "-h" | "--help" | "-V" | "--version")
@@ -51,6 +68,20 @@ async fn main() -> Result<()> {
     match Cli::parse_from(args) {
         Cli::CleanupEmptyRepos(cleanup_args) => cleanup_empty_repos::run(&cleanup_args).await,
         Cli::HoldingEject(eject_args) => nostr::lifecycle::run_holding_eject(eject_args).await,
+        Cli::IntegrityCheck(integrity_args) => {
+            let path = ngit_grasp::git::integrity::enqueue_manual_check(&integrity_args)?;
+            println!(
+                "Queued {} for identifier '{}' at {}",
+                if integrity_args.repair {
+                    "storage and authorization-integrity check and repair"
+                } else {
+                    "storage and authorization-integrity check"
+                },
+                integrity_args.identifier,
+                path.display()
+            );
+            Ok(())
+        }
         Cli::Serve(config) => {
             let mut config = *config;
             config.relay_owner_nsec = Some(Config::load_relay_owner_key()?);
@@ -65,13 +96,22 @@ async fn main() -> Result<()> {
 /// this function only owns concerns specific to the standalone binary:
 /// the global tracing subscriber and signal handling.
 async fn run_relay(config: Config) -> Result<()> {
-    // Initialize tracing with configured log level
-    let subscriber = FmtSubscriber::builder()
-        .with_env_filter(EnvFilter::new(&config.log_level))
-        .finish();
+    let effective_filter = effective_log_filter(&config.log_level);
+    let filter = EnvFilter::new(&effective_filter).and(SuppressRoutineDisconnects);
+    // Only colorize when stdout is a terminal: ANSI escape codes in redirected
+    // logs corrupt journald/file output and break log-scraping consumers.
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(std::io::stdout().is_terminal())
+            .with_filter(filter),
+    );
     tracing::subscriber::set_global_default(subscriber)?;
 
-    info!("Starting ngit-grasp with log level: {}", config.log_level);
+    info!(
+        configured_log_level = %config.log_level,
+        effective_log_filter = %effective_filter,
+        "Starting ngit-grasp"
+    );
 
     let server = RelayServer::start(config).await?;
 

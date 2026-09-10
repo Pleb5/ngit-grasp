@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use nostr::nips::nip19::ToBech32;
@@ -23,22 +24,61 @@ use crate::nostr::lifecycle::{
     DeletionContext, DeletionRuntime, DeletionService, HoldingStore, ReplaceableHistoryStore,
     RepositoryLifecycle, Tombstones,
 };
-use crate::nostr::persistence::{EventPersistence, SaveContext};
+use crate::nostr::persistence::{AcceptedEventSaveOutcome, EventPersistence, SaveContext};
 use crate::nostr::policy::{
     accepted_purgatory, duplicate, reject_error, reject_invalid, reject_restricted,
-    AnnouncementPolicy, AnnouncementResult, PolicyContext, PrEventPolicy, ReferenceResult,
-    RelatedEventPolicy, StatePolicy, StateResult,
+    AnnouncementPolicy, AnnouncementResult, IdentityAdmission, PolicyContext, PrEventPolicy,
+    ReferenceResult, RelatedEventPolicy, SharedProactiveParticipantAuthorIndex, StatePolicy,
+    StateResult,
 };
 use crate::nostr::SharedDatabase;
+use crate::private::PrivateAccess;
 use crate::purgatory::promotion_hooks::NostrPurgatoryPromotionHooks;
 use crate::sync::rejected_index::RejectedEventsIndex;
+
+/// Connection-wide frame allowance layered above the operation-specific
+/// write, query, and authentication quotas.
+///
+/// rust-nostr's 300/minute default closed production browser clients during
+/// ordinary bursty subscription churn. One hundred frames per second preserves a
+/// bounded catch-all for malformed/non-operation traffic while leaving the
+/// tighter operation quotas in charge of valid protocol work.
+const CLIENT_MESSAGES_PER_MINUTE: u32 = 6_000;
+
+/// Temporary compatibility override for rust-nostr 0.45's newly introduced
+/// 120-query-per-minute default.
+///
+/// A finite per-connection bound remains useful as one DoS layer, but 120 is
+/// too restrictive for legitimate sync and NIP-77 currently charges every
+/// SDK-managed `NEG-MSG` continuation against the same allowance. Re-evaluate
+/// this 10× value after upstream separates or otherwise revises that accounting.
+const CLIENT_QUERIES_PER_MINUTE: u32 = 1_200;
+
+/// Cumulative serialized REQ state retained for one client connection.
+///
+/// Repository sync legitimately keeps multiple byte-budgeted live filters
+/// open at once. Production's 34-filter coverage reached about 1.2 MiB and
+/// was partially rejected by rust-nostr's 1 MiB default. Five MiB remains a
+/// finite per-connection allocation boundary while matching the largest
+/// individual WebSocket message we already admit and leaving roughly 4x room
+/// above the observed working set.
+const MAX_SUBSCRIPTION_STATE_BYTES: usize = 5 * 1024 * 1024;
 
 /// NIP-34 Write Policy — admission and routing for GRASP-01 events
 ///
 /// Acts as the top-level admission gate and router.  Each incoming event is:
-/// 1. Checked against the event blacklist.
-/// 2. Passed through the deletion gate (`DeletionService::gate`).
-/// 3. Dispatched to the appropriate sub-policy:
+/// 1. Checked against the event blacklist (skipped for the trusted
+///    relay-owner key).
+/// 2. Passed through the deletion gate (`DeletionService::gate`), which
+///    applies to every author — including the relay owner — so replaying a
+///    retracted event cannot undo its NIP-09/NIP-62 tombstone.
+/// 3. Dispatched to the appropriate sub-policy. Relay-owner trust is scoped:
+///    owner-signed events of kinds with a dedicated sub-policy below (NIP-34
+///    repository kinds, deletion/vanish requests) take the same validation
+///    paths as any other author, while the relay's own kind 0/10002 identity
+///    and owner-signed kinds with no dedicated policy (e.g. `ngit-ci`
+///    coordinator advertisements) are accepted instead of falling through to
+///    the generic related-event rejection.
 ///    - `AnnouncementPolicy` — repository announcement validation
 ///    - `StatePolicy`        — state event validation + ref alignment
 ///    - `PrEventPolicy`      — PR / PR-Update validation
@@ -51,10 +91,12 @@ use crate::sync::rejected_index::RejectedEventsIndex;
 #[derive(Clone)]
 pub struct Nip34WritePolicy {
     ctx: PolicyContext,
+    relay_owner_pubkey: Option<PublicKey>,
     announcement_policy: AnnouncementPolicy,
     state_policy: StatePolicy,
     pr_event_policy: PrEventPolicy,
     related_event_policy: RelatedEventPolicy,
+    proactive_participant_authors: SharedProactiveParticipantAuthorIndex,
     deletion: DeletionService,
     rejected_events_index: Arc<RwLock<Option<Arc<RejectedEventsIndex>>>>,
 }
@@ -81,9 +123,10 @@ impl Nip34WritePolicy {
         purgatory: std::sync::Arc<crate::purgatory::Purgatory>,
         config: crate::config::Config,
         repo_init_locks: crate::grasp06::receive::RepoInitLocks,
+        private_access: Option<PrivateAccess>,
     ) -> Self {
         let git_data_path = git_data_path.into();
-        let domain = config.domain.clone();
+        let domain = config.service_address();
         let deletion_ctx = DeletionContext::new(
             domain.clone(),
             database.clone(),
@@ -100,13 +143,40 @@ impl Nip34WritePolicy {
         let ctx = PolicyContext::new(domain, database, git_data_path, purgatory, config.clone());
         let deletion = DeletionService::new(deletion_ctx);
         Self {
-            announcement_policy: AnnouncementPolicy::new(ctx.clone(), config.clone()),
+            // RelayServer validates and always supplies this key. Keeping it
+            // optional here preserves library/test callers that construct a
+            // standalone policy without running the server configuration
+            // loader first.
+            relay_owner_pubkey: config.relay_owner_keys().ok().map(|keys| keys.public_key()),
+            announcement_policy: AnnouncementPolicy::new(
+                ctx.clone(),
+                config.clone(),
+                private_access,
+            ),
             state_policy: StatePolicy::new(ctx.clone()),
             pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks, deletion.clone()),
             related_event_policy: RelatedEventPolicy::new(ctx.clone()),
             deletion,
+            proactive_participant_authors:
+                crate::nostr::policy::ProactiveParticipantAuthorIndex::shared(),
             rejected_events_index: Arc::new(RwLock::new(None)),
             ctx,
+        }
+    }
+
+    pub fn proactive_participant_authors(&self) -> SharedProactiveParticipantAuthorIndex {
+        self.proactive_participant_authors.clone()
+    }
+
+    async fn handle_proactive_identity(&self, event: &Event) -> WritePolicyResult {
+        match self.proactive_participant_authors.admit(event).await {
+            IdentityAdmission::Accept => WritePolicyResult::Accept,
+            IdentityAdmission::IrrelevantAuthor => reject_restricted(
+                "Kind 0/10002 author must participate in an accepted repository thread",
+            ),
+            IdentityAdmission::NotIdentity => {
+                reject_invalid("Proactive identity policy received a non-identity event")
+            }
         }
     }
 
@@ -188,7 +258,7 @@ impl Nip34WritePolicy {
         &self,
         event: &Event,
         context: SaveContext,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<AcceptedEventSaveOutcome> {
         self.event_persistence()
             .save_accepted_event(event, context)
             .await
@@ -371,8 +441,26 @@ impl Nip34WritePolicy {
                         );
                         // Don't create bare repository for external announcements
 
+                        // Persist the announcement before re-evaluating state:
+                        // membership is computed from the database and this may
+                        // be an invited maintainer's acceptance. The relay
+                        // builder's later save is an idempotent duplicate.
+                        if let Err(e) = self.ctx.database.save_event(event).await {
+                            tracing::warn!(
+                                event_id = %event_id_str,
+                                error = %e,
+                                "Failed to pre-save maintainer announcement before reconciliation"
+                            );
+                        }
+
                         // Check purgatory for state events that might now be authorized
                         self.check_purgatory_state_events_for_identifier(&announcement.identifier)
+                            .await;
+
+                        // An acceptance can make already-stored state events
+                        // authoritative for additional owner repositories, so
+                        // reapply stored states with the updated member set.
+                        self.reconcile_stored_state_events_for_identifier(&announcement.identifier)
                             .await;
 
                         WritePolicyResult::Accept
@@ -399,10 +487,10 @@ impl Nip34WritePolicy {
                 }
             }
             AnnouncementResult::Reject(reason) => {
-                tracing::warn!(
-                    "Rejected repository announcement {}: {}",
-                    event_id_str,
-                    reason
+                tracing::debug!(
+                    event_id = %event_id_str,
+                    reason = %reason,
+                    "Rejected repository announcement"
                 );
                 reject_invalid(reason)
             }
@@ -422,7 +510,7 @@ impl Nip34WritePolicy {
                 // Process state alignment asynchronously
                 match self
                     .state_policy
-                    .process_state_event(event, is_synced, Some(&promotion_hooks))
+                    .process_state_event(event, is_synced, false, Some(&promotion_hooks))
                     .await
                 {
                     Ok(policy_result) => {
@@ -645,7 +733,7 @@ impl Nip34WritePolicy {
             // Re-evaluate authorization with the new announcement
             match self
                 .state_policy
-                .process_state_event(&entry.event, false, Some(&promotion_hooks))
+                .process_state_event(&entry.event, false, false, Some(&promotion_hooks))
                 .await
             {
                 Ok(WritePolicyResult::Accept) => {
@@ -695,10 +783,9 @@ impl Nip34WritePolicy {
     /// chain apply its preferred state before considering older candidates,
     /// without requiring an invitee-authored state event or push.
     async fn reconcile_stored_state_events_for_identifier(&self, identifier: &str) {
-        let filter = Filter::new().kind(Kind::RepoState).custom_tag(
-            SingleLetterTag::lowercase(Alphabet::D),
-            identifier.to_string(),
-        );
+        let filter = Filter::new()
+            .kind(Kind::RepoState)
+            .custom_tag(SingleLetterTag::LOWERCASE_D, identifier.to_string());
         let mut states: Vec<Event> = match self.ctx.database.query(filter).await {
             Ok(events) => events.into_iter().collect(),
             Err(error) => {
@@ -722,7 +809,7 @@ impl Nip34WritePolicy {
             let promotion_hooks = NostrPurgatoryPromotionHooks::recovery_only(self);
             if let Err(error) = self
                 .state_policy
-                .process_state_event(&state, true, Some(&promotion_hooks))
+                .process_state_event(&state, true, true, Some(&promotion_hooks))
                 .await
             {
                 tracing::warn!(
@@ -807,15 +894,29 @@ impl WritePolicy for Nip34WritePolicy {
                 return reject_error("server is shutting down");
             };
 
-            // Check event blacklist FIRST - it overrides everything
-            if let Some(reason) = self.check_event_blacklist(event) {
-                tracing::debug!(
-                    event_id = %event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex()),
-                    author = %event.pubkey.to_hex(),
-                    reason = %reason,
-                    "Rejected event from blacklisted author"
-                );
-                return WritePolicyResult::reject(MachineReadablePrefix::Blocked, reason);
+            // The operator may reuse this service identity with trusted
+            // automation such as ngit-ci, so owner-signed events skip the
+            // blacklist — if the key is ever compromised, rotating it is the
+            // only remediation. They do NOT skip the deletion gate (signed
+            // events are public, so replaying a retracted CI status event
+            // must not undo its NIP-09/NIP-62 tombstone) and they do NOT
+            // skip the dedicated admission policies in the dispatch below:
+            // owner-signed NIP-34 repository events are validated, aligned,
+            // and routed through purgatory exactly like anyone else's.
+            let is_relay_owner = self.relay_owner_pubkey == Some(event.pubkey);
+
+            // For all non-owner authors, the event blacklist overrides every
+            // repository and event-kind policy below.
+            if !is_relay_owner {
+                if let Some(reason) = self.check_event_blacklist(event) {
+                    tracing::debug!(
+                        event_id = %event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex()),
+                        author = %event.pubkey.to_hex(),
+                        reason = %reason,
+                        "Rejected event from blacklisted author"
+                    );
+                    return WritePolicyResult::reject(MachineReadablePrefix::Blocked, reason);
+                }
             }
 
             // Deletion / vanish gate.
@@ -837,6 +938,20 @@ impl WritePolicy for Nip34WritePolicy {
             let is_synced = addr.ip().is_loopback() && addr.port() == 0;
 
             let result = match event.kind {
+                // The relay's own identity events are always welcome: the
+                // startup seeding path stores them directly, and the
+                // operator may customize them through an ordinary client.
+                // Everyone else's kind 0/10002 goes through the
+                // proactive-identity policy.
+                Kind::Metadata | Kind::RelayList if is_relay_owner => {
+                    tracing::debug!(
+                        event_id = %event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex()),
+                        kind = event.kind.as_u16(),
+                        "Accepted relay-owner identity event"
+                    );
+                    WritePolicyResult::Accept
+                }
+                Kind::Metadata | Kind::RelayList => self.handle_proactive_identity(event).await,
                 Kind::GitRepoAnnouncement => self.handle_announcement(event).await,
                 Kind::RepoState => self.handle_state(event, is_synced).await,
                 Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
@@ -854,6 +969,22 @@ impl WritePolicy for Nip34WritePolicy {
                 }
                 Kind::EventDeletion => self.deletion.handle_nip09(event).await,
                 Kind::RequestToVanish => self.deletion.handle_vanish(event).await,
+                // Owner trust is scoped to kinds with no dedicated policy
+                // above: valid owner-signed events that would otherwise fall
+                // through to the generic related-event rejection — such as
+                // `ngit-ci` coordinator advertisements with no repository
+                // root tag — are accepted. NIP-34 repository kinds never
+                // reach this arm, so owner events cannot bypass announcement
+                // validation, state ref alignment, or purgatory git-data
+                // handling.
+                _ if is_relay_owner => {
+                    tracing::debug!(
+                        event_id = %event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex()),
+                        kind = event.kind.as_u16(),
+                        "Accepted event from relay-owner identity"
+                    );
+                    WritePolicyResult::Accept
+                }
                 _ => self.handle_related_event(event, "Event").await,
             };
 
@@ -898,6 +1029,7 @@ pub async fn create_relay(
     config: &Config,
     purgatory: Arc<crate::purgatory::Purgatory>,
     repo_init_locks: crate::grasp06::receive::RepoInitLocks,
+    private_access: Option<PrivateAccess>,
 ) -> Result<RelayRuntime> {
     tracing::info!("Configuring nostr relay with GRASP-01 validation...");
 
@@ -1011,21 +1143,36 @@ pub async fn create_relay(
         purgatory,
         config.clone(),
         repo_init_locks,
+        private_access,
     );
 
     let mut builder = LocalRelayBuilder::default()
         .database(database.clone())
         .write_policy(write_policy.clone())
-        // Explicitly set rate limits (make defaults visible in code)
-        // Per-connection limits: 500 max subscriptions, 60 events/min
         .rate_limit(RateLimit {
-            max_reqs: 500,        // Max concurrent subscriptions per connection
-            notes_per_minute: 60, // Max events per minute per connection
-        });
+            max_reqs: config.relay_max_subscriptions,
+            notes_per_minute: 60,
+        })
+        .queries_per_minute(CLIENT_QUERIES_PER_MINUTE)
+        .auth_events_per_minute(30)
+        .messages_per_minute(CLIENT_MESSAGES_PER_MINUTE)
+        .max_websocket_message_size(5 * 1024 * 1024)
+        .max_event_size(config.relay_max_event_size_bytes)
+        .websocket_handshake_timeout(Duration::from_secs(10))
+        .max_subid_length(250)
+        .max_filters_per_req(20)
+        .max_subscription_bytes(MAX_SUBSCRIPTION_STATE_BYTES)
+        .max_negentropy_subscriptions(10)
+        .max_negentropy_items(50_000)
+        .max_filter_limit(config.relay_filter_limit)
+        .max_query_results(config.relay_filter_limit)
+        .default_filter_limit(config.relay_filter_limit);
 
-    if let Some(max) = config.max_connections {
-        builder = builder.max_connections(max);
-    }
+    // `LocalRelayBuilder` otherwise applies rust-nostr's own finite default.
+    // In ngit-grasp, an unset limit deliberately delegates admission control to
+    // the OS and surrounding infrastructure, as documented by every config
+    // surface. Explicit operator limits remain exact.
+    builder = builder.max_connections(effective_max_connections(config.max_connections));
 
     let relay = builder.build();
 
@@ -1056,4 +1203,26 @@ pub async fn create_relay(
             history,
         },
     })
+}
+
+fn effective_max_connections(configured: Option<usize>) -> usize {
+    configured.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS)
+}
+
+#[cfg(test)]
+mod connection_limit_tests {
+    use super::effective_max_connections;
+
+    #[test]
+    fn unset_connection_limit_overrides_dependency_default() {
+        assert_eq!(
+            effective_max_connections(None),
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
+    }
+
+    #[test]
+    fn configured_connection_limit_remains_exact() {
+        assert_eq!(effective_max_connections(Some(2)), 2);
+    }
 }

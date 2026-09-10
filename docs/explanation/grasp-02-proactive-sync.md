@@ -11,6 +11,9 @@ Features:
 - Fetches all repository announcements from connected relays to discover new repos listing our service
 - Discovers and dynamically connects to new relays listed by repository announcements we have accepted (with optional bootstrap relay to get started)
 - Fetches events tagging repositories we are interested in, as well as events tagging Issues, Patches and PRs of these repositories
+- Recovers one additional generation of events that tag those direct thread
+  members but omit repository and root-event tags, using scheduled history
+  queries rather than retained subscriptions
 - Supports live sync and historic sync (tries NIP-77 negentropy but falls back to REQ+EOSE with 'until' based pagination)
 - Plays nicely with other relays - connection backoff and rate-limiting detection with cooldown
 - Does a full reconciliation daily
@@ -82,9 +85,35 @@ pub struct RepoSyncNeeds {
 
 **Two sources populate `RepoSyncIndex`:**
 
-1. **`SelfSubscriber`** — monitors the relay's own event stream for accepted announcements (kinds 30617, 1617, 1618, 1621). Adds entries with `SyncLevel::Full`. When an announcement is promoted from purgatory to the database, the SelfSubscriber sees it and upgrades the entry to `Full`.
+1. **`SelfSubscriber`** — monitors the relay's own event stream for accepted announcements (kinds 30617, 1617, 1618, 1621). Adds entries with `SyncLevel::Full`. When an announcement is promoted from purgatory to the database, the SelfSubscriber sees it and upgrades the entry to `Full`. Because kind 30617 is addressable, a newer announcement replaces that repository's relay set; root events add work without changing relay ownership. Both the old and new relay sets are marked dirty.
 
-2. **Purgatory announcement sync timer** (`run_purgatory_announcement_sync`, every 5 seconds) — iterates `purgatory.announcements_for_sync()` and ensures each purgatory announcement has a `SyncLevel::StateOnly` entry in `RepoSyncIndex`. This is the only registration path for purgatory announcements because they are not saved to the database and therefore never seen by the SelfSubscriber.
+2. **Purgatory announcement sync timer** (`run_purgatory_announcement_sync`, every 5 seconds) — reconciles `SyncLevel::StateOnly` entries against `purgatory.announcements_for_sync()`. Relay sets are replaced from the current snapshot. Soft-expired announcements remain present through their 24-hour revival window; only fully expired StateOnly entries are removed. Promoted `Full` entries are never downgraded or pruned by this path. This is the only registration path for purgatory announcements because they are not saved to the database and therefore never seen by the SelfSubscriber.
+
+Ownership removal is deliberately passive. It does not close a healthy
+connection or replace a working live request. If a live request receives
+`CLOSED`, its replacement filters are derived from the current index and omit
+obsolete items. On the first `auth-required` response, rust-nostr retains the
+same subscription and answers the relay's NIP-42 challenge with the configured
+relay-owner key. If that same subscription is refused again, authentication did
+not authorize the query and it becomes a definitive policy refusal. Other
+definitive refusals (`blocked`, `restricted`, membership required, or
+incompatible filters) follow the same policy path:
+the connection remains open, rejected coverage is not immediately recreated,
+and one recovery probe
+runs after 24 hours. The bounded refusal category is exported as a metric while
+the relay's full reason remains in logs. Apart from the one in-progress NIP-42
+retry, every peer `CLOSED` also removes that subscription from rust-nostr's
+desired-subscription registry; the sync actor exclusively owns any recovery.
+An unclassified live `CLOSED` also waits for the ordinary 65-second cooldown
+before one repair attempt. This generic circuit breaker prevents unfamiliar
+relay wording from becoming an immediate rebuild loop while retaining eventual
+coverage recovery.
+When the connection itself ends
+naturally, confirmed state is
+reconciled before reconnect: shared relays reconnect with current items only,
+while an unreferenced relay is retired instead of reconnected. This preserves
+continuous live coverage while allowing stale ownership to drain at ordinary
+lifecycle boundaries.
 
 ### RelaySyncIndex (Confirmed State + Connection)
 
@@ -292,7 +321,7 @@ Each layer creates one or more `PendingBatch` entries tracked in `PendingSyncInd
 
 **Why the double-check?** There's an async gap between receiving EOSE and the self-subscriber processing events to create Layer 2/3 filters. The 6-second wait (5s batch window + 1s buffer) ensures we don't prematurely mark sync complete while Layer 2/3 batches are being created.
 
-**Batch Failure Tracking**: When negentropy retry protection triggers (relay returns zero requested events on retry), the batch is marked as `failed = true`. This causes the relay to transition to `ConnectedHistoricSyncFailures` instead of `Connected`, signaling that live sync is active but historic sync is incomplete.
+**Batch Failure Tracking**: Semantic REQ+EOSE fallback is reserved for a material first-pass hydration incompatibility: at least 20 IDs were advertised and exact-ID REQ delivered no more than 10%. This preserves the fallback for relays that advertise inventory but cannot substantially serve it by ID, without disabling NIP-77 for small residuals caused by expiry, indexing lag, or concurrent deletion. Other incomplete batches retry the residual IDs once. If that retry makes no progress, the batch is marked as `failed = true` and NIP-77 remains enabled. This causes the relay to transition to `ConnectedHistoricSyncFailures` instead of `Connected`, signaling that live sync is active but historic sync is incomplete. The event IDs the relay failed to deliver are not dropped with the batch: they are registered for bounded background recovery (see "Missing-Event Recovery for Incomplete Batches" below), and a relay whose pending IDs are all eventually recovered — with no unrelated batch failures — is promoted back to `Connected`.
 
 **Metrics tracking**: The `ngit_sync_relay_connected` metric shows:
 - `0` = Disconnected
@@ -306,6 +335,12 @@ This allows operators to monitor sync progress and distinguish between "connecte
 ### Event Loop Lifecycle
 
 **Critical**: Event loops die on disconnect and cannot be reused.
+
+A successful WebSocket handshake is followed by a bounded NIP-11 fetch for
+session limits. The connection worker revalidates the SDK relay status when
+that setup result reaches the sync actor; if the peer disconnected meanwhile,
+the stale success is recorded as a failed attempt and no event loop or sync
+work is started for the dead session.
 
 ```mermaid
 flowchart LR
@@ -356,7 +391,9 @@ The sync system uses three background tasks that run continuously:
 2. **Retry disconnected**: Calls `retry_disconnected_relays()` to attempt
    reconnection per health tracker backoff while either confirmed or desired
    `RepoSyncIndex` work remains
-3. **Rate limit recovery**: Calls `check_rate_limit_recovery()` to clear expired rate limits
+3. **Subscription recovery**: Calls `check_rate_limit_recovery()` to clear
+   expired short rate-limit cooldowns and schedule one probe after a 24-hour
+   policy-refusal pause
 4. **Metrics update**: Updates Prometheus metrics with current health states
 
 **Why combined**: The 2-second interval provides good responsiveness for health changes while minimizing overhead. All operations are lightweight (index checks, no I/O except actual connection attempts).
@@ -364,6 +401,15 @@ The sync system uses three background tasks that run continuously:
 ### 3. Self-Subscriber (`SelfSubscriber::run`)
 
 **Purpose**: Monitor own relay for repository announcements and root events
+
+**Attachment**: in-process. The client runs on a custom `WebSocketTransport`
+([`InProcessRelayTransport`](src/sync/in_process_transport.rs)) that hands
+`LocalRelay` one end of an in-memory duplex pair instead of opening a socket
+to our own listener. The session is otherwise an ordinary relay session. This
+removes a network round trip and a self-directed reconnect loop, and it is
+what lets the live feed work under GRASP-08 private mode, where the NIP-42
+gate in the HTTP layer refuses a self-dial (see
+[GRASP-08 design](grasp-08-private-service.md))
 
 **Subscribed kinds**: 30617, 1617, 1618, 1621 (NOT 30618)
 
@@ -390,6 +436,8 @@ The sync system uses three background tasks that run continuously:
 3. When an announcement is promoted (git data arrives), the SelfSubscriber sees the newly accepted event and upgrades the entry to `SyncLevel::Full`
 
 **Why a separate timer?** Purgatory announcements are never saved to the database, so the SelfSubscriber never sees them. The timer bridges this gap, ensuring state events are synced for repos that may still receive git data.
+
+The same tick also drives missing-event recovery for incomplete historic sync batches (see "Missing-Event Recovery for Incomplete Batches"). Recovery attempts are backed off per relay, so the tick stays cheap when nothing is due.
 
 ---
 
@@ -703,7 +751,7 @@ fn compute_actions(
 - **`register_relay()`**: Creates RelayConnection object, stores in HashMap, returns immediately
 - **`try_connect_relay()`**: Attempts connection using `connection.connect()` with timeout
 - **`handle_connect_or_reconnect()`**: Spawns event loop, updates state, decides sync strategy (fresh_start/quick_reconnect)
-- **`handle_disconnect()`**: Updates state to Disconnected, clears pending batches, keeps RelayConnection object
+- **`handle_disconnect()`**: Reconciles reusable state with current ownership after a natural disconnect; unreferenced relays are retired, while shared relays reconnect with current items only
 - **`retry_disconnected_relays()`**: Called every 2s, retries relays that pass health tracker checks
 
 ### Sync Entry Points
@@ -725,7 +773,7 @@ fn compute_actions(
 
 ### Filter Processing
 
-- **`handle_new_sync_filters()`**: Single entry point for AddFilters from both paths (self-subscriber OR recompute), orchestrates live+historic sync
+- **`handle_new_sync_filters()`**: Single entry point for AddFilters from both paths (self-subscriber OR recompute); rejects the service's own relay target, then orchestrates live+historic sync
 - **`recompute_new_sync_filters_for_relay()`**: Calls derive_relay_targets → compute_actions → handle_new_sync_filters for each resulting action
 
 ---
@@ -733,6 +781,12 @@ fn compute_actions(
 ## Method Relationships Summary
 
 ## Filter Building (Three-Layer Strategy)
+
+Chunk sizes, filters-per-REQ packing, and sync concurrency are bounded by
+relay-imposed limits (subscription budgets, message sizes, filter byte caps).
+The verified constraints and the budget model that justifies these numbers
+live in
+[Sync Scaling Constraints and Budgets](sync-scaling-constraints.md).
 
 ### Layer 1: Announcements
 
@@ -744,16 +798,62 @@ fn compute_actions(
 ### Layer 2: Events Tagging Our Repos
 
 - **Tags**: lowercase `a`, uppercase `A`, and `q` tags for comprehensive coverage
-- **Batching**: Per 100 repo refs
+- **Batching**: Byte-budgeted (32 KB of serialized tag values per filter; see [Sync Scaling Constraints](sync-scaling-constraints.md))
 - **Function**: `build_repo_tag_filters(repos, since)`
 - **Only for `SyncLevel::Full` repos** — purgatory announcements (`StateOnly`) skip this layer
 
 ### Layer 3: Events Tagging Our Root Events
 
 - **Tags**: lowercase `e`, uppercase `E`, and `q` tags for comprehensive coverage
-- **Batching**: Per 100 event IDs
+- **Batching**: Byte-budgeted (32 KB of serialized tag values per filter, ~489 hex IDs; see [Sync Scaling Constraints](sync-scaling-constraints.md))
 - **Function**: `build_root_event_tag_filters(root_events, since)`
 - **Only for `SyncLevel::Full` repos** — purgatory announcements (`StateOnly`) skip this layer
+
+### Recursive Descendant Frontier
+
+Some collaboration events reference only their immediate parent. Once the
+ordinary Layer 3 filters have discovered an event which directly tags a
+repository root, the accepted local graph is traversed through `e`, `E`, `q`,
+`a`, and `A` references. Each source relay is queried for events that reference
+every known member, not only the original root or its direct children.
+
+- complete descendant filters are retained live when they fit after core live
+  coverage while preserving the two control-plane slots and at least one
+  transient historic slot;
+- auxiliary subscriptions are tracked separately and retired before core
+  consolidation or restoration, so they never enter the core rollback set;
+- when the complete live set does not fit, one EOSE-closing filter starts on
+  each constrained relay on the existing five-second maintenance cadence,
+  through the ordinary historic queue, pagination, shared ledger, and request
+  pacing;
+- ordinary historic batches include the complete currently known frontier;
+- fallback filters keep an in-memory cursor, advance it only after successful
+  EOSE, and query from the preceding successful upper bound with 15 minutes of
+  overlap;
+- an event recovered from a source relay is accepted into the ordinary local
+  database, then becomes a parent seed on the next five-second reconciliation
+  tick; and
+- each event which directly tags a repository root owns an independent
+  recursive subtree allowance, configured by
+  `NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT` and defaulting to 500. The direct
+  event itself is unmetered. Once its deterministic breadth-first frontier
+  fills, every member of that branch is removed from future child-query seeds;
+  unrelated direct events continue with their own allowances;
+- already active requests can store events beyond the configured number, but
+  those events do not extend a full branch. Accepting this soft overshoot avoids
+  receive-path accounting and leaves source-relay connections independent; and
+- startup and periodic reconciliation rebuild branch membership in stable
+  breadth-first creation-time/event-ID order from the local database. A branch
+  already full after restart therefore issues no further child queries and
+  does not receive a fresh allowance.
+
+An unexpected auxiliary CLOSED retires the remaining descendant subscriptions
+without rebuilding core coverage and falls back to history. A filter already
+queued or active blocks another fallback filter for that relay; failure leaves
+the same filter and cursor at the head. Reconnect and daily reconciliation
+reconstruct the mode from current session capacity. The local database is the
+frontier checkpoint, so recursion needs no additional durable cursor, capacity
+coordinator, request-class priority, or multi-connection sharding.
 
 ### Combined Layer 2+3 (SyncLevel-Aware)
 
@@ -800,6 +900,46 @@ separate from the SDK's initial-response and idle timers: a relay that keeps an
 exchange active without completing it cannot hold the sync actor indefinitely.
 Reaching the deadline uses the same unsupported-relay fallback path.
 
+### Missing-Event Recovery for Incomplete Batches
+
+Negentropy reconciliation can identify event IDs a relay holds, only for the
+relay's exact-ID REQ response to return a subset of them (result limits,
+truncation) or nothing at all. The batch flow retries once with an ID-based
+subscription and then falls back to semantic REQ+EOSE filters built from the
+batch's repos/root events. The generic Layer 1 announcements batch carries no
+such metadata, so no semantic fallback exists for it: in production this
+finalized the batch with partial results and silently dropped the missing IDs
+until the next daily sync (23-25h later).
+
+Missing IDs from a batch that finalizes incomplete are instead registered in a
+per-relay recovery index (`sync::missing_events`) and retried by the sync
+maintenance timer:
+
+- **Non-blocking**: the batch still finalizes (as failed) and the relay keeps
+  serving traffic; recovery runs in the background over the existing relay
+  connection, outside the sync actor lock.
+- **Bounded and backed off**: attempts are per relay with exponential backoff
+  (30s base doubling up to 15min; sub-second in `NGIT_TEST`), one in-flight
+  attempt per relay, at most 300 IDs per fetch. One persistently incomplete
+  relay cannot starve other relays or later batches.
+- **Outcome-aware**: a successful attempt clears only IDs with a durable
+  terminal explanation: saved, already stored, in purgatory, validly
+  tombstoned, blocked, or permanently invalid. Restricted, policy-error,
+  unknown, and persistence-error outcomes remain pending because a dependency
+  or transient fault may clear. Duplicate incomplete responses merge into the
+  existing pending set. IDs that arrive by other means (live sync, user
+  submission) are cleared on the next tick without consuming attempt budget.
+- **Explicit expiry**: after 12 consecutive zero-progress attempts the relay's
+  pending IDs are dropped with a warning, and the relay stays in
+  `ConnectedHistoricSyncFailures` until the daily sync re-discovers the gap.
+  Attempts against a disconnected relay are deferred, not counted, so an
+  unavailable relay neither expires its pending work nor loops tightly.
+- **Honest status**: full recovery promotes the relay from
+  `ConnectedHistoricSyncFailures` back to `Connected` — but only when no
+  unrelated batch failure was observed for that relay. Nothing is persisted
+  across restarts; a restart re-runs historic sync, which re-detects any
+  still-missing events.
+
 ### Integration with Rejected Events Index
 
 The rejected events index prevents wasteful re-fetching during negentropy sync by excluding rejected event IDs from the reconciliation process:
@@ -834,7 +974,7 @@ needs the inviter's Git data. In that flow:
 1. Dependency-resolvable entries remain in the cold index until processing succeeds.
 2. If the full event is still in the hot cache, it is re-processed immediately.
 3. If the full event expired, the sync manager requests only the retained event
-   IDs from connected relays across the recursive maintainer chain. Each
+   IDs from connected relays across the maintainer-discovery dependency chain. Each
    request explicitly targets its associated relay connection instead of the
    SDK's automatic pool-wide relay selection.
 4. Relay requests run in parallel as bounded background work; announcements are processed before state events that may depend on them.
@@ -843,6 +983,23 @@ needs the inviter's Git data. In that flow:
 This prevents both failure modes: broad synchronization does not repeatedly
 download known-invalid events, while a dependency-resolvable event cannot become
 permanently suppressed merely because its full hot-cache copy expired.
+
+Related events have a second dependency race: a comment, reaction, zap request,
+or other repository-thread event can arrive before the event or repository
+address that makes it admissible. Sync-originated `restricted` orphan results
+are therefore retained as full events in the same crash-safe checkpoint for up
+to seven days. Acceptance of either side of the relationship re-evaluates a
+bounded iterative closure, covering both backward references (the orphan points
+to the newly accepted event/address) and forward references (the newly accepted
+event points to the orphan). Entries are removed only after a terminal policy
+outcome.
+
+This durable tier is relay-input bounded: at most 1,024 events, 8 MiB total,
+128 KiB per event, and 512 attempts in one triggered closure. Oldest entries
+are evicted first. Evicted or oversized events are not marked as locally held,
+so later broad synchronization may offer them again. Exact-ID hydration also
+keeps dependency-pending cached IDs unresolved rather than misclassifying a
+cached policy orphan as recovered.
 
 See [Architecture: Rejected Events Index](architecture.md#rejected-events-index)
 and [`src/sync/rejected_index.rs`](../../src/sync/rejected_index.rs) for the
@@ -980,6 +1137,7 @@ src/sync/
 ├── health.rs           # RelayHealthTracker with exponential backoff
 ├── relay_connection.rs # RelayConnection, RelayEvent handling
 ├── self_subscriber.rs  # SelfSubscriber with batching
+├── in_process_transport.rs # In-memory WebSocket transport to our own LocalRelay
 └── metrics.rs          # SyncMetrics for Prometheus
 ```
 
@@ -1003,13 +1161,26 @@ The [`RelayHealthTracker`](src/sync/health.rs:209) manages connection health wit
 Healthy <-> Disconnected: Normal connection/disconnection
 Disconnected -> Degraded: Connection failure
 Degraded -> Dead: 24h+ of continuous failures
-Degraded -> Disconnected: Recovery (enters 5min stability period)
-Disconnected -> Healthy: Stable for 5 minutes after recovery
+Degraded -> Degraded: Handshake recovery starts a 5-minute stability period
+Degraded -> Healthy: The recovered connection survives 5 minutes under normal sync load
 Any -> RateLimited: NOTICE message from relay indicating rate limiting
 RateLimited -> Probing: After 65-second cooldown expires
 Probing -> previous state: Recovery REQs succeed
 Probing -> RateLimited: Recovery REQ is rate limited again
 ```
+
+The subscription ledger limits simultaneous work, while a proactive
+per-connection gate spaces non-urgent historic, dependency, pagination,
+hydration, retry, and NIP-77 round starts at one per second. Persistent live
+subscriptions bypass that background gate. Some relays also limit completed
+query operations per minute. A `too many queries` refusal therefore makes
+already-queued starts unwind during the 65-second cooldown so their work can be
+re-derived in priority order, then activates a shared reactive gate for live
+and background operations: 600 ms between starts initially, doubling for a
+distinct later episode up to 10 seconds. Both gates reset with the relay
+connection session. Any query-rate refusal disables NIP-77 for the rest of the
+session and falls back to paced REQs, because rust-nostr owns the internal
+`NEG-MSG` frames and the application cannot guarantee their pacing.
 
 ### Backoff Configuration
 
@@ -1022,6 +1193,8 @@ Probing -> RateLimited: Recovery REQ is rate limited again
   repeated notices during the same cooldown do not extend its deadline, while
   a rejection after that deadline starts a new cooldown
 - **Stability period**: 5 minutes after recovery before marking as Healthy
+  and clearing the failure streak. A short-lived successful handshake does not
+  reset exponential backoff; another disconnect continues the existing streak.
 
 ### Special Behaviors
 
@@ -1054,6 +1227,10 @@ The [`SyncMetrics`](src/sync/metrics.rs:18) module provides comprehensive monito
 ### Event Metrics
 
 - `ngit_sync_events_synced_total`: Total events synced (newly saved events only, not duplicates or rejected)
+- `ngit_sync_hydration_events_total{relay,phase,outcome}`: Remote hydration
+  work by fixed phase and outcome. Outcomes distinguish requests, deliveries, source
+  non-delivery, saved/duplicate/purgatory/tombstone states, bounded policy
+  rejection classes, and persistence failures.
 
 ### Summary Metrics
 

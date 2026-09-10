@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, ngitGraspSourceRevision ? "unknown", ... }:
 
 with lib;
 
@@ -6,8 +6,9 @@ let
   # Build ngit-grasp package (shared across all instances)
   ngit-grasp = pkgs.rustPlatform.buildRustPackage {
     pname = "ngit-grasp";
-    version = "2.0.0";
+    version = "3.0.1";
     src = ../.;
+    NGIT_BUILD_REVISION = ngitGraspSourceRevision;
     cargoLock = {
       lockFile = ../Cargo.lock;
     };
@@ -34,10 +35,33 @@ let
           "Domain where this relay is hosted (used in GRASP validation)";
       };
 
+      basePath = mkOption {
+        type = types.str;
+        default = "/";
+        example = "/grasp";
+        description = ''
+          Public URL path where this relay is mounted. Use "/" for a
+          domain-root deployment or a normalized path such as "/grasp".
+        '';
+      };
+
       bindAddress = mkOption {
         type = types.str;
         default = "127.0.0.1";
         description = "IP address to bind to";
+      };
+
+      trustedProxyCidrs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "127.0.0.1/32" "::1/128" "10.0.0.0/8" ];
+        description = ''
+          IP address ranges for reverse proxies whose Forwarded,
+          X-Forwarded-For, or X-Real-IP headers may identify WebSocket
+          clients. Leave empty unless ngit-grasp is behind a trusted proxy.
+          Keep the backend unreachable from untrusted networks and include
+          every trusted proxy hop needed to resolve a forwarding chain.
+        '';
       };
 
       port = mkOption {
@@ -71,7 +95,10 @@ let
         default = null;
         example = "/run/agenix/ngit-grasp-relay-owner-nsec";
         description = ''
-          Runtime secret file containing the relay owner's nsec (private key).
+          Runtime secret file containing the relay owner's nsec (private key),
+          used for the NIP-05 root identity when served at the domain root,
+          startup kind-0/kind-10002 seeding, trusted service-event
+          admission, NIP-11 relay information, and relay authentication.
           The service receives it as a systemd credential named
           `${relayOwnerNsecCredential}`, so the secret is never placed in the
           process command line.
@@ -89,7 +116,10 @@ let
         default = null;
         example = "nsec1...";
         description = ''
-          Relay owner's nsec (private key) for signing and authentication.
+          Relay owner's nsec (private key) for the NIP-05 root identity when
+          served at the domain root, startup kind-0/kind-10002 seeding,
+          trusted service-event admission, NIP-11 relay information, signing,
+          and authentication.
           Less secure than relayOwnerNsecFile as it ends up in nix store.
           Only used if relayOwnerNsecFile is not set.
         '';
@@ -102,6 +132,54 @@ let
         description = "Bootstrap relay URL to sync from on startup (optional)";
       };
 
+      syncPlusEnabled = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Enable GRASP-03 Sync+ mailbox discovery on top of proactive
+          GRASP-02 sync. This has no effect unless the relay service, and
+          therefore its proactive sync manager, is enabled.
+        '';
+      };
+
+      userIndexRelays = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "wss://purplepag.es"
+          "wss://index.hzrd149.com"
+          "wss://indexer.coracle.social"
+        ];
+        description = ''
+          Relays receiving the relay-owner kind-0/kind-10002 identity events
+          and used to discover eligible accepted repository participants'
+          NIP-65 relay lists.
+        '';
+      };
+
+      syncPlusFallbackRelays = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "wss://relay.ditto.pub"
+          "wss://relay.damus.io"
+          "wss://nos.lol"
+          "wss://relay.primal.net"
+        ];
+        description = ''
+          Bounded inbox fallback relays used for eligible Sync+ authors only
+          after a user-index query succeeds without a NIP-65 relay list.
+        '';
+      };
+
+      syncRecursiveDescendantLimit = mkOption {
+        type = types.ints.positive;
+        default = 500;
+        description = ''
+          Soft limit on recursive query-frontier members below each event
+          which directly tags a repository root. Direct root-tagging events
+          do not consume the limit.
+        '';
+      };
+
       databaseBackend = mkOption {
         type = types.enum [ "lmdb" "memory" ];
         default = "lmdb";
@@ -109,6 +187,18 @@ let
           Database backend type:
           - lmdb: LMDB backend (persistent, general purpose)
           - memory: In-memory database (fastest, no persistence)
+        '';
+      };
+
+      startupIntegrityIdentifiers = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "repo-one" "repo-two" ];
+        description = ''
+          Repository identifiers checked by the automatic startup storage-
+          and authorization-integrity passes. An empty list checks every
+          installed identifier family and is required for a complete sweep.
+          A non-empty list is intended only for staged validation.
         '';
       };
 
@@ -136,7 +226,8 @@ let
         default = "info";
         example = "debug";
         description = ''
-          Logging level for application logging.
+          Application logging level or explicit tracing filter expression.
+          Bare levels keep dependency logging at warn.
           Can be a simple level (trace, debug, info, warn, error) or a filter expression.
           Examples: "info", "debug", "ngit_grasp=debug,actix_web=info"
         '';
@@ -327,6 +418,37 @@ let
         '';
       };
 
+      privateMode = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Enable GRASP-08 private-service authentication. All Nostr clients
+          must authenticate with NIP-42 and all standard Git Smart HTTP
+          requests must carry a repository-scoped NIP-98 credential.
+          Cannot be combined with grasp06Enable.
+        '';
+      };
+
+      privateMembers = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "npub1alice..." "npub1bob..." ];
+        description = ''
+          Permanently configured GRASP-08 service members. The effective
+          whitelist also includes NIP-11 owners of relays referenced by
+          accepted repository announcements. At least one valid configured
+          npub is required when privateMode is enabled; malformed entries make
+          the service fail at startup.
+        '';
+      };
+
+      privatePublicOrigin = mkOption {
+        type = types.str;
+        default = "";
+        example = "https://private.example";
+        description = "Canonical external origin used by private Git NIP-98 credentials.";
+      };
+
       repositoryWhitelist = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -406,6 +528,22 @@ let
           "Maximum total connections to the relay (default: unlimited, defers to OS/infrastructure limits)";
       };
 
+      relayMaxSubscriptions = mkOption {
+        type = types.ints.positive;
+        default = 500;
+        description = "Maximum active REQ subscriptions per WebSocket connection";
+      };
+      relayMaxEventSizeBytes = mkOption {
+        type = types.ints.positive;
+        default = 192 * 1024;
+        description = "Maximum serialized event size in bytes";
+      };
+      relayFilterLimit = mkOption {
+        type = types.ints.positive;
+        default = 500;
+        description = "Per-filter result cap, including when limit is omitted";
+      };
+
       user = mkOption {
         type = types.str;
         default = "ngit-grasp-${name}";
@@ -449,6 +587,7 @@ let
 
     environment = {
       NGIT_DOMAIN = cfg.domain;
+      NGIT_BASE_PATH = cfg.basePath;
       NGIT_BIND_ADDRESS = "${cfg.bindAddress}:${toString cfg.port}";
       NGIT_GIT_DATA_PATH = "${cfg.dataDir}/git";
       NGIT_RELAY_DATA_PATH = "${cfg.dataDir}/relay";
@@ -458,6 +597,9 @@ let
         toString cfg.metricsConnectionPerIpAbuseThreshold;
       NGIT_METRICS_TOP_N_REPOS = toString cfg.metricsTopNRepos;
       NGIT_SYNC_MAX_BACKOFF_SECS = toString cfg.syncMaxBackoffSecs;
+      NGIT_SYNC_PLUS_ENABLED = if cfg.syncPlusEnabled then "true" else "false";
+      NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT =
+        toString cfg.syncRecursiveDescendantLimit;
       NGIT_SYNC_DISCONNECT_CHECK_INTERVAL_SECS =
         toString cfg.syncDisconnectCheckIntervalSecs;
       NGIT_SYNC_BASE_BACKOFF_SECS = toString cfg.syncBaseBackoffSecs;
@@ -489,10 +631,24 @@ let
       NGIT_EVENT_BLACKLIST = concatStringsSep "," cfg.eventBlacklist;
       NGIT_LOG_LEVEL = cfg.logLevel;
       NGIT_GRASP06_ENABLE = if cfg.grasp06Enable then "true" else "false";
+      NGIT_PRIVATE_MODE = if cfg.privateMode then "true" else "false";
+      NGIT_PRIVATE_MEMBERS = concatStringsSep "," cfg.privateMembers;
+      NGIT_PRIVATE_PUBLIC_ORIGIN = cfg.privatePublicOrigin;
       NGIT_DELETION_REQUEST_DISRESPECTOR =
         if cfg.deletionRequestDisrespector then "true" else "false";
+      NGIT_RELAY_MAX_SUBSCRIPTIONS = toString cfg.relayMaxSubscriptions;
+      NGIT_RELAY_MAX_EVENT_SIZE_BYTES = toString cfg.relayMaxEventSizeBytes;
+      NGIT_RELAY_FILTER_LIMIT = toString cfg.relayFilterLimit;
+      NGIT_USER_INDEX_RELAYS = concatStringsSep "," cfg.userIndexRelays;
+      NGIT_SYNC_PLUS_FALLBACK_RELAYS =
+        concatStringsSep "," cfg.syncPlusFallbackRelays;
     } // optionalAttrs (cfg.maxConnections != null) {
       NGIT_MAX_CONNECTIONS = toString cfg.maxConnections;
+    } // optionalAttrs (cfg.trustedProxyCidrs != [ ]) {
+      NGIT_TRUSTED_PROXY_CIDRS = concatStringsSep "," cfg.trustedProxyCidrs;
+    } // optionalAttrs (cfg.startupIntegrityIdentifiers != [ ]) {
+      NGIT_STARTUP_INTEGRITY_IDENTIFIERS =
+        concatStringsSep "," cfg.startupIntegrityIdentifiers;
     } // optionalAttrs (cfg.relayName != null) {
       NGIT_RELAY_NAME = cfg.relayName;
     } // optionalAttrs (cfg.archiveReadOnly != null) {

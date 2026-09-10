@@ -5,7 +5,7 @@
 //! - `derive_relay_targets()` - Inverts RepoSyncIndex to per-relay view
 //! - `compute_actions()` - Three-way diff to determine new sync actions
 //!
-//! See `docs/explanation/grasp-02-proactive-sync-v4.md` for full design details.
+//! See `docs/explanation/grasp-02-proactive-sync.md` for full design details.
 
 use std::collections::{HashMap, HashSet};
 
@@ -242,7 +242,7 @@ mod tests {
         relays.insert("wss://relay1.com".to_string());
 
         let mut root_events = HashSet::new();
-        root_events.insert(EventId::all_zeros());
+        root_events.insert(EventId::from_byte_array([0; 32]));
 
         repo_index.insert(
             "repo1".to_string(),
@@ -359,7 +359,7 @@ mod tests {
         let mut relays1 = HashSet::new();
         relays1.insert("wss://relay1.com".to_string());
         let mut root_events1 = HashSet::new();
-        root_events1.insert(EventId::all_zeros());
+        root_events1.insert(EventId::from_byte_array([0; 32]));
 
         repo_index.insert(
             "repo1".to_string(),
@@ -374,7 +374,7 @@ mod tests {
         let mut relays2 = HashSet::new();
         relays2.insert("wss://relay1.com".to_string());
         let mut root_events2 = HashSet::new();
-        root_events2.insert(EventId::all_zeros()); // Same event
+        root_events2.insert(EventId::from_byte_array([0; 32])); // Same event
 
         repo_index.insert(
             "repo2".to_string(),
@@ -485,6 +485,7 @@ mod tests {
             "wss://relay1.com".to_string(),
             vec![super::super::PendingBatch {
                 batch_id: 1,
+                purpose: super::super::PendingBatchPurpose::Core,
                 items: super::super::PendingItems {
                     repos: vec!["repo1".to_string()].into_iter().collect(),
                     state_only_repos: HashSet::new(),
@@ -495,6 +496,7 @@ mod tests {
                 pagination_state: HashMap::new(),
                 requested_event_ids: None,
                 received_event_ids: None,
+                initial_hydration_counts: None,
                 retry_count: 0,
                 failed: false,
             }],
@@ -591,6 +593,7 @@ mod tests {
             relay_url.to_string(),
             vec![super::super::PendingBatch {
                 batch_id: 1,
+                purpose: super::super::PendingBatchPurpose::Core,
                 items: PendingItems {
                     repos: HashSet::new(),
                     state_only_repos: HashSet::from(["repo1".to_string()]),
@@ -601,6 +604,7 @@ mod tests {
                 pagination_state: HashMap::new(),
                 requested_event_ids: None,
                 received_event_ids: None,
+                initial_hydration_counts: None,
                 retry_count: 0,
                 failed: false,
             }],
@@ -679,6 +683,7 @@ mod tests {
             "wss://relay1.com".to_string(),
             vec![super::super::PendingBatch {
                 batch_id: 1,
+                purpose: super::super::PendingBatchPurpose::Core,
                 items: super::super::PendingItems {
                     repos: vec!["repo1".to_string()].into_iter().collect(),
                     state_only_repos: HashSet::new(),
@@ -689,6 +694,7 @@ mod tests {
                 pagination_state: HashMap::new(),
                 requested_event_ids: None,
                 received_event_ids: None,
+                initial_hydration_counts: None,
                 retry_count: 0,
                 failed: false,
             }],
@@ -726,7 +732,7 @@ mod tests {
 
     #[test]
     fn test_compute_actions_with_root_events() {
-        let event_id = EventId::all_zeros();
+        let event_id = EventId::from_byte_array([0; 32]);
 
         let mut targets = HashMap::new();
         targets.insert(

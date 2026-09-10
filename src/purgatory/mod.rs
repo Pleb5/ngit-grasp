@@ -6,7 +6,8 @@
 //!
 //! ## Architecture
 //!
-//! - **In-memory only**: Data is lost on restart (acceptable per spec)
+//! - **Crash-safe checkpoints**: In-memory state is periodically snapshotted
+//!   and restored across graceful or abrupt restarts
 //! - **Thread-safe**: Uses DashMap for concurrent access from multiple handlers
 //! - **Automatic expiry**: Entries expire after 30 minutes by default
 //! - **Separate stores**: State events and PR events use different indexing strategies
@@ -594,6 +595,35 @@ impl Purgatory {
             }
         }
         false
+    }
+
+    /// Whether a concrete background Git sync is currently running for an
+    /// identifier.
+    ///
+    /// Queue membership alone is deliberately insufficient: entries waiting
+    /// for their next backoff attempt must still expire normally when remote
+    /// Git data remains unavailable. Only the interval in which
+    /// `sync_identifier` is actively working protects matching purgatory
+    /// entries from the expiry sweep.
+    fn identifier_sync_in_progress(&self, identifier: &str) -> bool {
+        self.sync_queue
+            .get(identifier)
+            .is_some_and(|entry| entry.in_progress)
+    }
+
+    /// Whether any repository referenced by an event has active Git sync.
+    fn event_sync_in_progress(&self, event: &Event) -> bool {
+        event.tags.iter().any(|tag| {
+            let values = tag.clone().to_vec();
+            if values.len() < 2 || values[0] != "a" || !values[1].starts_with("30617:") {
+                return false;
+            }
+
+            values[1]
+                .splitn(3, ':')
+                .nth(2)
+                .is_some_and(|identifier| self.identifier_sync_in_progress(identifier))
+        })
     }
 
     /// Get a reference to the sync queue (for the sync loop).
@@ -1325,56 +1355,32 @@ impl Purgatory {
             }
         }
 
-        // If the entry was soft-expired, recreate the bare repo outside the
+        // If the entry was soft-expired, recreate the thin view outside the
         // mutable borrow so we don't hold the DashMap lock during I/O.
         if let Some((repo_path, was_soft_expired)) = revival_info {
             if was_soft_expired {
                 if !repo_path.exists() {
-                    match std::fs::create_dir_all(&repo_path) {
-                        Ok(()) => {
-                            // Initialise as a bare git repository
-                            let status = std::process::Command::new("git")
-                                .args(["init", "--bare"])
-                                .arg(&repo_path)
-                                .status();
-                            match status {
-                                Ok(s) if s.success() => {
-                                    tracing::info!(
-                                        path = %repo_path.display(),
-                                        owner = %owner,
-                                        identifier = %identifier,
-                                        "Recreated bare repository for revived soft-expired announcement"
-                                    );
-                                }
-                                Ok(s) => {
-                                    tracing::warn!(
-                                        path = %repo_path.display(),
-                                        exit_code = ?s.code(),
-                                        "git init --bare failed when reviving soft-expired announcement"
-                                    );
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        path = %repo_path.display(),
-                                        error = %e,
-                                        "Failed to run git init --bare when reviving soft-expired announcement"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %repo_path.display(),
-                                error = %e,
-                                "Failed to create directory when reviving soft-expired announcement"
-                            );
-                        }
+                    let storage = crate::git::storage::LocalGitStorage::new(&self._git_data_path);
+                    let result = crate::git::storage::FamilyKey::sha1(identifier)
+                        .and_then(|family| storage.create_thin_view(&family, &repo_path));
+                    match result {
+                        Ok(()) => tracing::info!(
+                            path = %repo_path.display(),
+                            owner = %owner,
+                            identifier = %identifier,
+                            "Recreated thin repository view for revived soft-expired announcement"
+                        ),
+                        Err(e) => tracing::warn!(
+                            path = %repo_path.display(),
+                            error = %e,
+                            "Failed to recreate thin repository view for revived soft-expired announcement"
+                        ),
                     }
                 }
                 tracing::info!(
                     owner = %owner,
                     identifier = %identifier,
-                    "Revived soft-expired announcement (bare repo recreated, expiry extended)"
+                    "Revived soft-expired announcement (thin view recreated, expiry extended)"
                 );
             }
         }
@@ -1530,6 +1536,19 @@ impl Purgatory {
             .collect()
     }
 
+    /// Snapshot every active PR event and git-data-first placeholder.
+    ///
+    /// The authorization-integrity pass needs the event ID (the map key) as
+    /// well as the entry so it can distinguish a legitimate in-flight ref
+    /// from an unexplained served ref. Keeping this crate-private avoids
+    /// exposing the purgatory's internal indexing as public API.
+    pub(crate) fn pr_entries_for_integrity(&self) -> Vec<(String, PrPurgatoryEntry)> {
+        self.pr_events
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect()
+    }
+
     /// Remove expired entries from purgatory.
     ///
     /// Should be called periodically (every 60 seconds) by background task to clean up
@@ -1560,6 +1579,7 @@ impl Purgatory {
             .filter(|entry| {
                 entry.value().expires_at <= now
                     && !self.promotion_retries.contains_key(&entry.value().event.id)
+                    && !self.identifier_sync_in_progress(&entry.key().1)
             })
             .map(|entry| {
                 let key = entry.key();
@@ -1580,6 +1600,7 @@ impl Purgatory {
                             && entry.soft_expired
                             && entry.expires_at <= now
                             && !self.promotion_retries.contains_key(&event_id)
+                            && !self.identifier_sync_in_progress(&identifier)
                     })
                     .is_some();
                 if !removed {
@@ -1606,6 +1627,7 @@ impl Purgatory {
                     || entry.soft_expired
                     || entry.expires_at > now
                     || self.promotion_retries.contains_key(&event_id)
+                    || self.identifier_sync_in_progress(&identifier)
                 {
                     continue;
                 }
@@ -1652,6 +1674,10 @@ impl Purgatory {
 
         // Remove expired state events and mark them as expired
         self.state_events.retain(|identifier, entries| {
+            if self.identifier_sync_in_progress(identifier) {
+                return true;
+            }
+
             let original_len = entries.len();
 
             // Log and collect expired entries before removing
@@ -1705,11 +1731,10 @@ impl Purgatory {
             .filter(|entry| {
                 entry.value().expires_at <= now
                     && !self.pr_placeholder_claims.contains_key(entry.key())
-                    && entry
-                        .value()
-                        .event
-                        .as_ref()
-                        .is_none_or(|event| !self.promotion_retries.contains_key(&event.id))
+                    && entry.value().event.as_ref().is_none_or(|event| {
+                        !self.promotion_retries.contains_key(&event.id)
+                            && !self.event_sync_in_progress(event)
+                    })
             })
             .map(|entry| entry.key().clone())
             .collect();
@@ -1719,10 +1744,10 @@ impl Purgatory {
             let Some((_, claimed)) = self.pr_events.remove_if(&event_id_str, |_, entry| {
                 entry.expires_at <= now
                     && !self.pr_placeholder_claims.contains_key(&event_id_str)
-                    && entry
-                        .event
-                        .as_ref()
-                        .is_none_or(|event| !self.promotion_retries.contains_key(&event.id))
+                    && entry.event.as_ref().is_none_or(|event| {
+                        !self.promotion_retries.contains_key(&event.id)
+                            && !self.event_sync_in_progress(event)
+                    })
             }) else {
                 continue;
             };
@@ -2123,11 +2148,12 @@ impl Purgatory {
             promotion_retries,
         };
 
-        // Serialize to JSON and write to file
+        // Replace the previous checkpoint only after the new snapshot is
+        // complete and durable. An abrupt stop must leave one valid version.
         let json = serde_json::to_string_pretty(&state)?;
-        std::fs::write(path, json)?;
+        crate::atomic_file::write(path, json.as_bytes())?;
 
-        tracing::info!(
+        tracing::debug!(
             path = %path.display(),
             announcements = state.announcement_purgatory.len(),
             state_events = state.state_events.len(),
@@ -2146,8 +2172,9 @@ impl Purgatory {
     /// the current purgatory instance. Adjusts time-based fields to account for downtime
     /// between save and restore.
     ///
-    /// After successful restore, the state file is deleted to prevent accidental
-    /// double-restore.
+    /// The checkpoint remains after restore until a newer periodic or shutdown
+    /// snapshot atomically replaces it. Restoring it more than once is safe:
+    /// addressable entries replace their in-memory keys.
     ///
     /// # Arguments
     /// * `path` - Path to the saved state file
@@ -2304,10 +2331,6 @@ impl Purgatory {
             saved_at = ?state.saved_at,
             "Restored purgatory state from disk"
         );
-
-        // Delete state file after successful restore
-        std::fs::remove_file(path)?;
-        tracing::debug!(path = %path.display(), "Deleted state file after restore");
 
         Ok(())
     }
@@ -2862,6 +2885,118 @@ fn test_cleanup_preserves_non_expired_entries() {
 }
 
 #[test]
+fn cleanup_defers_expiry_only_while_repository_sync_is_active() {
+    let purgatory = Purgatory::new(PathBuf::new());
+    let keys = Keys::generate();
+    let identifier = "large-repository";
+
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .finalize(&keys)
+        .unwrap();
+    purgatory.add_announcement(
+        announcement,
+        identifier.to_string(),
+        keys.public_key(),
+        PathBuf::from("/path/that/does/not/exist"),
+        HashSet::new(),
+    );
+
+    let state = EventBuilder::new(Kind::RepoState, "")
+        .finalize(&keys)
+        .unwrap();
+    purgatory.add_state(state, identifier.to_string(), keys.public_key(), true);
+
+    let pr = EventBuilder::new(Kind::GitPatch, "")
+        .tag(Tag::custom(
+            "a",
+            vec![format!("30617:{}:{identifier}", keys.public_key().to_hex())],
+        ))
+        .finalize(&keys)
+        .unwrap();
+    purgatory.add_pr(pr, "pr-event".to_string(), "commit".to_string(), true);
+
+    let expired_at = Instant::now() - Duration::from_secs(1);
+    purgatory
+        .announcement_purgatory
+        .get_mut(&(keys.public_key(), identifier.to_string()))
+        .unwrap()
+        .expires_at = expired_at;
+    purgatory.state_events.get_mut(identifier).unwrap()[0].expires_at = expired_at;
+    purgatory.pr_events.get_mut("pr-event").unwrap().expires_at = expired_at;
+    purgatory
+        .sync_queue
+        .get_mut(identifier)
+        .unwrap()
+        .in_progress = true;
+
+    let removed = purgatory.cleanup();
+    assert_eq!(removed, (0, 0, 0));
+    assert!(
+        !purgatory
+            .find_announcement(&keys.public_key(), identifier)
+            .unwrap()
+            .soft_expired
+    );
+    assert_eq!(purgatory.count(), (1, 1, 1));
+    assert_eq!(purgatory.expired_count(), 0);
+
+    // An entry merely waiting in the queue or in backoff is not active work.
+    // Once the concrete Git operation ends, an unsatisfied event may expire.
+    purgatory
+        .sync_queue
+        .get_mut(identifier)
+        .unwrap()
+        .in_progress = false;
+    let removed = purgatory.cleanup();
+    assert_eq!(removed, (0, 1, 1));
+    assert!(
+        purgatory
+            .find_announcement(&keys.public_key(), identifier)
+            .unwrap()
+            .soft_expired
+    );
+    assert_eq!(purgatory.expired_count(), 2);
+}
+
+#[test]
+fn extending_soft_expired_announcement_recreates_a_thin_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let git_data_path = directory.path().join("git");
+    let repo_path = git_data_path.join("owner").join("revived.git");
+    let purgatory = Purgatory::new(&git_data_path);
+    let keys = Keys::generate();
+    let identifier = "revived";
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .finalize(&keys)
+        .unwrap();
+
+    purgatory.add_announcement(
+        announcement,
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+    purgatory
+        .announcement_purgatory
+        .get_mut(&(keys.public_key(), identifier.to_string()))
+        .unwrap()
+        .soft_expired = true;
+
+    purgatory.extend_announcement_expiry(&keys.public_key(), identifier, Duration::from_secs(60));
+
+    let storage = crate::git::storage::LocalGitStorage::new(&git_data_path);
+    let family = crate::git::storage::FamilyKey::sha1(identifier).unwrap();
+    assert!(storage.is_thin_view(&family, &repo_path));
+    assert!(
+        !purgatory
+            .find_announcement(&keys.public_key(), identifier)
+            .unwrap()
+            .soft_expired
+    );
+}
+
+#[test]
 fn test_cleanup_mixed_expired_and_fresh() {
     use std::time::Duration;
 
@@ -3205,8 +3340,8 @@ async fn test_save_and_restore_state_events() {
     let purgatory2 = Purgatory::new(PathBuf::new());
     purgatory2.restore_from_disk(&state_file).unwrap();
 
-    // Verify file was deleted after restore
-    assert!(!state_file.exists());
+    // The last durable checkpoint remains available after restore.
+    assert!(state_file.exists());
 
     // Verify state events were restored
     let (_, state_count, _) = purgatory2.count();
@@ -3218,6 +3353,11 @@ async fn test_save_and_restore_state_events() {
     // Verify event IDs match
     let restored_ids: Vec<EventId> = restored_entries.iter().map(|e| e.event.id).collect();
     assert!(restored_ids.contains(&event1_id));
+
+    // A second startup before the next checkpoint restores the same state.
+    let purgatory3 = Purgatory::new(PathBuf::new());
+    purgatory3.restore_from_disk(&state_file).unwrap();
+    assert_eq!(purgatory3.count().1, 2);
     assert!(restored_ids.contains(&event2_id));
 
     // Verify identifiers and authors match
@@ -3740,8 +3880,8 @@ async fn test_file_cleanup_after_successful_restore() {
     let purgatory2 = Purgatory::new(PathBuf::new());
     purgatory2.restore_from_disk(&state_file).unwrap();
 
-    // File should be deleted after successful restore
-    assert!(!state_file.exists());
+    // The checkpoint remains crash-safe after successful restore.
+    assert!(state_file.exists());
 }
 
 #[tokio::test]
@@ -3782,8 +3922,8 @@ async fn test_save_and_restore_announcement_events() {
     let purgatory2 = Purgatory::new(PathBuf::new());
     purgatory2.restore_from_disk(&state_file).unwrap();
 
-    // File should be deleted after restore
-    assert!(!state_file.exists());
+    // The checkpoint remains crash-safe after restore.
+    assert!(state_file.exists());
 
     // Verify announcement was restored
     let (ann_count, _, _) = purgatory2.count();

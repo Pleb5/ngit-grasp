@@ -5,7 +5,7 @@
 //! module provides the direct accepted-event save facade for paths outside the
 //! relay builder.
 
-use nostr_sdk::prelude::Event;
+use nostr_sdk::prelude::{Event, RejectedReason, SaveEventStatus};
 
 use crate::nostr::SharedDatabase;
 
@@ -21,6 +21,21 @@ pub enum SaveContext {
     RelaySync,
     /// Event accepted during rejected hot-cache reprocessing.
     HotCacheReprocess,
+}
+
+/// Durable outcome of saving an event that already passed write policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptedEventSaveOutcome {
+    /// The database inserted the event.
+    Saved,
+    /// The exact event is already stored.
+    ///
+    /// Write-policy admission may intentionally pre-save an event when
+    /// subsequent policy work needs to query it. Callers that established the
+    /// event was absent before admission must still run their post-save hooks.
+    Duplicate,
+    /// The database retained a newer replaceable event instead.
+    Replaced,
 }
 
 /// Nostr-owned facade for accepted-event persistence side effects.
@@ -39,40 +54,60 @@ impl<'a> EventPersistence<'a> {
         &self,
         event: &Event,
         context: SaveContext,
-    ) -> anyhow::Result<()> {
-        let save_status = self
+    ) -> anyhow::Result<AcceptedEventSaveOutcome> {
+        let status = self
             .database
             .save_event(event)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to save accepted event {}: {e}", event.id))?;
 
-        match self.database.event_by_id(&event.id).await {
-            Ok(Some(stored)) if stored == *event => {}
-            Ok(_) => {
+        let outcome = match status {
+            SaveEventStatus::Success => AcceptedEventSaveOutcome::Saved,
+            SaveEventStatus::Rejected(RejectedReason::Duplicate) => {
+                AcceptedEventSaveOutcome::Duplicate
+            }
+            SaveEventStatus::Rejected(RejectedReason::Replaced) => {
+                AcceptedEventSaveOutcome::Replaced
+            }
+            SaveEventStatus::Rejected(reason) => {
                 return Err(anyhow::anyhow!(
-                    "Accepted event {} is absent after database save returned {:?}",
-                    event.id,
-                    save_status
+                    "Database rejected accepted event {}: {reason:?}",
+                    event.id
                 ));
             }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "Failed to verify accepted event {} after database save returned {:?}: {}",
+        };
+
+        // Replaced is a non-publishing outcome for historic sync, not proof
+        // that this exact event can complete an in-flight PR finalization.
+        if outcome == AcceptedEventSaveOutcome::Replaced {
+            if context == SaveContext::DirectWritePolicyFinalization {
+                anyhow::bail!("Required accepted event {} was replaced", event.id);
+            }
+        } else {
+            match self.database.event_by_id(&event.id).await {
+                Ok(Some(stored)) if stored == *event => {}
+                Ok(_) => anyhow::bail!(
+                    "Accepted event {} is absent after database save returned {:?}",
                     event.id,
-                    save_status,
+                    status
+                ),
+                Err(e) => anyhow::bail!(
+                    "Failed to verify accepted event {} after database save: {}",
+                    event.id,
                     e
-                ));
+                ),
             }
         }
 
         tracing::trace!(
             event_id = %event.id,
             kind = event.kind.as_u16(),
-            save_status = ?save_status,
+            save_status = ?status,
             ?context,
-            "Saved accepted event to main database"
+            ?outcome,
+            "Applied accepted event to main database"
         );
 
-        Ok(())
+        Ok(outcome)
     }
 }

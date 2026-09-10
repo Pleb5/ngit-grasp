@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, ValueEnum};
+use ipnet::IpNet;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,6 +17,10 @@ const DEFAULT_DELETION_REQUEST_RETENTION_UNUSED_UNSERVED_GATING_ADDITIONAL_SECS:
 const DEFAULT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS: u64 = 270 * 24 * 60 * 60;
 const DEFAULT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS: u64 =
     90 * 24 * 60 * 60;
+const DEFAULT_USER_INDEX_RELAYS: &str =
+    "wss://purplepag.es,wss://index.hzrd149.com,wss://indexer.coracle.social";
+const DEFAULT_SYNC_PLUS_FALLBACK_RELAYS: &str =
+    "wss://relay.ditto.pub,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net";
 
 /// Whitelist entry for repository/archive filtering
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,12 +325,22 @@ pub struct Config {
     #[arg(long, env = "NGIT_DOMAIN")]
     pub domain: String,
 
+    /// Public URL path where this instance is mounted.
+    ///
+    /// Use `/` for a domain-root deployment or an absolute path such as
+    /// `/grasp` when sharing a domain with another service.
+    #[arg(long, env = "NGIT_BASE_PATH", default_value = "/")]
+    pub base_path: String,
+
     /// Relay operator's nsec (private key) for signing and authentication.
     ///
     /// Used for:
+    /// - NIP-05 `_@domain` well-known identity when served at the domain root
+    /// - Signing the minimal kind-0 bot profile and kind-10002 relay list published at startup
+    /// - Trusted admission of service events authored by this identity (for example, ngit-ci)
     /// - NIP-11 relay information document (pubkey field derived from this nsec)
     /// - NIP-42 authentication when syncing from other relays
-    /// - Future: signing events, WoT-based rate limiting of syncing relays
+    /// - Future: WoT-based rate limiting of syncing relays
     ///
     /// Loaded from the `relay_owner_nsec` systemd credential,
     /// `NGIT_RELAY_OWNER_NSEC`, or `.relay-owner.nsec`; never accepted on argv.
@@ -352,9 +367,26 @@ pub struct Config {
     #[arg(long, env = "NGIT_RELAY_DATA_PATH", default_value = "./data/relay")]
     pub relay_data_path: String,
 
+    /// Restrict automatic startup integrity passes to these repository identifiers.
+    ///
+    /// Empty by default, which checks every installed identifier family. This is
+    /// intended only for staged validation before a full production sweep.
+    #[arg(
+        long,
+        env = "NGIT_STARTUP_INTEGRITY_IDENTIFIERS",
+        value_delimiter = ','
+    )]
+    pub startup_integrity_identifiers: Vec<String>,
+
     /// Server bind address (IP:PORT)
     #[arg(long, env = "NGIT_BIND_ADDRESS", default_value = "127.0.0.1:7334")]
     pub bind_address: String,
+
+    /// Proxy address ranges allowed to supply client IP forwarding headers.
+    ///
+    /// Empty by default so forwarded headers from direct clients are ignored.
+    #[arg(long, env = "NGIT_TRUSTED_PROXY_CIDRS", value_delimiter = ',')]
+    pub trusted_proxy_cidrs: Vec<IpNet>,
 
     /// Database backend type
     #[arg(long, env = "NGIT_DATABASE_BACKEND", value_enum, default_value_t = DatabaseBackend::Lmdb)]
@@ -386,6 +418,41 @@ pub struct Config {
     /// Examples: "relay.example.com" -> "wss://relay.example.com", "wss://relay.example.com" -> unchanged
     #[arg(long, env = "NGIT_SYNC_BOOTSTRAP_RELAY_URL")]
     pub sync_bootstrap_relay_url: Option<String>,
+
+    /// Enable GRASP-03 Sync+ mailbox discovery on top of proactive GRASP-02 sync.
+    #[arg(
+        long,
+        env = "NGIT_SYNC_PLUS_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub sync_plus_enabled: bool,
+
+    /// Comma-separated relays used to publish the relay-owner identity and to discover
+    /// eligible accepted repository participants' NIP-65 relay lists.
+    #[arg(
+        long,
+        env = "NGIT_USER_INDEX_RELAYS",
+        default_value = DEFAULT_USER_INDEX_RELAYS
+    )]
+    pub user_index_relays: String,
+
+    /// Comma-separated inbox fallbacks for eligible authors whose NIP-65 relay list is absent.
+    #[arg(
+        long,
+        env = "NGIT_SYNC_PLUS_FALLBACK_RELAYS",
+        default_value = DEFAULT_SYNC_PLUS_FALLBACK_RELAYS
+    )]
+    pub sync_plus_fallback_relays: String,
+
+    /// Soft limit on recursive query-frontier members below each event which directly tags
+    /// a repository root. Direct root-tagging events are not counted.
+    #[arg(
+        long,
+        env = "NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT",
+        default_value_t = 500
+    )]
+    pub sync_recursive_descendant_limit: usize,
 
     /// Maximum backoff time in seconds for sync relay reconnection (default: 3600 = 1 hour)
     #[arg(long, env = "NGIT_SYNC_MAX_BACKOFF_SECS", default_value_t = 3600)]
@@ -544,6 +611,29 @@ pub struct Config {
     #[arg(long, env = "NGIT_GRASP06_ENABLE", default_value_t = false)]
     pub grasp06_enable: bool,
 
+    /// Enable GRASP-08 private-service authentication.
+    ///
+    /// When enabled, every Nostr WebSocket session must authenticate with
+    /// NIP-42 and every standard Git Smart HTTP request must carry the
+    /// GRASP-08 repository-scoped NIP-98 credential.
+    #[arg(long, env = "NGIT_PRIVATE_MODE", default_value_t = false)]
+    pub private_mode: bool,
+
+    /// Permanently configured GRASP-08 members as comma-separated npubs.
+    ///
+    /// The effective whitelist also includes NIP-11 owners of relays referenced
+    /// by accepted repository announcements. Required and fail-closed when
+    /// private mode is enabled.
+    #[arg(long, env = "NGIT_PRIVATE_MEMBERS", default_value = "")]
+    pub private_members: String,
+
+    /// Canonical externally visible origin used by GRASP-08 NIP-98 `u` tags.
+    ///
+    /// Set this when TLS terminates upstream or a non-loopback deployment uses
+    /// plain HTTP. When empty, the origin is inferred from `NGIT_DOMAIN`.
+    #[arg(long, env = "NGIT_PRIVATE_PUBLIC_ORIGIN", default_value = "")]
+    pub private_public_origin: String,
+
     /// Repository whitelist: comma-separated list of npub/identifier/npub/identifier entries
     /// Formats: "npub1...", "npub1.../identifier", "identifier"
     /// When set, only announcements matching the whitelist AND listing the service are accepted
@@ -591,7 +681,24 @@ pub struct Config {
     #[arg(long, env = "NGIT_MAX_CONNECTIONS")]
     pub max_connections: Option<usize>,
 
-    /// Log level for application logging
+    /// Maximum active REQ subscriptions per WebSocket connection
+    #[arg(long, env = "NGIT_RELAY_MAX_SUBSCRIPTIONS", default_value_t = 500)]
+    pub relay_max_subscriptions: usize,
+
+    /// Maximum serialized event size in bytes
+    #[arg(
+        long,
+        env = "NGIT_RELAY_MAX_EVENT_SIZE_BYTES",
+        default_value_t = 192 * 1024
+    )]
+    pub relay_max_event_size_bytes: usize,
+
+    /// Per-filter result cap, including when a filter omits limit
+    #[arg(long, env = "NGIT_RELAY_FILTER_LIMIT", default_value_t = 500)]
+    pub relay_filter_limit: usize,
+
+    /// Application log level or an explicit tracing filter expression.
+    /// Bare levels keep dependency logging at warn.
     #[arg(long, env = "NGIT_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
 }
@@ -782,6 +889,59 @@ impl Config {
             .unwrap_or_else(|| format!("{} grasp relay", self.domain))
     }
 
+    /// Whether the public relay endpoint is mounted at the domain root.
+    pub fn is_domain_root(&self) -> bool {
+        self.base_path == "/"
+    }
+
+    /// Scheme-less public service address used in GRASP event matching.
+    ///
+    /// Root deployments return just the configured authority. Path-mounted
+    /// deployments append their canonical base path.
+    pub fn service_address(&self) -> String {
+        let domain = self.domain.trim().trim_end_matches('/');
+        if self.is_domain_root() {
+            domain.to_string()
+        } else {
+            format!("{domain}{}", self.base_path)
+        }
+    }
+
+    /// Remove the configured public mount prefix from an incoming URL path.
+    ///
+    /// The returned path always starts with `/`. The exact non-root mount
+    /// path and its trailing-slash form both map to `/`; sibling prefixes do
+    /// not match.
+    pub fn strip_base_path<'a>(&self, request_path: &'a str) -> Option<&'a str> {
+        if self.is_domain_root() {
+            return Some(request_path);
+        }
+        if request_path == self.base_path
+            || request_path.strip_suffix('/') == Some(self.base_path.as_str())
+        {
+            return Some("/");
+        }
+        request_path.strip_prefix(&self.base_path).and_then(|rest| {
+            if rest.starts_with('/') {
+                Some(rest)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Prefix one root-relative application route with the public mount path.
+    pub fn public_path(&self, route: &str) -> String {
+        debug_assert!(route.starts_with('/'));
+        if self.is_domain_root() {
+            route.to_string()
+        } else if route == "/" {
+            self.base_path.clone()
+        } else {
+            format!("{}{route}", self.base_path)
+        }
+    }
+
     /// Get effective git data path
     /// Returns a temp directory when using memory backend with default path, otherwise the configured path
     pub fn effective_git_data_path(&self) -> String {
@@ -807,6 +967,43 @@ impl Config {
             .as_ref()
             .context("relay_owner_nsec not set (should be set by Config::load())")?;
         Keys::parse(nsec).context("Invalid relay_owner_nsec format")?;
+
+        let normalized_base_path = Url::parse(&format!(
+            "https://base-path-validation.invalid{}",
+            self.base_path
+        ))
+        .ok()
+        .map(|url| url.path().to_string());
+        if !self.base_path.starts_with('/')
+            || (self.base_path.len() > 1 && self.base_path.ends_with('/'))
+            || self.base_path.contains("//")
+            || self.base_path.contains(['?', '#'])
+            || self
+                .base_path
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+            || normalized_base_path.as_deref() != Some(self.base_path.as_str())
+        {
+            return Err(anyhow!(
+                "NGIT_BASE_PATH must be '/' or a normalized absolute URL path without a trailing slash, empty segment, query, fragment, '.' or '..'"
+            ));
+        }
+
+        let mut startup_integrity_identifiers = std::collections::HashSet::new();
+        for identifier in &self.startup_integrity_identifiers {
+            if !crate::git::validate_repository_identifier(identifier) {
+                return Err(anyhow!(
+                    "NGIT_STARTUP_INTEGRITY_IDENTIFIERS contains invalid repository identifier {:?}",
+                    identifier
+                ));
+            }
+            if !startup_integrity_identifiers.insert(identifier) {
+                return Err(anyhow!(
+                    "NGIT_STARTUP_INTEGRITY_IDENTIFIERS contains duplicate repository identifier {:?}",
+                    identifier
+                ));
+            }
+        }
 
         // Validate archive configuration
         let archive_whitelist = WhitelistEntry::parse_whitelist(&self.archive_whitelist);
@@ -843,6 +1040,38 @@ impl Config {
         // Validate repository whitelist configuration
         let repository_whitelist = WhitelistEntry::parse_whitelist(&self.repository_whitelist);
 
+        let private_members = self.parse_private_members()?;
+        if self.private_mode && private_members.is_empty() {
+            return Err(anyhow!(
+                "NGIT_PRIVATE_MODE=true requires at least one npub in NGIT_PRIVATE_MEMBERS"
+            ));
+        }
+        if !self.private_mode && !private_members.is_empty() {
+            return Err(anyhow!(
+                "NGIT_PRIVATE_MEMBERS requires NGIT_PRIVATE_MODE=true"
+            ));
+        }
+        if self.private_mode && self.grasp06_enable {
+            return Err(anyhow!(
+                "NGIT_PRIVATE_MODE=true cannot be combined with NGIT_GRASP06_ENABLE=true because \
+                 the GRASP-06 contributor endpoint is intentionally unauthenticated"
+            ));
+        }
+        if !self.private_public_origin.trim().is_empty() {
+            let origin = Url::parse(self.private_public_origin.trim())
+                .context("NGIT_PRIVATE_PUBLIC_ORIGIN must be an absolute URL")?;
+            if !matches!(origin.scheme(), "http" | "https")
+                || origin.host_str().is_none()
+                || origin.path() != "/"
+                || origin.query().is_some()
+                || origin.fragment().is_some()
+            {
+                return Err(anyhow!(
+                    "NGIT_PRIVATE_PUBLIC_ORIGIN must be an http(s) origin without a path, query, or fragment"
+                ));
+            }
+        }
+
         if self.holding_retention_secs == 0 {
             return Err(anyhow!(
                 "NGIT_HOLDING_RETENTION_SECS must be greater than 0"
@@ -852,6 +1081,12 @@ impl Config {
         if self.holding_cleanup_interval_secs == 0 {
             return Err(anyhow!(
                 "NGIT_HOLDING_CLEANUP_INTERVAL_SECS must be greater than 0"
+            ));
+        }
+
+        if self.sync_recursive_descendant_limit == 0 {
+            return Err(anyhow!(
+                "NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT must be greater than 0"
             ));
         }
 
@@ -883,6 +1118,24 @@ impl Config {
             "used",
         )?;
 
+        let relay_limits = [
+            ("NGIT_RELAY_MAX_SUBSCRIPTIONS", self.relay_max_subscriptions),
+            (
+                "NGIT_RELAY_MAX_EVENT_SIZE_BYTES",
+                self.relay_max_event_size_bytes,
+            ),
+            ("NGIT_RELAY_FILTER_LIMIT", self.relay_filter_limit),
+        ];
+        if let Some((name, _)) = relay_limits.iter().find(|(_, value)| *value == 0) {
+            return Err(anyhow!("{name} must be greater than 0"));
+        }
+
+        if self.relay_max_event_size_bytes > 5 * 1024 * 1024 {
+            return Err(anyhow!(
+                "NGIT_RELAY_MAX_EVENT_SIZE_BYTES must not exceed the 5 MiB WebSocket message limit"
+            ));
+        }
+
         // Fatal error: repository_whitelist with archive_read_only=true (incompatible)
         if !repository_whitelist.is_empty() {
             let read_only = self.archive_read_only.unwrap_or(archive_enabled);
@@ -913,6 +1166,48 @@ impl Config {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// Parse the comma-separated user-index relay URLs.
+    pub fn parse_user_index_relays(&self) -> Vec<String> {
+        self.user_index_relays
+            .split(',')
+            .map(str::trim)
+            .filter(|relay| !relay.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Parse the comma-separated Sync+ fallback relay URLs.
+    pub fn parse_sync_plus_fallback_relays(&self) -> Vec<String> {
+        self.sync_plus_fallback_relays
+            .split(',')
+            .map(str::trim)
+            .filter(|relay| !relay.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Parse the GRASP-08 service-wide member whitelist.
+    ///
+    /// Unlike repository/archive curation lists, malformed private members are
+    /// fatal: skipping an access-control entry would silently lock a user out.
+    pub fn parse_private_members(&self) -> Result<Vec<PublicKey>> {
+        self.private_members
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if !value.starts_with("npub1") {
+                    return Err(anyhow!(
+                        "Invalid NGIT_PRIVATE_MEMBERS entry '{value}': expected an npub"
+                    ));
+                }
+                PublicKey::from_bech32(value).with_context(|| {
+                    format!("Invalid npub in NGIT_PRIVATE_MEMBERS entry '{value}'")
+                })
+            })
             .collect()
     }
 
@@ -1035,17 +1330,24 @@ impl Config {
 
         Self {
             domain: "localhost:7334".to_string(),
+            base_path: "/".to_string(),
             relay_owner_nsec: Some(nsec),
             relay_name_override: Some("test relay".to_string()),
             relay_description: "test description".to_string(),
             git_data_path: "./test_data/git".to_string(),
             relay_data_path: "./test_data/relay".to_string(),
+            startup_integrity_identifiers: Vec::new(),
             bind_address: "127.0.0.1:7334".to_string(),
+            trusted_proxy_cidrs: Vec::new(),
             database_backend: DatabaseBackend::Memory,
             metrics_enabled: true,
             metrics_connection_per_ip_abuse_threshold: 10,
             metrics_top_n_repos: 10,
             sync_bootstrap_relay_url: None,
+            sync_plus_enabled: true,
+            user_index_relays: DEFAULT_USER_INDEX_RELAYS.to_string(),
+            sync_plus_fallback_relays: DEFAULT_SYNC_PLUS_FALLBACK_RELAYS.to_string(),
+            sync_recursive_descendant_limit: 500,
             sync_max_backoff_secs: 3600,
             sync_disconnect_check_interval_secs: 60,
             sync_base_backoff_secs: 5,
@@ -1070,12 +1372,18 @@ impl Config {
             archive_grasp_services: String::new(),
             archive_read_only: None,
             grasp06_enable: false,
+            private_mode: false,
+            private_members: String::new(),
+            private_public_origin: String::new(),
             repository_whitelist: String::new(),
             repository_blacklist: String::new(),
             blacklist_auto_restore: false,
             event_blacklist: String::new(),
             deletion_request_disrespector: false,
             max_connections: None,
+            relay_max_subscriptions: 500,
+            relay_max_event_size_bytes: 192 * 1024,
+            relay_filter_limit: 500,
             log_level: "debug".to_string(),
         }
     }
@@ -1123,6 +1431,7 @@ fn secure_secret_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
     use std::sync::Mutex;
 
     static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1131,9 +1440,260 @@ mod tests {
     fn test_default_values() {
         let config = Config::for_testing();
         assert_eq!(config.domain, "localhost:7334");
+        assert_eq!(config.base_path, "/");
         assert_eq!(config.bind_address, "127.0.0.1:7334");
+        assert!(config.trusted_proxy_cidrs.is_empty());
+        assert!(config.startup_integrity_identifiers.is_empty());
         // for_testing() uses Memory, but the actual default is Lmdb
         assert_eq!(config.database_backend, DatabaseBackend::Memory);
+    }
+
+    #[test]
+    fn startup_integrity_scope_parses_and_validates() {
+        let config = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--startup-integrity-identifiers",
+            "repo-one,repo-two",
+        ])
+        .expect("startup integrity scope should parse");
+
+        assert_eq!(
+            config.startup_integrity_identifiers,
+            ["repo-one", "repo-two"]
+        );
+
+        let invalid = Config {
+            startup_integrity_identifiers: vec!["../escape".to_owned()],
+            ..Config::for_testing()
+        };
+        assert!(invalid.validate().is_err());
+
+        let duplicate = Config {
+            startup_integrity_identifiers: vec!["repo".to_owned(), "repo".to_owned()],
+            ..Config::for_testing()
+        };
+        assert!(duplicate.validate().is_err());
+    }
+
+    #[test]
+    fn base_path_parses_and_builds_public_routes() {
+        let config = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--base-path",
+            "/services/grasp",
+        ])
+        .expect("base path should parse");
+
+        assert_eq!(config.base_path, "/services/grasp");
+        assert_eq!(config.service_address(), "example.com/services/grasp");
+        assert_eq!(config.public_path("/"), "/services/grasp");
+        assert_eq!(
+            config.public_path("/npub/repo.git"),
+            "/services/grasp/npub/repo.git"
+        );
+        assert_eq!(config.strip_base_path("/services/grasp"), Some("/"));
+        assert_eq!(
+            config.strip_base_path("/services/grasp/npub/repo.git"),
+            Some("/npub/repo.git")
+        );
+        assert_eq!(config.strip_base_path("/services/graspy"), None);
+    }
+
+    #[test]
+    fn base_path_validation_rejects_ambiguous_paths() {
+        for base_path in [
+            "grasp",
+            "/grasp/",
+            "/grasp//relay",
+            "/grasp/../relay",
+            "/grasp/%2e%2e/relay",
+            "/grasp?mode=relay",
+            "/grasp#relay",
+        ] {
+            let config = Config {
+                base_path: base_path.to_string(),
+                ..Config::for_testing()
+            };
+            let error = config
+                .validate()
+                .expect_err("ambiguous base path must fail validation");
+            assert!(error.to_string().contains("NGIT_BASE_PATH"), "{base_path}");
+        }
+    }
+
+    #[test]
+    fn test_trusted_proxy_cidrs_parse_from_cli() {
+        let config = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--trusted-proxy-cidrs",
+            "127.0.0.1/32,10.0.0.0/8,2001:db8::/32",
+        ])
+        .expect("trusted proxy CIDRs should parse");
+
+        assert_eq!(config.trusted_proxy_cidrs.len(), 3);
+        assert!(config.trusted_proxy_cidrs[0].contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(config.trusted_proxy_cidrs[1].contains(&"10.2.3.4".parse::<IpAddr>().unwrap()));
+        assert!(config.trusted_proxy_cidrs[2].contains(&"2001:db8::1".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn test_trusted_proxy_cidrs_reject_invalid_networks() {
+        let error = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--trusted-proxy-cidrs",
+            "127.0.0.1/32,not-a-network",
+        ])
+        .expect_err("invalid trusted proxy CIDRs must stop startup");
+
+        assert!(error.to_string().contains("not-a-network"));
+    }
+
+    #[test]
+    fn test_trusted_proxy_cidrs_parse_from_environment() {
+        const VARIABLE: &str = "NGIT_TRUSTED_PROXY_CIDRS";
+        let _environment_guard = CONFIG_ENV_LOCK.lock().expect("lock must not be poisoned");
+        let original = std::env::var_os(VARIABLE);
+        std::env::set_var(VARIABLE, "127.0.0.1/32,::1/128");
+
+        let result = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"]);
+
+        match original {
+            Some(value) => std::env::set_var(VARIABLE, value),
+            None => std::env::remove_var(VARIABLE),
+        }
+
+        let config = result.expect("trusted proxy CIDRs should parse from the environment");
+        assert_eq!(config.trusted_proxy_cidrs.len(), 2);
+    }
+
+    #[test]
+    fn relay_hardening_defaults_are_explicit() {
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("relay hardening defaults should parse");
+
+        assert_eq!(config.relay_max_subscriptions, 500);
+        assert_eq!(config.relay_max_event_size_bytes, 192 * 1024);
+        assert_eq!(config.relay_filter_limit, 500);
+    }
+
+    #[test]
+    fn user_index_relay_defaults_are_explicit() {
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("user-index relay defaults should parse");
+
+        assert_eq!(
+            config.parse_user_index_relays(),
+            vec![
+                "wss://purplepag.es",
+                "wss://index.hzrd149.com",
+                "wss://indexer.coracle.social",
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_plus_fallback_defaults_and_empty_override_are_explicit() {
+        let default = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("Sync+ fallback defaults should parse");
+        assert_eq!(
+            default.parse_sync_plus_fallback_relays(),
+            vec![
+                "wss://relay.ditto.pub",
+                "wss://relay.damus.io",
+                "wss://nos.lol",
+                "wss://relay.primal.net",
+            ]
+        );
+
+        let disabled = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--sync-plus-fallback-relays=",
+        ])
+        .expect("empty Sync+ fallback override should parse");
+        assert!(disabled.parse_sync_plus_fallback_relays().is_empty());
+    }
+
+    #[test]
+    fn sync_plus_is_enabled_by_default_and_can_be_disabled() {
+        let default = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("Sync+ default should parse");
+        assert!(default.sync_plus_enabled);
+
+        let disabled = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--sync-plus-enabled=false",
+        ])
+        .expect("Sync+ opt-out should parse");
+        assert!(!disabled.sync_plus_enabled);
+    }
+
+    #[test]
+    fn recursive_descendant_limit_defaults_to_500_and_accepts_small_soak_values() {
+        let default = Config::try_parse_from(["ngit-grasp", "--domain", "example.com"])
+            .expect("recursive descendant default should parse");
+        assert_eq!(default.sync_recursive_descendant_limit, 500);
+
+        let tiny = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--sync-recursive-descendant-limit=3",
+        ])
+        .expect("tiny recursive descendant limit should parse");
+        assert_eq!(tiny.sync_recursive_descendant_limit, 3);
+    }
+
+    #[test]
+    fn recursive_descendant_limit_must_be_positive() {
+        let mut config = Config::for_testing();
+        config.sync_recursive_descendant_limit = 0;
+
+        let error = config.validate().expect_err("zero limit must be rejected");
+        assert!(error
+            .to_string()
+            .contains("NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT must be greater than 0"));
+    }
+
+    #[test]
+    fn user_index_relays_parse_cli_list_and_ignore_empty_entries() {
+        let config = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "example.com",
+            "--user-index-relays",
+            " wss://one.example ,, wss://two.example, ",
+        ])
+        .expect("user-index relay override should parse");
+
+        assert_eq!(
+            config.parse_user_index_relays(),
+            vec!["wss://one.example", "wss://two.example"]
+        );
+    }
+
+    #[test]
+    fn event_limit_cannot_exceed_websocket_limit() {
+        let mut config = Config::for_testing();
+        config.relay_max_event_size_bytes = 5 * 1024 * 1024 + 1;
+
+        let error = config
+            .validate()
+            .expect_err("inconsistent size limits must fail");
+        assert!(error
+            .to_string()
+            .contains("NGIT_RELAY_MAX_EVENT_SIZE_BYTES must not exceed"));
     }
 
     #[test]

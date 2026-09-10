@@ -1,6 +1,6 @@
 [package]
 name = "ngit-grasp"
-version = "2.0.0"
+version = "3.0.1"
 edition = "2021"
 authors = ["ngit-grasp contributors"]
 license = "MIT"
@@ -18,33 +18,36 @@ http-body-util = "0.1"
 
 # Nostr
 #
-# These are prerelease (alpha) requirements and are pinned exactly with `=`.
-# Cargo treats `"0.45.0-alpha.8"` as `^0.45.0-alpha.8`, which accepts *any*
-# later prerelease of 0.45.0 even though alphas carry no compatibility
-# guarantee (alpha.4 deleted the `nostr-relay-builder` crate outright). Exact
-# pins keep lockfile-less builds - `cargo install`, downstream consumers of the
-# `ngit_grasp` library - on the version this tree is tested against.
-# Relax to caret requirements once 0.45.0 is released.
-nostr = "=0.45.0-alpha.8"
+# The stable 0.45 series contains the upstream NEG-OPEN handling fix used by
+# the embedded relay. Caret requirements accept compatible patch releases.
+nostr = "0.45.0"
 # `local-relay` carries the embedded relay implementation, previously the
 # separate `nostr-relay-builder` crate.
-nostr-sdk = { version = "=0.45.0-alpha.8", features = ["local-relay"] }
-nostr-lmdb = "=0.45.0-alpha.8"
-nostr-memory = "=0.45.0-alpha.8"
+nostr-sdk = { version = "0.45.0", features = ["local-relay"] }
+nostr-lmdb = "0.45.0"
+nostr-memory = "0.45.0"
 
 # Utilities
 # SHA-1 for the `Sec-WebSocket-Accept` handshake. `nostr` uses this same crate
-# internally but stopped re-exporting it as `nostr::hashes` in 0.45.0-alpha.8,
+# internally but stopped re-exporting it as `nostr::hashes` in 0.45,
 # so depend on it directly rather than pulling in a second hash implementation.
 bitcoin_hashes = "0.14"
 futures-util = "0.3"
+tokio-tungstenite = { version = "0.28", default-features = false }
+# Message type in `nostr-sdk`'s `WebSocketTransport` signatures, which the
+# in-process self-subscription transport implements. `nostr-sdk` does not
+# re-export it. No features requested: the build keeps whatever `nostr-sdk`
+# already selects.
+async-wsocket = { version = "0.17", default-features = false }
 base64 = "0.22"
 flate2 = "1.0"
 tar = "0.4"
 fs2 = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
 
 # Metrics
-prometheus = "0.14"
+prometheus = { version = "0.14", features = ["process"] }
 dashmap = "6"
 lazy_static = "1.4"
 
@@ -74,6 +77,7 @@ async-trait = "0.1"
 
 # Temporary directories (used for GRASP-06 empty-repo synthesis)
 tempfile = "3"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 
 # Git (for future use)
 # git-http-backend = "0.3"
@@ -81,9 +85,10 @@ tempfile = "3"
 [dev-dependencies]
 # Testing
 grasp-audit = { path = "grasp-audit", version = "0.2.0" }
-nostr-database = "=0.45.0-alpha.8"
+nostr-database = "0.45.0"
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+tokio = { version = "1.35", features = ["full", "test-util"] }
+tokio-tungstenite = "0.28.0"
 
 [lib]
 name = "ngit_grasp"

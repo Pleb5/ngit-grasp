@@ -6,19 +6,24 @@
 //! This module subscribes to relevant event kinds on our own relay and
 //! batches updates before sending them to the SyncManager.
 //!
-//! See `docs/explanation/grasp-02-proactive-sync-v4.md` for full design details.
+//! See `docs/explanation/grasp-02-proactive-sync.md` for full design details.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::Timestamp;
 use nostr_sdk::prelude::*;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::nostr::SharedDatabase;
+use crate::sync::in_process_transport::InProcessRelayTransport;
 
-use super::{AddFilters, RepoSyncIndex, RepoSyncNeeds, SyncLevel};
+use super::{AddFilters, RepoSyncIndex, RepoSyncNeeds, RootCandidateIndex, SyncLevel};
+
+/// Counts remain complete while remotely influenced log samples stay bounded.
+const LOG_COLLECTION_SAMPLE_SIZE: usize = 5;
 
 // =============================================================================
 // LoopControl - Result of notification processing
@@ -40,6 +45,12 @@ enum LoopControl {
 struct PendingUpdates {
     /// Repos discovered since last batch, keyed by repo addressable ref
     repos: HashMap<String, RepoSyncNeeds>,
+    /// Latest announcement relay set for each addressable repository.
+    ///
+    /// Root events add work without changing ownership. Announcements replace
+    /// relay ownership, so keeping that distinction prevents obsolete URLs
+    /// from becoming permanent members of the sync index.
+    relay_replacements: HashMap<String, HashSet<String>>,
 }
 
 impl PendingUpdates {
@@ -47,23 +58,38 @@ impl PendingUpdates {
     fn new() -> Self {
         Self {
             repos: HashMap::new(),
+            relay_replacements: HashMap::new(),
         }
     }
 
-    /// Add or update a repo with its relays and root events
-    fn add_repo(
-        &mut self,
-        repo_id: String,
-        relays: HashSet<String>,
-        root_events: HashSet<EventId>,
-    ) {
-        let entry = self.repos.entry(repo_id).or_insert_with(|| RepoSyncNeeds {
-            relays: HashSet::new(),
-            root_events: HashSet::new(),
-            sync_level: SyncLevel::Full,
-        });
-        entry.relays.extend(relays);
-        entry.root_events.extend(root_events);
+    /// Record the latest addressable announcement for a repository.
+    fn replace_announcement_relays(&mut self, repo_id: String, relays: HashSet<String>) {
+        let entry = self
+            .repos
+            .entry(repo_id.clone())
+            .or_insert_with(|| RepoSyncNeeds {
+                relays: HashSet::new(),
+                root_events: HashSet::new(),
+                sync_level: SyncLevel::Full,
+            });
+        entry.relays = relays.clone();
+        self.relay_replacements.insert(repo_id, relays);
+    }
+
+    /// Add root-event work without changing announcement relay ownership.
+    fn add_root_event(&mut self, repo_id: String, relays: HashSet<String>, event_id: EventId) {
+        let entry = self
+            .repos
+            .entry(repo_id.clone())
+            .or_insert_with(|| RepoSyncNeeds {
+                relays: HashSet::new(),
+                root_events: HashSet::new(),
+                sync_level: SyncLevel::Full,
+            });
+        if !self.relay_replacements.contains_key(&repo_id) {
+            entry.relays.extend(relays);
+        }
+        entry.root_events.insert(event_id);
     }
 
     /// Check if there are any pending updates
@@ -72,8 +98,16 @@ impl PendingUpdates {
     }
 
     /// Take all pending updates, leaving empty
-    fn take(&mut self) -> HashMap<String, RepoSyncNeeds> {
-        std::mem::take(&mut self.repos)
+    fn take(
+        &mut self,
+    ) -> (
+        HashMap<String, RepoSyncNeeds>,
+        HashMap<String, HashSet<String>>,
+    ) {
+        (
+            std::mem::take(&mut self.repos),
+            std::mem::take(&mut self.relay_replacements),
+        )
     }
 }
 
@@ -90,7 +124,8 @@ fn dirty_relays(updates: &HashMap<String, RepoSyncNeeds>) -> HashSet<String> {
 
 /// Subscribes to own relay's events to discover repos needing sync
 ///
-/// The SelfSubscriber connects to our own relay and monitors for:
+/// The SelfSubscriber attaches to our own embedded relay in-process (see
+/// [`InProcessRelayTransport`]) and monitors for:
 /// - 30617 (Repository Announcements) - to discover repos listing our relay
 /// - 1617 (Patches) - root events referencing repos
 /// - 1618 (Issues) - root events referencing repos
@@ -98,18 +133,24 @@ fn dirty_relays(updates: &HashMap<String, RepoSyncNeeds>) -> HashSet<String> {
 ///
 /// Note: 30618 is NOT subscribed to here (per v4 spec - only synced from remote relays)
 pub struct SelfSubscriber {
-    /// Our own relay URL (to connect to)
+    /// Our own relay URL
+    ///
+    /// Identifies the relay within the client's pool and appears in logs. The
+    /// in-process transport never dials it.
     own_relay_url: String,
     /// Our service domain (for filtering relevant repos)
     relay_domain: String,
     /// Shared index of repos to sync
     repo_sync_index: RepoSyncIndex,
+    root_candidate_index: RootCandidateIndex,
     /// Channel to send AddFilters actions to SyncManager
     action_tx: mpsc::Sender<AddFilters>,
     /// Last time we connected - used for since filter on reconnect
     last_connected: Option<Timestamp>,
     /// Database for querying existing events on startup
     database: SharedDatabase,
+    /// Our own embedded relay, attached to in-process for the live feed
+    local_relay: LocalRelay,
 }
 
 impl SelfSubscriber {
@@ -121,20 +162,25 @@ impl SelfSubscriber {
     /// * `repo_sync_index` - Shared index to update with discovered repos
     /// * `action_tx` - Channel to send AddFilters actions to the SyncManager
     /// * `database` - Database for querying existing events on startup
+    /// * `local_relay` - Our own embedded relay, attached to in-process
     pub fn new(
         own_relay_url: String,
         relay_domain: String,
         repo_sync_index: RepoSyncIndex,
+        root_candidate_index: RootCandidateIndex,
         action_tx: mpsc::Sender<AddFilters>,
         database: SharedDatabase,
+        local_relay: LocalRelay,
     ) -> Self {
         Self {
             own_relay_url,
             relay_domain,
             repo_sync_index,
+            root_candidate_index,
             action_tx,
             last_connected: None,
             database,
+            local_relay,
         }
     }
 
@@ -191,7 +237,7 @@ impl SelfSubscriber {
         for event in announcements.iter() {
             if let Some(repo_id) = Self::extract_repo_id(event) {
                 let relays = Self::extract_relay_urls(event);
-                pending.add_repo(repo_id, relays, HashSet::new());
+                pending.replace_announcement_relays(repo_id, relays);
                 announcements_loaded += 1;
             }
         }
@@ -205,6 +251,10 @@ impl SelfSubscriber {
                     .or_insert_with(|| RepoSyncNeeds {
                         relays: HashSet::new(),
                         root_events: HashSet::new(),
+                        // Stage relay ownership while root reconstruction is
+                        // still in progress. process_batch performs the one
+                        // existing Full promotion after the complete startup
+                        // batch has been assembled.
                         sync_level: SyncLevel::StateOnly,
                     });
                 entry.relays.extend(needs.relays.clone());
@@ -270,12 +320,12 @@ impl SelfSubscriber {
                         // 30617 announcements don't contribute to root_events - those are
                         // the 1617/1618/1621 event IDs that get added when we receive
                         // root events via handle_root_event. See mod.rs:71 for details.
-                        pending.add_repo(repo_id.clone(), relays.clone(), HashSet::new());
-                        tracing::info!(
+                        pending.replace_announcement_relays(repo_id.clone(), relays.clone());
+                        tracing::debug!(
                             event_id = %event.id,
                             repo_id = %repo_id,
                             relay_count = relays.len(),
-                            relays = ?relays,
+                            relay_sample = ?relays.iter().take(LOG_COLLECTION_SAMPLE_SIZE).collect::<Vec<_>>(),
                             "[DIAG] Queued 30617 announcement for batch processing"
                         );
                     }
@@ -359,13 +409,20 @@ impl SelfSubscriber {
 
     /// Main run loop
     ///
-    /// Connects to own relay, subscribes to relevant event kinds,
-    /// and batches updates before processing them.
+    /// Attaches to our own relay in-process, subscribes to relevant event
+    /// kinds, and batches updates before processing them.
     ///
     /// The optional shutdown receiver allows graceful termination when
     /// received via the broadcast channel.
     pub async fn run(mut self, mut shutdown_rx: Option<broadcast::Receiver<()>>) {
-        let client = Client::default();
+        // Attach to the embedded relay directly rather than dialling our own
+        // public listener. A private instance's NIP-42 gate would refuse that
+        // dial, stalling every runtime discovery until the next restart; the
+        // in-process attachment also removes a network round trip and a
+        // reconnect loop against ourselves in public mode.
+        let client = Client::builder()
+            .websocket_transport(InProcessRelayTransport::new(self.local_relay.clone()))
+            .build();
 
         // Add own relay
         if let Err(e) = client.add_relay(&self.own_relay_url).await {
@@ -490,33 +547,12 @@ impl SelfSubscriber {
     /// then updates the RepoSyncIndex with the event ID AND adds to pending
     /// so that Layer 3 filters will be created in the next batch.
     async fn handle_root_event(&self, event: &Event, pending: &mut PendingUpdates) {
-        // Extract 'a' tag to find the repo addressable reference
-        let repo_a_tag = event.tags.iter().find(|tag| {
-            let tag_vec = tag.as_slice();
-            !tag_vec.is_empty() && tag_vec[0] == "a"
-        });
-
-        let repo_ref = match repo_a_tag {
-            Some(tag) => {
-                let tag_vec = tag.as_slice();
-                // Get first value from tag (the 'a' tag value at index 1)
-                if tag_vec.len() >= 2 {
-                    tag_vec[1].clone()
-                } else {
-                    tracing::warn!(
-                        event_id = %event.id,
-                        "Root event has 'a' tag but no content"
-                    );
-                    return;
-                }
-            }
-            None => {
-                tracing::warn!(
-                    event_id = %event.id,
-                    "Root event missing 'a' tag"
-                );
-                return;
-            }
+        let Some(repo_ref) = root_event_repo_ref(event) else {
+            tracing::debug!(
+                event_id = %event.id,
+                "Ignoring root event without a usable 'a' tag"
+            );
+            return;
         };
 
         // Look up repo in repo_sync_index - add root event directly and also to pending
@@ -532,12 +568,22 @@ impl SelfSubscriber {
             // Release lock before modifying pending
             drop(index);
 
+            // Keep compact metadata even while the repository is StateOnly.
+            // Discovery consults the current RepoSyncIndex level, so promotion
+            // activates an already-observed root without a database rescan.
+            self.root_candidate_index.write().await.insert(
+                event.id,
+                super::discovery::AcceptedRoot {
+                    id: event.id,
+                    author: event.pubkey,
+                    repository: repo_ref.clone(),
+                },
+            );
+
             // Also add root event to pending - this ensures batch processing runs
             // and creates Layer 3 filters for events referencing this root event.
             // CRITICAL: Include relays so derive_relay_targets knows where to send filters!
-            let mut root_events = HashSet::new();
-            root_events.insert(event.id);
-            pending.add_repo(repo_ref.clone(), relays.clone(), root_events);
+            pending.add_root_event(repo_ref.clone(), relays.clone(), event.id);
 
             tracing::debug!(
                 event_id = %event.id,
@@ -559,7 +605,7 @@ impl SelfSubscriber {
     /// Updates the RepoSyncIndex with discovered repos, then marks only the
     /// relays changed by this batch for SyncManager recomputation.
     async fn process_batch(&self, pending: &mut PendingUpdates) {
-        let updates = pending.take();
+        let (updates, relay_replacements) = pending.take();
 
         if updates.is_empty() {
             return;
@@ -570,16 +616,18 @@ impl SelfSubscriber {
             "Processing batch of repo updates"
         );
 
-        // Log what repos and relays we discovered
+        // Preserve per-repository details for diagnosis without flooding the
+        // default operational stream; the complete batch count remains info.
         for (repo_id, needs) in &updates {
-            tracing::info!(
+            tracing::debug!(
                 repo_id = %repo_id,
-                relay_urls = ?needs.relays,
+                relay_count = needs.relays.len(),
+                relay_sample = ?needs.relays.iter().take(LOG_COLLECTION_SAMPLE_SIZE).collect::<Vec<_>>(),
                 "Discovered repo with relay URLs"
             );
         }
 
-        let dirty_relays = dirty_relays(&updates);
+        let mut dirty_relays = dirty_relays(&updates);
 
         // Update RepoSyncIndex
         let mut index = self.repo_sync_index.write().await;
@@ -597,7 +645,12 @@ impl SelfSubscriber {
             // already exists as StateOnly (purgatory announcement) and is now being
             // promoted (git data arrived and the event was broadcast via notify_event).
             entry.sync_level = SyncLevel::Full;
-            entry.relays.extend(needs.relays);
+            if let Some(replacement) = relay_replacements.get(&repo_id) {
+                dirty_relays.extend(entry.relays.iter().cloned());
+                entry.relays = replacement.clone();
+            } else {
+                entry.relays.extend(needs.relays);
+            }
             entry.root_events.extend(needs.root_events);
 
             tracing::debug!(
@@ -615,11 +668,9 @@ impl SelfSubscriber {
         // state, avoiding an O(all repositories × all relays) rebuild for
         // every historic batch.
         for relay_url in dirty_relays {
-            // Skip our own relay URL (we're subscribed to ourselves via self-subscription)
-            if relay_url.contains(&self.relay_domain) {
-                continue;
-            }
-
+            // Keep our own relay's dirty signal: SyncManager rejects it as a
+            // sync target, but uses the signal to refresh participant mailbox
+            // inventory after a newly accepted local root arrives.
             let action = AddFilters {
                 relay_url: relay_url.clone(),
                 items: crate::sync::PendingItems::default(),
@@ -633,7 +684,7 @@ impl SelfSubscriber {
                     "Failed to send AddFilters action"
                 );
             } else {
-                tracing::info!(
+                tracing::debug!(
                     relay = %relay_url,
                     "Marked relay dirty for SyncManager recomputation"
                 );
@@ -645,6 +696,16 @@ impl SelfSubscriber {
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+fn root_event_repo_ref(event: &Event) -> Option<String> {
+    event.tags.iter().find_map(|tag| {
+        let values = tag.as_slice();
+        (values.first().is_some_and(|name| name == "a"))
+            .then(|| values.get(1).cloned())
+            .flatten()
+            .filter(|coordinate| !coordinate.is_empty())
+    })
+}
 
 /// Convert clone URL to relay URL
 ///
@@ -669,6 +730,106 @@ fn clone_url_to_relay_url(clone_url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    #[test]
+    fn root_event_repo_ref_requires_a_non_empty_coordinate() {
+        let keys = Keys::generate();
+        let missing = EventBuilder::new(Kind::GitIssue, "")
+            .finalize(&keys)
+            .expect("build event without repository tag");
+        let empty = EventBuilder::new(Kind::GitIssue, "")
+            .tag(Tag::custom("a", [""]))
+            .finalize(&keys)
+            .expect("build event with empty repository tag");
+
+        assert_eq!(root_event_repo_ref(&missing), None);
+        assert_eq!(root_event_repo_ref(&empty), None);
+    }
+
+    #[test]
+    fn root_event_repo_ref_returns_the_repository_coordinate() {
+        let keys = Keys::generate();
+        let coordinate = format!("30617:{}:logging", keys.public_key());
+        let event = EventBuilder::new(Kind::GitIssue, "")
+            .tag(Tag::custom("a", [coordinate.clone()]))
+            .finalize(&keys)
+            .expect("build event with repository tag");
+
+        assert_eq!(root_event_repo_ref(&event), Some(coordinate));
+    }
+
+    #[tokio::test]
+    async fn startup_reconstruction_promotes_candidates_only_after_batch_completion() {
+        let keys = Keys::generate();
+        let identifier = "startup-staging";
+        let repo = format!("30617:{}:{identifier}", keys.public_key());
+        let relay = "wss://source.example";
+        let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([Tag::identifier(identifier), Tag::custom("relays", [relay])])
+            .finalize(&keys)
+            .expect("build announcement");
+        let root = EventBuilder::new(Kind::GitIssue, "")
+            .tag(Tag::custom("a", [repo.clone()]))
+            .finalize(&keys)
+            .expect("build root");
+        let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+        database
+            .save_event(&announcement)
+            .await
+            .expect("store announcement");
+        database.save_event(&root).await.expect("store root");
+        let repo_sync_index = Arc::new(RwLock::new(HashMap::new()));
+        let root_candidate_index = Arc::new(RwLock::new(HashMap::new()));
+        let (action_tx, _action_rx) = mpsc::channel(1);
+        let subscriber = SelfSubscriber::new(
+            "ws://127.0.0.1:1".to_string(),
+            "127.0.0.1:1".to_string(),
+            Arc::clone(&repo_sync_index),
+            Arc::clone(&root_candidate_index),
+            action_tx,
+            database,
+            LocalRelay::new(),
+        );
+
+        let mut pending = subscriber.load_existing_events().await;
+        assert_eq!(
+            repo_sync_index.read().await[&repo].sync_level,
+            SyncLevel::StateOnly,
+            "startup reconstruction must not start full sync before the batch is complete"
+        );
+        assert!(root_candidate_index.read().await.contains_key(&root.id));
+        {
+            let candidates = root_candidate_index.read().await;
+            let repositories = repo_sync_index.read().await;
+            assert!(super::super::discovery::accepted_root_candidates(
+                candidates.values(),
+                &repositories,
+            )
+            .is_empty());
+        }
+
+        subscriber.process_batch(&mut pending).await;
+        assert_eq!(
+            repo_sync_index.read().await[&repo].sync_level,
+            SyncLevel::Full
+        );
+        {
+            let candidates = root_candidate_index.read().await;
+            let repositories = repo_sync_index.read().await;
+            assert_eq!(
+                super::super::discovery::accepted_root_candidates(
+                    candidates.values(),
+                    &repositories,
+                )
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>(),
+                vec![root.id]
+            );
+        }
+    }
 
     #[test]
     fn test_clone_url_to_relay_url_https() {
@@ -725,5 +886,40 @@ mod tests {
             ]),
             "a fresh historic batch must not rebuild work for unrelated indexed relays"
         );
+    }
+
+    #[test]
+    fn announcement_replacement_does_not_union_obsolete_relays() {
+        let repo = "30617:owner:repo".to_string();
+        let old = "wss://old.example".to_string();
+        let new = "wss://new.example".to_string();
+        let mut pending = PendingUpdates::new();
+
+        pending.replace_announcement_relays(repo.clone(), HashSet::from([old]));
+        pending.replace_announcement_relays(repo.clone(), HashSet::from([new.clone()]));
+
+        let (updates, replacements) = pending.take();
+        assert_eq!(updates[&repo].relays, HashSet::from([new.clone()]));
+        assert_eq!(replacements[&repo], HashSet::from([new]));
+    }
+
+    #[test]
+    fn root_event_does_not_override_latest_announcement_relays() {
+        let repo = "30617:owner:repo".to_string();
+        let relay = "wss://owner.example".to_string();
+        let root = EventId::from_byte_array([7; 32]);
+        let mut pending = PendingUpdates::new();
+
+        pending.replace_announcement_relays(repo.clone(), HashSet::from([relay.clone()]));
+        pending.add_root_event(
+            repo.clone(),
+            HashSet::from(["wss://stale.example".to_string()]),
+            root,
+        );
+
+        let (updates, replacements) = pending.take();
+        assert_eq!(updates[&repo].relays, HashSet::from([relay.clone()]));
+        assert_eq!(updates[&repo].root_events, HashSet::from([root]));
+        assert_eq!(replacements[&repo], HashSet::from([relay]));
     }
 }

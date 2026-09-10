@@ -2,13 +2,14 @@
 ///
 /// Handles validation of NIP-34 repository announcements (kind 30617)
 /// according to GRASP-01 specification.
-use nostr_sdk::prelude::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag};
+use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag};
 use std::collections::HashSet;
 use std::time::Duration;
 
 use super::PolicyContext;
 use crate::config::Config;
 use crate::nostr::events::{validate_announcement, RepositoryAnnouncement};
+use crate::private::PrivateAccess;
 
 /// Result of announcement policy evaluation
 #[derive(Debug, Clone, PartialEq)]
@@ -30,11 +31,17 @@ pub enum AnnouncementResult {
 pub struct AnnouncementPolicy {
     ctx: PolicyContext,
     config: Config,
+    /// GRASP-08 live effective member set; `Some` only in private mode.
+    private_access: Option<PrivateAccess>,
 }
 
 impl AnnouncementPolicy {
-    pub fn new(ctx: PolicyContext, config: Config) -> Self {
-        Self { ctx, config }
+    pub fn new(ctx: PolicyContext, config: Config, private_access: Option<PrivateAccess>) -> Self {
+        Self {
+            ctx,
+            config,
+            private_access,
+        }
     }
 
     /// Validate a repository announcement event
@@ -47,13 +54,29 @@ impl AnnouncementPolicy {
     /// - `AcceptArchive` if accepted via GRASP-05 archive config
     /// - `Reject` with reason if validation fails
     pub async fn validate(&self, event: &Event) -> AnnouncementResult {
+        // GRASP-08: on a private service, admitting an announcement expands
+        // hosting and — via its referenced relays' NIP-11 owners — the member
+        // set itself. Only a current effective member may therefore introduce
+        // one; the check runs against the live member set at admission time
+        // and covers every arrival path, since all announcement admission
+        // funnels through this method. Removal is not retroactive:
+        // repositories admitted while their author was a member stay hosted.
+        if let Some(access) = &self.private_access {
+            if !access.contains(&event.pubkey) {
+                return AnnouncementResult::Reject(
+                    "Announcement author is not authorized on this private service".to_string(),
+                );
+            }
+        }
+
         // First, try validation (GRASP-01 + GRASP-05)
         let validation_result = validate_announcement(event, &self.config);
 
         match validation_result {
             AnnouncementResult::Reject(reason) => {
                 // Validation failed - check maintainer exception
-                // GRASP-01 Exception: Accept announcements from recursive maintainers
+                // GRASP-01 exception: admit maintainer-discovery candidates.
+                // This does not grant confirmed membership or state authority.
                 match RepositoryAnnouncement::from_event(event.clone()) {
                     Ok(announcement) => {
                         // If this pubkey+identifier has a purgatory entry AND the incoming
@@ -83,7 +106,8 @@ impl AnnouncementPolicy {
                         // announcement never listed this service, so its
                         // replacement must remain eligible for the maintainer
                         // exception instead of being mistaken for a de-list.
-                        let lists_service = announcement.lists_service(&self.config.domain);
+                        let service = self.config.service_address();
+                        let lists_service = announcement.lists_service(&service);
                         if !lists_service {
                             match self
                                 .db_announcement(&event.pubkey, &announcement.identifier)
@@ -95,7 +119,7 @@ impl AnnouncementPolicy {
                                             Ok(current) => current,
                                             Err(_) => return AnnouncementResult::Reject(reason),
                                         };
-                                    if current.lists_service(&self.config.domain) {
+                                    if current.lists_service(&service) {
                                         return AnnouncementResult::Reject(reason);
                                     }
                                 }
@@ -105,10 +129,7 @@ impl AnnouncementPolicy {
                         }
 
                         match self
-                            .is_maintainer_in_any_announcement(
-                                &announcement.identifier,
-                                &event.pubkey,
-                            )
+                            .has_maintainer_discovery_path(&announcement.identifier, &event.pubkey)
                             .await
                         {
                             Ok(true) => AnnouncementResult::AcceptMaintainer,
@@ -152,13 +173,10 @@ impl AnnouncementPolicy {
                                     ))
                                 }
                             };
-                            let current_maintainers: HashSet<&str> =
-                                current.maintainers.iter().map(String::as_str).collect();
-                            let incoming_maintainers: HashSet<&str> = announcement
-                                .maintainers
-                                .iter()
-                                .map(String::as_str)
-                                .collect();
+                            let current_maintainers: HashSet<String> =
+                                current.listed_maintainers().into_iter().collect();
+                            let incoming_maintainers: HashSet<String> =
+                                announcement.listed_maintainers().into_iter().collect();
                             if current_maintainers != incoming_maintainers {
                                 tracing::debug!(
                                     identifier = %announcement.identifier,
@@ -316,10 +334,7 @@ impl AnnouncementPolicy {
         let filter = Filter::new()
             .kind(Kind::GitRepoAnnouncement)
             .author(*pubkey)
-            .custom_tag(
-                SingleLetterTag::lowercase(Alphabet::D),
-                identifier.to_string(),
-            );
+            .custom_tag(SingleLetterTag::LOWERCASE_D, identifier.to_string());
 
         let events: Vec<Event> = match self.ctx.database.query(filter).await {
             Ok(events) => events.into_iter().collect(),
@@ -392,52 +407,43 @@ impl AnnouncementPolicy {
             return Ok(());
         }
 
-        // Create parent directory (npub directory)
-        let parent = repo_path
-            .parent()
-            .ok_or_else(|| format!("Invalid repository path: {}", repo_path.display()))?;
+        let storage = crate::git::storage::LocalGitStorage::new(&self.ctx.git_data_path);
+        let key = crate::git::storage::FamilyKey::sha1(&announcement.identifier)
+            .map_err(|error| error.to_string())?;
+        storage
+            .create_thin_view(&key, &repo_path)
+            .map_err(|error| error.to_string())?;
 
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
-
-        // Initialize bare repository using git command
-        let output = std::process::Command::new("git")
-            .args(["init", "--bare", repo_path.to_str().unwrap()])
-            .output()
-            .map_err(|e| format!("Failed to execute git init: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("git init failed: {}", stderr));
-        }
-
-        tracing::info!("Created bare repository at {}", repo_path.display());
+        tracing::info!("Created thin repository view at {}", repo_path.display());
         Ok(())
     }
 
-    /// Check if a pubkey is listed as a maintainer in any announcement for this identifier
+    /// Check whether a pubkey has an admission path for maintainer discovery.
     ///
-    /// A pubkey is considered a maintainer if:
-    /// 1. They are the owner (pubkey) of an accepted announcement with this identifier, OR
-    /// 2. They are listed in the maintainers tag of ANY announcement with this identifier
+    /// A pubkey qualifies if it authored an accepted announcement with this
+    /// identifier, or any announcement with the identifier currently lists it
+    /// as a maintainer (active `M`/`m` roles or deprecated `maintainers`).
     ///
-    /// This enables accepting announcements from maintainers even when they don't list
-    /// this GRASP server, for maintainer chain discovery and GRASP-02 sync.
+    /// This enables accepting candidate announcements even when they do not
+    /// list this GRASP server, for maintainer dependency discovery and
+    /// GRASP-02 sync. It deliberately includes *invited* pubkeys: their announcement is
+    /// exactly how the relay learns they accepted the role. It is an admission
+    /// and dependency-discovery predicate only; it does not establish
+    /// reciprocal membership or grant repository-state authority.
     ///
     /// Checks both the database (promoted announcements) and purgatory (announcements
     /// waiting for git data). This is necessary because a maintainer's announcement
-    /// (which lists the recursive maintainer) may still be in purgatory when the
-    /// recursive maintainer's announcement arrives.
-    async fn is_maintainer_in_any_announcement(
+    /// (which lists the next candidate) may still be in purgatory when that
+    /// candidate's announcement arrives.
+    async fn has_maintainer_discovery_path(
         &self,
         identifier: &str,
         author: &PublicKey,
     ) -> Result<bool, String> {
         // Query all announcements with this identifier that are already in the database
-        let filter = Filter::new().kind(Kind::GitRepoAnnouncement).custom_tag(
-            SingleLetterTag::lowercase(Alphabet::D),
-            identifier.to_string(),
-        );
+        let filter = Filter::new()
+            .kind(Kind::GitRepoAnnouncement)
+            .custom_tag(SingleLetterTag::LOWERCASE_D, identifier.to_string());
 
         let db_announcements: Vec<Event> = match self.ctx.database.query(filter).await {
             Ok(events) => events.into_iter().collect(),
@@ -472,14 +478,96 @@ impl AnnouncementPolicy {
                 return Ok(true);
             }
 
-            // Check if author is listed in the maintainers tag
+            // Check if the announcement currently lists the author as a maintainer
             if let Ok(announcement) = RepositoryAnnouncement::from_event((*event).clone()) {
-                if announcement.maintainers.contains(&author_hex) {
+                if announcement.listed_maintainers().contains(&author_hex) {
                     return Ok(true);
                 }
             }
         }
 
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag, ToBech32};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn policy(private_access: Option<PrivateAccess>) -> AnnouncementPolicy {
+        let config = Config::for_testing();
+        let ctx = PolicyContext::new_for_test(
+            config.domain.clone(),
+            Arc::new(nostr_memory::MemoryDatabase::unbounded()),
+            PathBuf::new(),
+            Arc::new(crate::purgatory::Purgatory::new(PathBuf::new())),
+            config.clone(),
+        );
+        AnnouncementPolicy::new(ctx, config, private_access)
+    }
+
+    /// A GRASP-01-valid announcement listing the test service in both the
+    /// `clone` and `relays` tags.
+    fn service_announcement(keys: &Keys, domain: &str) -> Event {
+        let npub = keys.public_key().to_bech32().expect("author npub");
+        EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags(vec![
+                Tag::identifier("membership-gate-repo"),
+                Tag::custom(
+                    "clone",
+                    [format!("https://{domain}/{npub}/membership-gate-repo.git")],
+                ),
+                Tag::custom("relays", [format!("wss://{domain}")]),
+            ])
+            .finalize(keys)
+            .expect("signed announcement")
+    }
+
+    #[tokio::test]
+    async fn private_mode_rejects_announcement_from_nonmember_author() {
+        let member = Keys::generate();
+        let outsider = Keys::generate();
+        let policy = policy(Some(PrivateAccess::new([member.public_key()])));
+
+        let event = service_announcement(&outsider, &policy.config.domain);
+        let result = policy.validate(&event).await;
+
+        assert!(
+            matches!(result, AnnouncementResult::Reject(_)),
+            "non-member author must be rejected in private mode: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn private_mode_accepts_announcement_from_member_author() {
+        let member = Keys::generate();
+        let policy = policy(Some(PrivateAccess::new([member.public_key()])));
+
+        let event = service_announcement(&member, &policy.config.domain);
+        let result = policy.validate(&event).await;
+
+        assert_eq!(
+            result,
+            AnnouncementResult::AcceptPurgatory,
+            "member-authored announcement must pass the membership gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_mode_ignores_the_membership_gate() {
+        let author = Keys::generate();
+        let policy = policy(None);
+
+        let event = service_announcement(&author, &policy.config.domain);
+        let result = policy.validate(&event).await;
+
+        assert_eq!(
+            result,
+            AnnouncementResult::AcceptPurgatory,
+            "public mode admission must be unchanged"
+        );
     }
 }

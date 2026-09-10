@@ -12,7 +12,7 @@
 //! `start_on_reservation_*` constructors — the listener stays bound for
 //! the duration of the reservation, eliminating the same-process race.
 
-use nostr_sdk::prelude::ToBech32;
+use nostr_sdk::prelude::{Keys, ToBech32};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -53,6 +53,8 @@ pub struct TestRelay {
     process: Child,
     url: String,
     port: u16,
+    /// Relay-owner identity configured in the subprocess.
+    owner_keys: Keys,
     /// Temporary directory for git repositories
     /// Kept alive for the lifetime of the relay
     _git_data_dir: Option<tempfile::TempDir>,
@@ -62,6 +64,9 @@ pub struct TestRelay {
     _relay_data_dir: Option<tempfile::TempDir>,
     /// Path to relay data directory (for test assertions)
     relay_data_path: PathBuf,
+    /// Options used at start, retained so [`Self::restart`] can respawn
+    /// an identical relay on the same port.
+    options: RelayOptions,
 }
 
 /// Options that the various `start*` constructors fan out into a single
@@ -69,7 +74,13 @@ pub struct TestRelay {
 /// parameters so the call-site changes are mechanical.
 #[derive(Default, Clone)]
 struct RelayOptions {
+    /// Owner identity for the subprocess. `try_start_once` fills this in
+    /// when unset so [`TestRelay::restart`] keeps the same identity, as a
+    /// production restart would.
+    owner_keys: Option<Keys>,
+    base_path: Option<String>,
     bootstrap_relay_url: Option<String>,
+    sync_plus_fallback_relays: Option<String>,
     disable_negentropy: bool,
     archive_all: bool,
     archive_read_only: bool,
@@ -81,6 +92,15 @@ struct RelayOptions {
     relay_data_path: Option<PathBuf>,
     deletion_lifecycle: Option<DeletionLifecycleOptions>,
     rejected_hot_cache_duration_secs: Option<u64>,
+    /// Application log level for tests that observe a diagnostic as an
+    /// ordering barrier. Other fixtures retain the production `info` default.
+    log_level: Option<String>,
+    relay_max_subscriptions: Option<usize>,
+    sync_recursive_descendant_limit: Option<usize>,
+    private_members: Option<String>,
+    /// Explicit NGIT_USER_INDEX_RELAYS value (comma-separated), overriding
+    /// the bootstrap relay's double duty as the sole user-index target.
+    user_index_relays: Option<String>,
     /// Run with the production outbound target policy (reject non-global
     /// event-directed sync targets). The fixture default is permissive
     /// because the entire test infrastructure lives on loopback.
@@ -122,6 +142,35 @@ impl TestRelay {
         Self::start_internal(port::reserve_port(), RelayOptions::default()).await
     }
 
+    /// Start a relay mounted at an explicit public URL path.
+    pub async fn start_at_base_path(base_path: &str) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                base_path: Some(base_path.to_string()),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start one GRASP-08 private service whose static membership contains
+    /// `member`.
+    pub async fn start_private(member: &nostr_sdk::prelude::PublicKey) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                private_members: Some(
+                    member
+                        .to_bech32()
+                        .expect("Failed to encode private test member"),
+                ),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
     /// Start relay with sync from another relay (bootstrap relay)
     ///
     /// # Example
@@ -143,6 +192,138 @@ impl TestRelay {
             port::reserve_port(),
             RelayOptions {
                 bootstrap_relay_url,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay with user-index identity publication disabled.
+    ///
+    /// `start_with_sync` points identity publication at the bootstrap relay.
+    /// Tests making log-based assertions about the bootstrap connection use
+    /// this variant so identity-publication traffic cannot confound them.
+    pub async fn start_with_sync_without_user_index(bootstrap_relay_url: Option<String>) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                user_index_relays: Some(String::new()),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay on a caller-reserved port with user-index
+    /// identity publication disabled. See
+    /// [`Self::start_with_sync_without_user_index`] and
+    /// [`Self::start_on_reservation_with_options`] for the two concerns
+    /// this combines.
+    pub async fn start_on_reservation_with_sync_without_user_index(
+        reservation: PortReservation,
+        bootstrap_relay_url: Option<String>,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                bootstrap_relay_url,
+                user_index_relays: Some(String::new()),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay with application debug diagnostics enabled.
+    ///
+    /// Most integration tests use the production `info` default. This focused
+    /// fixture supports tests that wait on a debug record as an observable
+    /// ordering condition before changing remote state.
+    pub async fn start_with_sync_debug(bootstrap_relay_url: Option<String>) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                log_level: Some("debug".to_string()),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay with a caller-chosen relay-owner identity.
+    ///
+    /// Lets tests stage owner-signed events on other relays before this
+    /// relay boots, e.g. to model an identity that survives on a user-index
+    /// relay after the local database was wiped.
+    pub async fn start_with_sync_and_owner_keys(
+        bootstrap_relay_url: Option<String>,
+        owner_keys: Keys,
+    ) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                owner_keys: Some(owner_keys),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a GRASP-08 private service with an explicit member list, an
+    /// optional sync bootstrap, and a caller-chosen relay-owner identity.
+    ///
+    /// Lets private-to-private sync tests model two services whose member
+    /// sets deliberately differ (e.g. the source service admits the
+    /// mirroring service's owner identity).
+    pub async fn start_private_with_sync_owner_keys_and_members(
+        bootstrap_relay_url: Option<String>,
+        owner_keys: Keys,
+        members: &[nostr_sdk::prelude::PublicKey],
+    ) -> Self {
+        let members = members
+            .iter()
+            .map(|member| {
+                member
+                    .to_bech32()
+                    .expect("Failed to encode private test member")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                owner_keys: Some(owner_keys),
+                private_members: Some(members),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a GRASP-08 private relay whose sole configured member is also
+    /// the relay-owner identity, with user-index relays configured.
+    ///
+    /// Lets tests observe that a private relay seeds its identity locally
+    /// (queryable by the authenticated owner) without ever publishing it to
+    /// the configured user-index relays.
+    pub async fn start_private_with_sync_and_owner_keys(
+        bootstrap_relay_url: Option<String>,
+        owner_keys: Keys,
+    ) -> Self {
+        let member = owner_keys
+            .public_key()
+            .to_bech32()
+            .expect("Failed to encode private test member");
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                bootstrap_relay_url,
+                owner_keys: Some(owner_keys),
+                private_members: Some(member),
                 ..RelayOptions::default()
             },
         )
@@ -184,6 +365,7 @@ impl TestRelay {
             RelayOptions {
                 bootstrap_relay_url,
                 rejected_hot_cache_duration_secs: Some(rejected_hot_cache_duration_secs),
+                log_level: Some("debug".to_string()),
                 ..RelayOptions::default()
             },
         )
@@ -219,6 +401,30 @@ impl TestRelay {
             RelayOptions {
                 archive_all,
                 archive_read_only,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start an archive-all source relay that applies the production
+    /// outbound target policy.
+    ///
+    /// Scenarios that front a source relay with a proxy must list the proxy
+    /// URL in the announcement so the relay under test targets the proxied
+    /// connection. Under the permissive test policy the source itself also
+    /// treats that URL as an event-directed sync target — it is a distinct
+    /// host:port that happens to front the source — and opens its own sync
+    /// traffic through the proxy, contaminating measurements the scenario
+    /// means to attribute to the relay under test alone. The production
+    /// policy rejects non-global event-directed targets, so the source stays
+    /// scenery. Its own hosting, admission, and serving behavior is unchanged.
+    pub async fn start_archive_source_behind_proxy() -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                archive_all: true,
+                enforce_outbound_target_policy: true,
                 ..RelayOptions::default()
             },
         )
@@ -306,6 +512,20 @@ impl TestRelay {
         .await
     }
 
+    /// Start a source relay advertising and enforcing a small per-connection
+    /// subscription budget. Sync scenarios use this to exercise graceful
+    /// degradation paths selected from NIP-11.
+    pub async fn start_with_relay_max_subscriptions(limit: usize) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                relay_max_subscriptions: Some(limit),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
     /// Start a relay with LMDB backend (persistent side DBs on a temp dir).
     pub async fn start_with_lmdb() -> Self {
         Self::start_internal(
@@ -378,6 +598,99 @@ impl TestRelay {
                 git_data_path: Some(git_data_path),
                 relay_data_path: Some(relay_data_path),
                 deletion_request_disrespector,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a syncing relay on a caller-reserved port with persistent
+    /// LMDB storage in explicit directories, so [`Self::restart`] can
+    /// resume from the same data on the same port.
+    pub async fn start_on_reservation_persistent_sync(
+        reservation: PortReservation,
+        bootstrap_relay_url: Option<String>,
+        disable_negentropy: bool,
+        git_data_path: PathBuf,
+        relay_data_path: PathBuf,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                bootstrap_relay_url,
+                disable_negentropy,
+                lmdb_backend: true,
+                git_data_path: Some(git_data_path),
+                relay_data_path: Some(relay_data_path),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a persistent relay with an explicit user-index relay list and
+    /// no sync bootstrap, so identity-publication targets can differ from
+    /// the sync topology and survive [`Self::restart`].
+    pub async fn start_on_reservation_persistent_user_index_relays(
+        reservation: PortReservation,
+        user_index_relays: String,
+        git_data_path: PathBuf,
+        relay_data_path: PathBuf,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                user_index_relays: Some(user_index_relays),
+                lmdb_backend: true,
+                git_data_path: Some(git_data_path),
+                relay_data_path: Some(relay_data_path),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a persistent syncing relay with a small recursive-descendant
+    /// allowance so saturation and restart reconstruction can be exercised.
+    pub async fn start_on_reservation_persistent_sync_with_recursive_limit(
+        reservation: PortReservation,
+        bootstrap_relay_url: Option<String>,
+        disable_negentropy: bool,
+        git_data_path: PathBuf,
+        relay_data_path: PathBuf,
+        recursive_descendant_limit: usize,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                bootstrap_relay_url,
+                disable_negentropy,
+                lmdb_backend: true,
+                git_data_path: Some(git_data_path),
+                relay_data_path: Some(relay_data_path),
+                sync_recursive_descendant_limit: Some(recursive_descendant_limit),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start a persistent syncing relay with an explicit Sync+ fallback set.
+    pub async fn start_on_reservation_persistent_sync_with_fallback(
+        reservation: PortReservation,
+        bootstrap_relay_url: String,
+        fallback_relay_url: String,
+        git_data_path: PathBuf,
+        relay_data_path: PathBuf,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                bootstrap_relay_url: Some(bootstrap_relay_url),
+                sync_plus_fallback_relays: Some(fallback_relay_url),
+                lmdb_backend: true,
+                git_data_path: Some(git_data_path),
+                relay_data_path: Some(relay_data_path),
                 ..RelayOptions::default()
             },
         )
@@ -458,7 +771,9 @@ impl TestRelay {
     async fn try_start_once(reservation: PortReservation, options: &RelayOptions) -> StartOutcome {
         let port = reservation.port();
         let bind_address = format!("127.0.0.1:{}", port);
-        let url = format!("ws://127.0.0.1:{}", port);
+        let base_path = options.base_path.as_deref().unwrap_or("/");
+        let url_path = if base_path == "/" { "" } else { base_path };
+        let url = format!("ws://127.0.0.1:{port}{url_path}");
 
         // Create temporary directories unless caller provided explicit paths.
         let (git_data_dir, git_data_path) = if let Some(path) = options.git_data_path.clone() {
@@ -489,8 +804,12 @@ impl TestRelay {
             .expect("Failed to get grandparent dir")
             .join("ngit-grasp");
 
-        // Give the relay a stable signing identity for NIP-11 and NIP-42.
-        let test_keys = nostr_sdk::prelude::Keys::generate();
+        // Give the relay a stable signing identity for NIP-11 and NIP-42,
+        // reusing the caller-provided identity across restarts.
+        let test_keys = options
+            .owner_keys
+            .clone()
+            .unwrap_or_else(nostr_sdk::prelude::Keys::generate);
         let test_nsec = test_keys
             .secret_key()
             .to_bech32()
@@ -506,6 +825,11 @@ impl TestRelay {
             .env("NGIT_RELAY_DATA_PATH", &relay_data_path)
             .env("NGIT_RELAY_OWNER_NSEC", &test_nsec)
             .env("NGIT_TEST", "1") // Enable test mode: fast timers (200ms batch window, 200ms purgatory sync)
+            // Integration tests must never depend on or send discovery traffic
+            // to the production user-index defaults. A configured loopback
+            // bootstrap below becomes the scenario's sole index source.
+            .env("NGIT_USER_INDEX_RELAYS", "")
+            .env("NGIT_SYNC_PLUS_FALLBACK_RELAYS", "")
             .env("NGIT_SYNC_STARTUP_DELAY_SECS", "0") // No startup delay for faster tests
             .env("NGIT_SYNC_STARTUP_JITTER_MS", "0") // No jitter for tests
             .env("NGIT_SYNC_DISCONNECT_CHECK_INTERVAL_SECS", "1") // Fast reconnect attempts for tests
@@ -525,6 +849,10 @@ impl TestRelay {
             )
             .stderr(Stdio::inherit()); // Inherit stderr for test output
 
+        if let Some(base_path) = &options.base_path {
+            cmd.env("NGIT_BASE_PATH", base_path);
+        }
+
         cmd.env(
             "NGIT_DATABASE_BACKEND",
             if options.lmdb_backend {
@@ -536,7 +864,22 @@ impl TestRelay {
 
         // Add bootstrap relay URL if provided
         if let Some(ref bootstrap_url) = options.bootstrap_relay_url {
-            cmd.env("NGIT_SYNC_BOOTSTRAP_RELAY_URL", bootstrap_url);
+            cmd.env("NGIT_SYNC_BOOTSTRAP_RELAY_URL", bootstrap_url)
+                .env("NGIT_USER_INDEX_RELAYS", bootstrap_url);
+        }
+        if let Some(ref fallback_relays) = options.sync_plus_fallback_relays {
+            cmd.env("NGIT_SYNC_PLUS_FALLBACK_RELAYS", fallback_relays);
+        }
+        if let Some(ref user_index_relays) = options.user_index_relays {
+            cmd.env("NGIT_USER_INDEX_RELAYS", user_index_relays);
+        }
+        if let Some(ref private_members) = options.private_members {
+            cmd.env("NGIT_PRIVATE_MODE", "true")
+                .env("NGIT_PRIVATE_MEMBERS", private_members)
+                .env(
+                    "NGIT_PRIVATE_PUBLIC_ORIGIN",
+                    format!("http://{bind_address}"),
+                );
         }
 
         // The test infrastructure runs entirely on loopback, which the
@@ -552,6 +895,18 @@ impl TestRelay {
                 "NGIT_REJECTED_HOT_CACHE_DURATION_SECS",
                 duration_secs.to_string(),
             );
+        }
+
+        if let Some(log_level) = &options.log_level {
+            cmd.env("NGIT_LOG_LEVEL", log_level);
+        }
+
+        if let Some(limit) = options.relay_max_subscriptions {
+            cmd.env("NGIT_RELAY_MAX_SUBSCRIPTIONS", limit.to_string());
+        }
+
+        if let Some(limit) = options.sync_recursive_descendant_limit {
+            cmd.env("NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT", limit.to_string());
         }
 
         // Add negentropy disable flag if requested
@@ -617,10 +972,15 @@ impl TestRelay {
             process,
             url,
             port,
+            owner_keys: test_keys.clone(),
             _git_data_dir: git_data_dir,
             git_data_path,
             _relay_data_dir: relay_data_dir,
             relay_data_path,
+            options: RelayOptions {
+                owner_keys: Some(test_keys),
+                ..options.clone()
+            },
         };
 
         match relay.wait_for_ready_or_early_exit().await {
@@ -645,9 +1005,64 @@ impl TestRelay {
         format!("127.0.0.1:{}", self.port)
     }
 
+    /// Get the scheme-less public service address, including any mount path.
+    pub fn service_address(&self) -> String {
+        let base_path = self.options.base_path.as_deref().unwrap_or("/");
+        if base_path == "/" {
+            self.domain()
+        } else {
+            format!("{}{base_path}", self.domain())
+        }
+    }
+
+    /// Keys configured as this test relay's operator identity.
+    pub fn owner_keys(&self) -> &Keys {
+        &self.owner_keys
+    }
+
     /// Get the subprocess log captured by the test harness.
     pub fn log_path(&self) -> PathBuf {
         PathBuf::from(format!("/tmp/relay-{}.log", self.port))
+    }
+
+    /// Stop the relay process and start a fresh one on the same port with
+    /// the same options and data directories.
+    ///
+    /// Only meaningful for relays started with persistent (caller-owned)
+    /// data directories: an in-memory or tempdir-backed relay would
+    /// restart empty. The same port is re-reserved so addresses embedded
+    /// in already-published events stay valid.
+    pub async fn restart(mut self) -> Self {
+        let port = self.port;
+        let options = self.options.clone();
+
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        drop(self);
+
+        // The kernel frees the port once the child is fully gone; retry
+        // the specific-port reservation within a bounded deadline.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reservation = loop {
+            match port::reserve_specific(port) {
+                Ok(reservation) => break reservation,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "port {port} not released by stopped relay within deadline: {error}"
+                    );
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+
+        match Self::try_start_once(reservation, &options).await {
+            StartOutcome::Ready(relay) => relay,
+            StartOutcome::EarlyExit { status } => panic!(
+                "restarted ngit-grasp subprocess exited early (status: {status:?}); \
+                 check /tmp/relay-{port}.log"
+            ),
+        }
     }
 
     /// Get the git data directory path
@@ -709,8 +1124,9 @@ impl TestRelay {
             // Use the relay's HTTP handler rather than a bare TCP connect:
             // this verifies the accept loop and Hyper service are both live,
             // which is what the immediately-following WebSocket tests need.
+            let base_path = self.options.base_path.as_deref().unwrap_or("/");
             let request = format!(
-                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                "GET {base_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
                 self.port
             );
             stream.write_all(request.as_bytes()).await?;
@@ -772,6 +1188,7 @@ impl Drop for TestRelay {
 /// `EarlyExit` is the retry-eligible case (subprocess died before
 /// becoming ready — almost always a lost bind race); `Ready` is the
 /// happy path.
+#[allow(clippy::large_enum_variant)]
 enum StartOutcome {
     Ready(TestRelay),
     EarlyExit { status: std::process::ExitStatus },

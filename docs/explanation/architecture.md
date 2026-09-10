@@ -1,8 +1,18 @@
 # ngit-grasp Architecture
 
+Transient collections, queues, tasks, and peer-selected identifiers follow the
+ownership and cleanup invariants in
+[Peer-controlled state ownership](peer-controlled-state.md).
+
 ## Executive Summary
 
 `ngit-grasp` implements the GRASP protocol in Rust with **inline authorization** rather than Git hooks. Git push operations are intercepted and validated at the HTTP handler level before reaching the Git repository, eliminating the need for pre-receive hooks.
+
+Git object storage is organized into identifier families shared by the
+owner-specific and GRASP-06 repository views. The local filesystem remains the
+default durable backend; S3-compatible storage is opt-in. See
+[Identifier-family Git object storage](git-family-object-storage.md) for the
+storage, durability, no-GC, and startup-migration invariants.
 
 ## System Architecture
 
@@ -68,9 +78,33 @@ runtime:
 - Initialize Nostr relay builder with custom [`Nip34WritePolicy`](src/nostr/builder.rs:51)
 - Set up shared storage (LMDB or Memory), purgatory, sync manager, and
   background maintenance tasks
+- Seed the relay owner's minimal kind-0 bot profile and single-relay
+  kind-10002 read/write list when absent — stored identity events are never
+  overwritten, and a kind with no local copy is seeded only once a
+  configured user-index relay is reachable and confirms it holds no identity
+  of that kind — then publish in the background: no identity event, stored
+  or generated, is sent before at least one user-index relay has been
+  checked for its kind, every send is preceded by a per-relay re-check, and
+  an identity found on an index is adopted locally instead of overwritten.
+  Transient failures retry with a capped backoff, and in private mode the
+  identity stays local so the relay's existence is never advertised
+- Atomically checkpoint purgatory and rejected-event recovery state every 60
+  seconds without consuming the checkpoint during restore
+- Start non-blocking storage-integrity and authorization-integrity passes after
+  database initialization. The former checks family objects and thin-view
+  wiring; the latter reconciles each served ref against accepted State, PR,
+  and PR Update events. Owner-view PR refs require confirmed-maintainer overlap
+  or an exact service-local standard clone coordinate; GRASP-06 views retain
+  their stricter signer and `/prs/` coordinate checks. The pass auto-repairs
+  only unambiguous differences and logs preserved evidence for manual
+  inspection. Both cover all families by default, with a shared temporary
+  identifier scope for staged validation; durable manual requests run the same
+  pair in check-only or repair mode
 - Serve HTTP + WebSocket until a caller-supplied shutdown future
-  resolves, then persist state (purgatory, rejected-events cache,
-  placeholder ref cleanup) and stop background tasks
+  resolves, then prevent new tracked operations, drain active writes and
+  promotions, stop background mutation, persist a final state snapshot
+  (purgatory, exact promotion retries, and rejected-events cache), and clean up
+  placeholder refs
 
 **Key Dependencies:**
 
@@ -87,9 +121,12 @@ nostr-lmdb = "0.45.0-alpha.3"
 **Responsibilities:**
 
 - Route HTTP requests to appropriate handlers
-- WebSocket upgrade for Nostr relay at `/`
-- Git Smart HTTP endpoints at `/<npub>/<identifier>.git/*`
-- Landing pages and NIP-11 document serving
+- WebSocket upgrade for the Nostr relay at the configured `NGIT_BASE_PATH`
+- Git Smart HTTP endpoints below
+  `<base-path>/<npub>/<identifier>.git/*`
+- Prefix-scoped landing, metrics, icon, Git, GRASP-06, NIP-11, and WebSocket
+  routing. The NIP-05 `_@domain` mapping is served and advertised only when
+  `NGIT_BASE_PATH=/`; path-mounted owner profiles also omit `nip05`.
 - CORS headers on all responses (GRASP-01 requirement)
 
 **Key Implementation Details:**
@@ -110,6 +147,22 @@ fn add_cors_headers(builder: http::response::Builder) -> http::response::Builder
 ```
 
 See [`src/http/mod.rs:29-84`](src/http/mod.rs:29-84) for the full CORS implementation.
+
+The relay-owner key is also a trusted service author in `Nip34WritePolicy`,
+with deliberately narrow scope. Owner-signed events skip the event blacklist
+but still pass the NIP-09/NIP-62 deletion gate, so a replayed copy of a
+retracted owner event cannot undo its tombstone, and every kind with a
+dedicated admission policy takes its normal path: owner-signed NIP-34
+announcements, state events, and PRs are validated, ref-aligned, and routed
+through purgatory exactly like anyone else's, while the relay's own kind
+0/10002 identity is always accepted. Trust applies only to owner-signed
+kinds that would otherwise fall through to the generic related-event
+rejection — `ngit-ci` coordinator advertisements, for example, intentionally
+have no repository root tag. Owner-authored NIP-09/NIP-62 requests still run
+through their normal lifecycle handlers so CI status retractions and other
+deletions retain their protocol effects. Because the blacklist cannot block
+the owner key, the only remediation for a compromised relay-owner nsec is
+rotating the key.
 
 ### 3. Git Module ([`src/git/`](src/git/))
 
@@ -148,10 +201,10 @@ See [`src/git/handlers.rs:22-98`](src/git/handlers.rs:22-98) for the info-refs i
 **Core Logic:**
 
 ```rust
-/// Get authorization info for a repository owner
-pub async fn get_authorization_for_owner(
+/// Get authorization for the repository coordinate selected by the URL
+pub async fn get_state_authorization_for_selected_repo(
     database: &SharedDatabase,
-    pubkey: &PublicKey,
+    selected_pubkey: &str,
     identifier: &str,
 ) -> Result<AuthorizationResult, AuthorizationError>
 
@@ -179,8 +232,8 @@ The [`Nip34WritePolicy`](src/nostr/builder.rs:51) is the core event validation l
 ///
 /// Validates all events according to GRASP-01 specification:
 /// - Repository announcements must list service in clone and relays tags
-///   EXCEPTION: Recursive maintainer announcements are accepted even without
-///   listing the service, to enable maintainer chain discovery and GRASP-02 sync
+///   EXCEPTION: Maintainer-discovery candidates are accepted even without
+///   listing the service; this admits dependencies but grants no state authority
 /// - Repository state announcements must have valid structure
 /// - Other events must reference accepted repositories or events
 /// - Forward references are supported (events referenced by accepted events)
@@ -240,6 +293,68 @@ pub struct RepositoryAnnouncement { ... }
 pub struct RepositoryState { ... }
 ```
 
+#### Maintainer Membership Model
+
+Announcements carry maintainer listings in two formats:
+
+- **Indexed role tags** (`M` lead, `m` co-maintainer). A tag may record
+  history as alternating numeric start/end timestamps; `defer` is valid only
+  as the final end boundary. It is currently active when it has no boundaries
+  or its final valid boundary is a start. Ended, deferred, and malformed
+  entries grant no authority - the history is only used to conclude a role
+  has *ended*, never to grant authority for a past period. Both `M` and `m`
+  grant maintainer authority, while active `M` records also form the lead
+  path that roots the selected repository view. A pubkey may appear in
+  multiple role tags: one of each letter records a role transition, and
+  out-of-spec duplicates under the same letter are tolerated. Histories are
+  consolidated - the pubkey is a maintainer while any valid `M`/`m` entry is
+  active. An author who appears in no role tag is implicitly a maintainer for
+  the repository's entire history.
+- **Deprecated `maintainers` tag** (fallback). Ignored when `M`/`m` tags
+  are present. Without any listing tags the author is the sole maintainer.
+  A `u` (subordinate fork) tag has no effect on maintainership.
+
+The moderator tag (`o`) grants no maintainership: moderators only affect
+status-event authority, which this relay does not enforce (see
+[decisions.md](decisions.md)). An `o` tag still counts as a role tag - it
+suppresses the deprecated `maintainers` fallback, and a self-`o` entry is
+a self-role, so a moderator-only author is not implicitly a maintainer.
+`o` listings do not create maintainer invitations.
+
+Authorization follows a reciprocal membership rule, computed per selected
+announcement coordinate by
+[`compute_membership`](src/git/authorization.rs):
+
+Here, **selected coordinate** is the authorization term. **Owner view** remains
+the storage term for the physical `<announcement-pubkey>/<identifier>.git`
+repository selected by a URL; it does not imply that signer retains authority.
+
+- A pubkey listed as a maintainer is only **invited** until its own
+  announcement for the same identifier lists back an existing confirmed
+  maintainer. Invited pubkeys' announcements are still fetched and accepted
+  (that is how acceptance is noticed), but none of their events are
+  authoritative.
+- Confirmation is a fixpoint, so maintainers listed by other confirmed
+  maintainers are reached recursively.
+- The acknowledging announcement must assert an active role for its own
+  author: an ended `M`/`m` self-entry means the pubkey has left, which
+  takes precedence over assignments in other announcements. An author who
+  appears in no role tag implicitly asserts maintainership.
+- A valid active `M` path is followed to a terminal self-`M` before the
+  reciprocal fixpoint is seeded. Without an active `M`, the selected author
+  roots a legacy or deliberately leadless view while their own role is active.
+  Missing, ambiguous, and cyclic explicit paths grant no state authority, and
+  a former maintainer's forwarding coordinate does not restore that signer to
+  the confirmed set.
+- Parsing retains only a present-tense role view: current `M`/`m`
+  maintainers, current `M` lead targets, and whether the announcement author
+  currently claims maintainership. History markers are validated and consumed
+  to derive that view, then discarded.
+- Lead resolution records why a coordinate failed (missing selected or lead
+  announcement, inactive selected author, incomplete or ambiguous path, or
+  cycle). Authorization callers deliberately collapse every failure to an
+  empty set while diagnostics and tests retain the distinction.
+
 #### [`policy/state.rs`](src/nostr/policy/state.rs) - State Event Authorization
 
 State events undergo authorization checks at multiple points:
@@ -247,7 +362,8 @@ State events undergo authorization checks at multiple points:
 ```rust
 /// State event authorization checks:
 /// 1. Announcement must exist for the repository identifier
-/// 2. Author must be in maintainer set of accepted announcement
+/// 2. Author must be a confirmed maintainer of an accepted announcement -
+///    invited pubkeys are rejected
 /// 3. Validated on arrival, announcement acceptance, and git data arrival
 ```
 
@@ -305,6 +421,35 @@ pub struct Purgatory {
 5. **Automatic Expiry**: 30-minute default expiry, extensible during processing
    - Background cleanup task runs every 60 seconds
    - Removes expired entries from all stores
+   - Defers matching expiry while a concrete background Git sync is actively
+     running; queued/backoff work receives no extension
+
+6. **Pressure-aware Background Git Fan-out**: event-directed recovery begins
+   with a one-second probe allowance of two remote Git passes per effective CPU
+   - Healthy observation windows grow the allowance by 20% or one pass,
+     whichever is greater, avoiding a lasting cap while giving the
+     retrospective pressure signal time to reflect each preceding step
+   - New CPU throttling or memory-high pressure reduces new admission to one
+     pass while already-running work drains naturally
+   - Linux services read their cgroup v2 constraints and pressure counters;
+     other environments fall back to processor count and healthy-window growth
+   - Existing per-domain limits remain responsible for being polite to each
+     remote server
+   - The probe and pressure gate prevent a cold sync spanning many domains from
+     spawning enough Git processes to starve this relay's HTTP and WebSocket
+     service
+    - Foreground Git requests do not draw from this background-only limit
+
+7. **Durable Promotion and Push Completion**:
+   - Save and verify the exact event before conditional purgatory removal,
+     notification, release accounting, or the receive-pack terminal flush
+   - Retain retryable persistence failures and their local repository paths in
+     checkpoints; retry even when no remote Git objects are needed
+   - Serialize promotion with deletion/vanish lifecycle locks and recheck gates
+   - Preserve v3 selected-coordinate authority when tracking pending lead and
+     reciprocal-acceptance announcements required by a push
+   - Release shared-family writers after object retention and before promotion
+     or recovery; late finalization errors warn that Git refs already changed
 
 #### Data Types
 
@@ -378,9 +523,10 @@ Configuration is loaded via **clap CLI > environment variables > .env > defaults
                 ↓
 4. Extract npub and identifier from URL
                 ↓
-5. authorization::get_authorization_for_owner()
+5. authorization::get_state_authorization_for_selected_repo()
    ├─ Query database for announcements
-   ├─ Build recursive maintainer set
+   ├─ Resolve selected coordinate through its active lead path
+   ├─ Compute confirmed maintainer set (reciprocal fixpoint)
    └─ Get latest authorized state
                 ↓
 6. authorization::validate_push_refs()
@@ -406,7 +552,8 @@ Configuration is loaded via **clap CLI > environment variables > .env > defaults
 3. Nip34WritePolicy::admit_event()
    ├─ Check if instance in clone tags
    ├─ Check if instance in relays tags
-   ├─ OR: Check if recursive maintainer
+   ├─ OR: author is listed as a maintainer in a known announcement
+   │       (invited maintainers accepted for acceptance discovery)
    └─ Accept or reject
                 ↓
 4. If ACCEPTED:
@@ -439,7 +586,7 @@ Configuration is loaded via **clap CLI > environment variables > .env > defaults
 2. Nostr relay receives event
                 ↓
 3. Nip34WritePolicy::admit_event()
-   ├─ Check author is in maintainer set (DB + purgatory announcements)
+   ├─ Check author is a confirmed maintainer (DB + purgatory announcements)
    ├─ Validate state structure
    └─ Accept or reject
                 ↓
@@ -510,7 +657,10 @@ The ngit-grasp relay implements **Proactive Sync of Nostr Events**, which synchr
 
 **Key Features:**
 
-- **Self-subscription** discovery - monitors own relay for announcements and root events to follow
+- **Self-subscription** discovery - monitors own relay for announcements and
+  root events to follow, attached in-process to the embedded relay rather than
+  dialling the public listener (works identically under GRASP-08 private mode,
+  whose auth gate would refuse a self-dial)
 - **Three-way diff** (`compute_actions`) determines new subscriptions needed
 - **Smart reconnection** - uses `since` filter for quick reconnects (<15 min), fresh sync otherwise
 - **Health tracking** with exponential backoff for failing relays
@@ -523,6 +673,13 @@ The ngit-grasp relay implements **Proactive Sync of Nostr Events**, which synchr
 - **Rejected events index** - prevents wasteful broad re-fetching while retaining exact IDs for dependency recovery
 - **Desired-source retention** keeps listed GRASP-02 relays retryable until
   repository work is actually confirmed, including StateOnly invitation sync
+- **Bounded recursive related-event coverage** turns accepted descendants into
+  the next remote query frontier through event and address references, with an
+  eight-generation traversal and a configurable soft limit, defaulting to 500,
+  for each subtree rooted at an event which directly tags a repository root.
+  The local database deterministically reconstructs saturated branches after
+  restart; relay connections retain independent progress and require no shared
+  admission coordinator
 
 **Architecture:**
 
@@ -558,7 +715,34 @@ The ngit-grasp relay implements **Proactive Sync of Nostr Events**, which synchr
 
 **Source Code:** [`src/sync/`](../../src/sync/)
 
-For full design details, see [grasp-02-proactive-sync-v4.md](grasp-02-proactive-sync-v4.md).
+For full design details, see [grasp-02-proactive-sync.md](grasp-02-proactive-sync.md).
+
+GRASP-03 Sync+ is a default-on mailbox-discovery overlay on this manager. Set
+`NGIT_SYNC_PLUS_ENABLED=false` to retain GRASP-02 sync without discovering
+accepted root and descendant participants' NIP-65 read/write mailboxes; NIP-11
+advertises `GRASP-03` only while the overlay is enabled. Exact thread
+provenance scopes each mailbox to its accepted roots. Every peer-advertised
+NIP-65 relay URL passes single-URL target hygiene
+(`src/sync/target_hygiene.rs`), is canonicalized with the shared relay-key
+semantics, and is deduplicated before selection; each author then contributes
+at most four relays per purpose in published tag order, a hard internal
+constant. Accepted root authors'
+read/unmarked inboxes retain ordinary live/rotating GRASP-02 coverage. Wider
+participant mailboxes use independent, history-only `fetch_events` workers:
+at most one per relay, 32 process-wide, and one newly admitted relay per
+maintenance pass. Once admitted, a successful relay drains its own stable
+filter cursor without waiting for a global relay rotation. They reuse the
+connection's ordinary pacing, subscription ledger, pagination and 30-second
+per-page terminal timeout without installing permanent participant
+subscriptions or coupling progress between relays. On public instances, each
+accepted repository owner's and declared maintainer's bounded, sanitized
+read/unmarked NIP-65 inboxes receive repository-scoped historical mailbox
+probes covering their exact repositories and all locally known roots. This
+discovers previously unknown roots and descendants that exist only on a
+maintainer mailbox without broadening an ordinary participant mailbox, and it
+is deliberately historical-only: owning or maintaining a repository never adds
+that author's inbox relays to ordinary persistent live repository targets.
+Private instances omit repository-coordinate mailbox expansion.
 
 ### Rejected Events Index
 
@@ -567,12 +751,13 @@ The rejected events index solves two critical problems during sync:
 1. **Negentropy sync efficiency**: Prevents repeatedly downloading events that will be rejected again
 2. **Race condition resolution**: Enables immediate hot-cache re-processing or an exact-ID fetch after the full event expires
 
-**Two-Tier Architecture:**
+**Bounded Architecture:**
 
 | Tier | Duration | Storage | Purpose |
 |------|----------|---------|---------|
 | Hot Cache | 2 minutes | Full events | Immediate re-processing when dependencies arrive |
 | Cold Index | 7 days | Metadata only | Prevent re-fetch during negentropy sync |
+| Related Dependency Index | 7 days | Full events + reference keys + relay hints | Retry policy orphans when either side of their relationship is accepted |
 
 **Event Flow:**
 
@@ -598,6 +783,13 @@ Exact-ID Recovery
 Negentropy Sync
     │
     └──▶ Exclude Cold Index IDs from "missing events" calculation
+
+Related Event Rejected as an Orphan
+    │
+    ├──▶ Retain the full event in the crash-safe checkpoint
+    ├──▶ Match later accepted IDs and addresses in both directions
+    ├──▶ Re-process an iterative closure of newly unblocked events
+    └──▶ Keep retryable results pending; remove terminal outcomes
 ```
 
 Exact-ID recovery runs as bounded background work, so a slow relay does not hold
@@ -610,6 +802,9 @@ timeout.
 - Repository announcements (kind 30617) rejected for not listing this service or a dependency-resolvable maintainer validation failure
 - State events (kind 30618) rejected for missing announcements or dependency-resolvable authorization failures
 - Permanently invalid events classified as `Other` remain excluded and are not exact-refetched
+- Related comments, reactions, zap requests, and other policy orphans are
+  retained under fixed limits: 1,024 entries, 8 MiB total, 128 KiB per event,
+  and 512 attempts per triggered closure
 
 **Source Code:** [`src/sync/rejected_index.rs`](../../src/sync/rejected_index.rs)
 
@@ -621,12 +816,77 @@ Optional endpoint at `/prs/<npub>/<identifier>.git`, gated on `NGIT_GRASP06_ENAB
 
 - [`src/grasp06/endpoint.rs`](../../src/grasp06/endpoint.rs) — URL parsing.
 - [`src/grasp06/paths.rs`](../../src/grasp06/paths.rs) — on-disk path conventions under `<git_data_path>/prs/<hex>/<identifier>.git`.
-- [`src/grasp06/fetch.rs`](../../src/grasp06/fetch.rs) — empty-repo synthesis for `info/refs` and `git-upload-pack` against repos that don't yet exist on disk.
-- [`src/grasp06/receive.rs`](../../src/grasp06/receive.rs) — `git-receive-pack` with init-on-push, strict `refs/nostr/<event-id>` ref-name validation, and per-ref post-push validation against the database and purgatory. Uses a per-`(submitter, identifier)` `PrsPathState` (mutex + `in_flight` counter) so concurrent pushes to the same path proceed in parallel: the mutex is held only for init+register and decrement+end-of-push cleanup, not across `git-receive-pack` itself. The same state is consulted (with `try_lock` in synchronous contexts) by the PR-event policy and the purgatory expiry sweep, which only remove a `/prs/` ref or zero-ref bare repo when `in_flight == 0`.
+- [`src/grasp06/fetch.rs`](../../src/grasp06/fetch.rs) — empty thin-view synthesis for `info/refs` and `git-upload-pack` against routes that do not yet exist on disk. Named refs stay empty while an existing identifier family supplies anonymous receive negotiation bases.
+- [`src/grasp06/receive.rs`](../../src/grasp06/receive.rs) — `git-receive-pack` with thin-view init-on-push, strict `refs/nostr/<event-id>` ref-name validation, and per-ref post-push validation against the database and purgatory. A per-`(submitter, identifier)` `PrsPathState` protects view creation/removal; a per-family lease serializes object-producing work across related views. The same path state is consulted by PR-event policy and purgatory expiry, which only remove a `/prs/` ref or zero-ref view when `in_flight == 0`.
 - [`src/grasp06/policy.rs`](../../src/grasp06/policy.rs) — strict clone-tag URL comparator used by the PR-event acceptance relaxation.
 - [`src/grasp06/cleanup.rs`](../../src/grasp06/cleanup.rs) — one-shot startup scan over `<git_data_path>/prs/` that removes zero-ref bare repos left behind by a previous run (crash mid-push, crash mid-cleanup, or shutdown with unresolved scoped placeholders). Runs before the HTTP server starts accepting requests; no locking is needed because nothing else is touching `/prs/` yet.
 
 `/prs/` repos are intentionally isolated from other subsystems: empty-repo cleanup skips the `/prs/` subtree, the proactive-sync subsystem never discovers them because subscriptions are built from DB-resident announcements, and the standard repo landing page guards against ever matching a `/prs/` path. Full design: [GRASP-06 Contributor Pull Request Submission](grasp-06-contributor-pr-submission.md). Operator how-to: [Enable GRASP-06](../how-to/enable-grasp-06.md).
+
+## Private Service Authentication (GRASP-08)
+
+Private mode is an optional access layer around the normal GRASP runtime. A
+single `PrivateAccess` set is shared by the HTTP and WebSocket services and
+the announcement admission policy. Push authorization remains the GRASP-01
+policy; a private credential proves service membership but never grants push
+rights. The effective set combines operator-configured members with NIP-11
+owner pubkeys learned for relays referenced by accepted announcements,
+provided those relays' NIP-11 also advertises GRASP-08 (a public relay's
+owner gains nothing legitimate from private membership).
+Purgatory-only announcements are excluded. Reconciliation reuses the accepted
+repository index and the NIP-11 fetch already performed once per connection
+session, so private mode adds neither outbound connections nor subscriptions.
+
+Because accepted announcements drive membership, announcement admission is
+itself membership-gated in private mode: a kind-30617 event is only admitted
+when its author is a current effective member at admission time, on every
+arrival path (direct publish, sync import, purgatory promotion). Non-member
+announcements are rejected through the normal announcement rejection
+machinery. State events (kind 30618) keep the GRASP-01 maintainer rules, and
+removal is non-retroactive — repositories admitted while their author was a
+member remain hosted until the operator curates them.
+
+For Nostr, Hyper completes the public WebSocket upgrade and a message-level
+proxy sends and validates NIP-42 authentication before a connection reaches
+`LocalRelay`. Missing authentication uses the `auth-required:` prefix and a
+valid authentication by a nonmember uses `restricted:`. Once authenticated,
+the proxy bridges messages through an in-memory WebSocket pair to
+`LocalRelay`. Keeping the access check outside `nostr-relay-builder` is
+necessary because its query and write policies do not receive the
+authenticated session pubkey.
+
+For Git, authentication runs before repository existence checks or request
+body collection. The signed NIP-98 event names the canonical repository root
+and method `GET`; that credential is reusable for GET, HEAD, and POST requests
+to the repository root and Smart HTTP subpaths for its 60-second validity
+window. Payload tags and replay protection are intentionally not applied.
+Every authentication failure is the same empty `401 Unauthorized` response,
+preventing unauthenticated repository enumeration.
+
+Private mode advertises GRASP-08 plus NIP-42 and NIP-98 in NIP-11. It is
+incompatible with GRASP-06 because that extension deliberately exposes an
+unauthenticated contributor write surface. It also suppresses relay-owner
+identity publication: the kind 0/10002 events are seeded and served locally
+but never sent to the configured user-index relays, so a private relay does
+not advertise its existence.
+
+Outbound, every sync connection (public or private instance) answers NIP-42
+challenges with the relay owner key when available; a `restricted:` refusal
+after authentication parks the subscription via the existing policy-refusal
+machinery. Peers advertising GRASP-08 in NIP-11 split by our own mode: a
+public instance detects them with a pre-dial NIP-11 fetch and parks them
+without ever opening the WebSocket, while a private instance treats them as
+peers — NIP-42 on the WebSocket plus the GRASP-08 repository-root NIP-98
+credential on purgatory Git fetches from that peer's host, both signed with
+the relay owner key. Relays without a readable `supported_grasps` are
+ordinary sync targets. See
+[GRASP-08 design](grasp-08-private-service.md#outbound-authentication-and-sync-policy).
+
+One process currently represents one private collaborator service. Operators
+can run several independently configured instances for different groups. Fleet
+provisioning and lifecycle automation are deliberately left to a later change;
+they are deployment conveniences rather than part of the authentication
+boundary implemented here.
 
 ## Future Extensions
 
@@ -640,47 +900,20 @@ Relax the write policy to accept all repository announcements regardless of clon
 
 ## Deployment
 
-### Single Binary
+The runtime remains one binary plus Git, but persistence, identity, proxying,
+and single-writer behavior are part of the production boundary. The normative
+[deployment contract](../reference/deployment-contract.md) owns those shared
+requirements.
 
-```bash
-cargo build --release
-NGIT_RELAY_OWNER_NSEC=nsec1... \
-  ./target/release/ngit-grasp --domain example.com
-```
+Supported artifacts are maintained alongside their operating guides:
 
-### Docker
+- the root `Dockerfile` and Compose configurations;
+- `deploy/systemd/ngit-grasp.service` for conventional Linux;
+- `nix/module.nix` for declarative NixOS instances; and
+- managed-host templates for single-instance deployments.
 
-```dockerfile
-FROM rust:1.75 as builder
-WORKDIR /app
-COPY . .
-RUN cargo build --release
-
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y git && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/target/release/ngit-grasp /usr/local/bin/
-EXPOSE 7334
-CMD ["ngit-grasp"]
-```
-
-### Systemd
-
-```ini
-[Unit]
-Description=ngit-grasp GRASP server
-After=network.target
-
-[Service]
-Type=simple
-User=git
-WorkingDirectory=/opt/ngit-grasp
-EnvironmentFile=/opt/ngit-grasp/.env
-ExecStart=/usr/local/bin/ngit-grasp
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
+See the [deployment chooser](../how-to/deploy.md) rather than copying an
+illustrative container or service definition from this architecture document.
 
 ## Security Considerations
 
@@ -697,6 +930,6 @@ ngit-grasp uses inline authorization at the HTTP handler level, giving full cont
 ## Related Documentation
 
 - [Inline Authorization Explanation](inline-authorization.md) - Why we chose this approach
-- [GRASP-02 Proactive Sync v4 Design](grasp-02-proactive-sync-v4.md) - Current production sync implementation
+- [GRASP-02 Proactive Sync Design](grasp-02-proactive-sync.md) - Current production sync implementation
 - [Test Strategy](../reference/test-strategy.md) - Comprehensive testing documentation
 - [GRASP-01 Implementation Learnings](../learnings/grasp-01-implementation.md) - Patterns and lessons learned

@@ -197,6 +197,57 @@ impl AuditClient {
         })
     }
 
+    /// Create a keyed audit client whose relay connection is routed through a
+    /// caller-supplied proxy.
+    pub(crate) async fn new_with_keys_and_proxy(
+        relay_url: &str,
+        config: AuditConfig,
+        keys: Keys,
+        proxy: Proxy,
+    ) -> Result<Self> {
+        let maintainer_keys = Keys::generate();
+        let recursive_maintainer_keys = Keys::generate();
+        let pr_author_keys = Keys::generate();
+        let client = Client::builder()
+            .authenticator(SignerAuthenticator::new(keys.clone()))
+            .proxy(proxy)
+            .build();
+
+        client.add_relay(relay_url).await?;
+        client.connect().await;
+
+        let mut attempts = 0;
+        let mut connected = false;
+        while attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let relays = client.relays().await;
+            connected = relays.values().any(|relay| relay.status().is_connected());
+            if connected {
+                break;
+            }
+
+            attempts += 1;
+        }
+
+        if !connected {
+            return Err(anyhow!("Failed to connect to relay at '{}'", relay_url));
+        }
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        Ok(Self {
+            client,
+            config,
+            keys,
+            maintainer_keys,
+            recursive_maintainer_keys,
+            pr_author_keys,
+            fixture_cache: Arc::new(Mutex::new(HashMap::new())),
+            typed_fixture_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     /// Get the fixture cache for TestContext usage
     ///
     /// This cache is shared across all TestContext instances created from this client.
@@ -383,12 +434,12 @@ impl AuditClient {
 
     /// Query events, optionally filtered to this audit run
     pub async fn query(&self, mut filter: Filter) -> Result<Vec<Event>> {
-        use nostr_sdk::prelude::{Alphabet, SingleLetterTag};
+        use nostr_sdk::prelude::SingleLetterTag;
 
         if self.config.mode == AuditMode::Isolated {
             // In Isolated mode, only see our own audit events
             // Filter by "t" tags (hashtags)
-            let t_tag = SingleLetterTag::lowercase(Alphabet::T);
+            let t_tag = SingleLetterTag::LOWERCASE_T;
             filter = filter
                 .custom_tag(t_tag, "grasp-audit-test-event")
                 .custom_tag(t_tag, format!("audit-{}", self.config.run_id));

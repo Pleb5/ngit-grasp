@@ -39,11 +39,19 @@ This ensures we only serve announcements for repos that actually have content.
 
 ## Key Design Principles
 
-### 1. Graceful-Shutdown Persistence
+### 1. Crash-Safe Checkpoint Persistence
 
-Purgatory state is **saved to disk on graceful shutdown** and **restored on startup**. This preserves in-flight work across planned restarts (deployments, reboots).
+Purgatory state is atomically checkpointed every 60 seconds, saved once more
+on graceful shutdown, and restored on startup. This preserves in-flight work
+across planned restarts and bounds state lost to an abrupt process or machine
+stop to the checkpoint interval.
 
-On `SIGINT` / Ctrl-C, `main.rs` calls `purgatory.save_to_disk()` before exiting. On startup, if the state file exists, `purgatory.restore_from_disk()` is called before the server begins accepting connections.
+The restored file remains in place until a complete newer snapshot is durable;
+restore never consumes the only crash-safe copy. Snapshot replacement writes a
+temporary file, syncs it, renames it over the checkpoint, and syncs the parent
+directory. On `SIGINT` or `SIGTERM`, `RelayServer` prevents new tracked
+operations, drains active writes and promotions, stops background mutation,
+and then writes the final checkpoint before exiting.
 
 **What is persisted:**
 
@@ -56,13 +64,9 @@ On `SIGINT` / Ctrl-C, `main.rs` calls `purgatory.save_to_disk()` before exiting.
 | `promotion_retries` | ✅ Yes | Exact event ID, identifier, and local Git repository path |
 | `sync_queue` | ❌ No | Rebuilt automatically after restore |
 
-**What is NOT persisted (unclean shutdown):**
-
-On a crash or `SIGKILL`, the state file is not written. In that case:
-
-- Events are still on other relays (can be re-submitted)
-- Git data can be re-pushed
-- 30-minute expiry means data is transient anyway
+**Unclean shutdown:** mutations after the most recent 60-second checkpoint can
+be lost. The previous complete checkpoint remains valid even if the process is
+terminated while its replacement is being written.
 
 **State file location:** `<git_data_path>/purgatory-state.json`
 
@@ -116,6 +120,21 @@ With purgatory checking during authorization:
 2. Git push arrives → Checks **database + purgatory** → State found → **AUTHORIZED** ✅
 3. After Git accepts the refs → Save and verify the exact event in the database
 4. Remove that exact event from purgatory → Release Git's terminal success marker
+
+On v3, the pending announcements required by push authorization are taken from
+the same selected-coordinate membership resolver used for admission. The
+required set includes the explicit `M` lead chain and both sides of each
+reciprocal confirmation needed for the state signer. A selected former
+maintainer does not regain authority, and unrelated pending announcements do
+not become prerequisites for a push.
+
+Both standard and GRASP-06 receive-pack paths retain shared-family object roots
+before releasing the family writer and entering promotion. Holding that writer
+through promotion could deadlock recovery that initializes another family view.
+The terminal flush remains withheld until exact event persistence is verified;
+late failure replaces it with an error explicitly warning that refs have already
+changed. Neither a database `Success` nor `Duplicate` response alone is enough
+when an exact-ID read cannot find the event.
 
 See [`src/git/authorization.rs`](../../src/git/authorization.rs) for implementation.
 
@@ -373,6 +392,8 @@ fetch_repository_data_with_purgatory() checks DB + purgatory
 The protocol specifies 30-minute expiry for announcements. We implement a two-phase soft expiry:
 
 **Phase 1 — Initial 30-minute expiry (`soft_expired == false`):**
+- Defer the expiry sweep while a concrete background Git sync for the
+  repository is actively running
 - Delete the bare git repo (frees disk space, respects protocol expiry)
 - Set `soft_expired = true`
 - Extend `expires_at` by 24 hours (`SOFT_EXPIRY_EXTENDED`)
@@ -398,10 +419,18 @@ The 30-minute purgatory timer is reset (extended) in three scenarios:
 | Trigger | Location | Why |
 |---------|----------|-----|
 | State event arrives | `StatePolicy::process_state_event()` | Repo is actively receiving metadata |
-| Git push authorized against purgatory state | `get_state_authorization_for_specific_owner_repo()` | Repo is actively receiving git data |
+| Git push authorized against purgatory state | `get_state_authorization_for_selected_repo()` | Repo is actively receiving git data |
 | Replacement announcement arrives | `AnnouncementPolicy::validate()` | Announcement updated |
 
 All three call `purgatory.extend_announcement_expiry(owner, identifier, 1800s)`.
+
+Background Git synchronization does not reset the 30-minute deadline. Instead,
+the expiry sweep skips matching announcements, state events and PR events only
+while `sync_identifier` is actively running. This lets a large but healthy
+clone finish without allowing an unavailable repository to live forever:
+queue entries waiting for their next attempt or in backoff remain eligible for
+normal expiry. When active work finishes, it either promotes the satisfied
+events or the next sweep expires any still-unsatisfied entries.
 
 ### Purgatory Lifecycle
 
@@ -879,10 +908,10 @@ purgatory.extend_announcement_expiry(&owner_pk, &identifier, Duration::from_secs
 
 ### 5. Sync Registration (`src/sync/`)
 
-A background timer (`run_purgatory_announcement_sync`, every 5 seconds) ensures purgatory announcements are registered in `RepoSyncIndex` with `SyncLevel::StateOnly`. It connects the announcement's relay hints before recovering rejected dependencies, walks accepted announcements to collect the recursive maintainer relay chain, and re-processes any dependency events still in the hot cache.
+A background timer (`run_purgatory_announcement_sync`, every 5 seconds) ensures purgatory announcements are registered in `RepoSyncIndex` with `SyncLevel::StateOnly`. It connects the announcement's relay hints before recovering rejected dependencies, walks accepted announcements to collect maintainer-discovery relay dependencies, and re-processes any dependency events still in the hot cache.
 
 If a dependency's full event has expired, the timer starts a background exact-ID
-request against all connected relays in that chain. Requests run in parallel and
+request against all connected dependency relays. Requests run in parallel and
 do not hold the sync-manager lock. Announcements are applied before state events;
 IDs remain in the cold index through empty or failed requests and are removed only
 after successful policy processing. Production retries are limited to once every

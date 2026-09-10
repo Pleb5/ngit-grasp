@@ -38,7 +38,7 @@ use async_trait::async_trait;
 use nostr_sdk::prelude::{Event, RejectedReason, SaveEventStatus};
 
 use crate::git::authorization::{
-    collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
+    collect_state_maintainers_by_coordinate, fetch_repository_data_excluding_purgatory,
     fetch_repository_data_with_purgatory, RepositoryData,
 };
 use crate::git::{self, oid_exists};
@@ -209,7 +209,7 @@ pub fn sync_pr_refs_to_tagged_owner_repos(
     );
 
     // Collect authorized maintainers per owner
-    let by_owner = collect_authorized_maintainers(&db_repo_data.announcements);
+    let by_owner = collect_state_maintainers_by_coordinate(&db_repo_data.announcements);
 
     for (owner, maintainers) in &by_owner {
         // Skip the source owner - we already have the data there
@@ -385,7 +385,7 @@ pub fn sync_to_owner_repos(
     let mut result = SyncResult::default();
 
     // Collect authorized maintainers per owner
-    let by_owner = collect_authorized_maintainers(&db_repo_data.announcements);
+    let by_owner = collect_state_maintainers_by_coordinate(&db_repo_data.announcements);
     let state_author = state.event.pubkey.to_hex();
 
     debug!(
@@ -1238,7 +1238,7 @@ pub async fn process_repos_populated_by_state_copy(
 ) -> ProcessResult {
     let empty_oids: HashSet<String> = HashSet::new();
     let mut aggregate = ProcessResult::default();
-    let maintainers_by_owner = collect_authorized_maintainers(&repo_data.announcements);
+    let maintainers_by_owner = collect_state_maintainers_by_coordinate(&repo_data.announcements);
 
     for announcement in &repo_data.announcements {
         let target_repo_path = git_data_path.join(announcement.repo_path());
@@ -1289,8 +1289,10 @@ async fn lock_state_promotion_snapshot(
     let Some(hooks) = promotion_hooks else {
         let repo_data =
             fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
-        let owners =
-            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &repo_data);
+        let owners = crate::git::authorization::repository_coordinates_authorized_by(
+            &event.pubkey,
+            &repo_data,
+        );
         return Ok((repo_data, Vec::new(), owners));
     };
 
@@ -1302,20 +1304,25 @@ async fn lock_state_promotion_snapshot(
         let snapshot =
             fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
         scopes.extend(
-            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &snapshot)
-                .into_iter()
-                .map(|owner_pubkey_hex| RecoveryScope {
-                    owner_pubkey_hex,
-                    identifier: identifier.to_string(),
-                }),
+            crate::git::authorization::repository_coordinates_authorized_by(
+                &event.pubkey,
+                &snapshot,
+            )
+            .into_iter()
+            .map(|owner_pubkey_hex| RecoveryScope {
+                owner_pubkey_hex,
+                identifier: identifier.to_string(),
+            }),
         );
 
         let guards = hooks
             .lock_event_promotion(&scopes.iter().cloned().collect::<Vec<_>>())
             .await;
         let current = fetch_repository_data_with_purgatory(database, purgatory, identifier).await?;
-        let owners =
-            crate::git::authorization::pubkey_authorised_for_repo_owners(&event.pubkey, &current);
+        let owners = crate::git::authorization::repository_coordinates_authorized_by(
+            &event.pubkey,
+            &current,
+        );
         let current_scopes = owners
             .iter()
             .cloned()
@@ -1360,7 +1367,7 @@ fn pr_promotion_scopes(
         identifier,
     }));
     scopes.extend(
-        collect_authorized_maintainers(&repo_data.announcements)
+        collect_state_maintainers_by_coordinate(&repo_data.announcements)
             .into_iter()
             .filter(|(_, maintainers)| {
                 maintainers
@@ -1477,7 +1484,7 @@ async fn process_purgatory_state_events(
         // Fetch authorization once to discover lifecycle scopes, then refresh
         // it under those locks. If the graph gained another affected owner
         // while locks were acquired, retry with the stable union.
-        let (mut db_repo_data, lifecycle_guards, authorized_owners) =
+        let (mut db_repo_data, lifecycle_guards, authorized_coordinates) =
             match lock_state_promotion_snapshot(
                 &entry.event,
                 identifier,
@@ -1519,7 +1526,7 @@ async fn process_purgatory_state_events(
                 continue;
             }
         }
-        if authorized_owners.is_empty() {
+        if authorized_coordinates.is_empty() {
             warn!(
                 identifier = %identifier,
                 event_id = %entry.event.id,
@@ -1539,7 +1546,7 @@ async fn process_purgatory_state_events(
             identifier = %identifier,
             event_id = %entry.event.id,
             author = %entry.event.pubkey.to_hex(),
-            authorized_for_owners = ?authorized_owners,
+            authorized_coordinates = ?authorized_coordinates,
             "State event author authorized via maintainer set"
         );
         if !purgatory.mark_promotion_in_flight(entry.event.id, identifier, source_repo_path) {
@@ -1816,25 +1823,23 @@ async fn repair_after_rejected_state(
     result
 }
 
-/// Check if a state event is the latest authorized state for a given maintainer set.
+/// Select the latest authorized State event for a given maintainer set.
 ///
 /// Only considers states already in the database, not other purgatory states.
 ///
 /// # Arguments
-/// * `state` - The state event to check
 /// * `maintainers` - The set of authorized maintainers for the owner
 /// * `db_states` - State events from the database
 ///
 /// # Returns
-/// true if this state is the latest (or equal latest) among all authorized states in the DB
-fn is_latest_authorized_state(
-    state: &RepositoryState,
+/// The NIP-01-preferred State: newest timestamp, then lowest event ID.
+pub fn latest_authorized_state<'a>(
     maintainers: &[String],
-    db_states: &[RepositoryState],
-) -> bool {
+    db_states: &'a [RepositoryState],
+) -> Option<&'a RepositoryState> {
     // Find the NIP-01-preferred authorized state from the database: newest
     // timestamp wins, and the lowest event ID wins an equal-timestamp tie.
-    let latest_db_state = db_states
+    db_states
         .iter()
         .filter(|s| maintainers.contains(&s.event.pubkey.to_hex()))
         .max_by(|a, b| {
@@ -1844,7 +1849,15 @@ fn is_latest_authorized_state(
                 .created_at
                 .cmp(&b.event.created_at)
                 .then_with(|| b.event.id.cmp(&a.event.id))
-        });
+        })
+}
+
+fn is_latest_authorized_state(
+    state: &RepositoryState,
+    maintainers: &[String],
+    db_states: &[RepositoryState],
+) -> bool {
+    let latest_db_state = latest_authorized_state(maintainers, db_states);
 
     match latest_db_state {
         None => true, // No other states exist in DB, this is the latest

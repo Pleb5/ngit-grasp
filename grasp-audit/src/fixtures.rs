@@ -193,8 +193,9 @@ pub trait Fixture: Send + Sync {
 /// - `MaintainerAnnouncement` + `MaintainerState` → uses ValidRepoSent's repo_id
 /// - `RecursiveMaintainerRepoAndState` → uses ValidRepoSent's repo_id
 ///
-/// This enables testing recursive maintainer authorization chains where multiple
-/// parties publish announcements and state events for the same repository.
+/// The legacy `RecursiveMaintainer` fixture name denotes a transitive case.
+/// Its announcements are reciprocal, so it tests confirmed membership rather
+/// than authority from unilateral recursive listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FixtureKind {
     /// Basic repository announcement (kind 30617)
@@ -403,12 +404,13 @@ pub enum FixtureKind {
 
     /// Maintainer's state event with git data successfully pushed (full 5-stage fixture)
     ///
-    /// This fixture tests that a maintainer can authorize pushes with ONLY a state event,
-    /// without publishing their own repo announcement.
+    /// This fixture tests that a reciprocally confirmed maintainer can
+    /// authorize pushes. It publishes the maintainer's acknowledgment
+    /// announcement before the State event.
     ///
     /// This fixture represents the complete flow for testing maintainer push authorization:
     /// 1. **OwnerStateDataPushed dependency**: Owner's repo and state event already on relay, git data pushed
-    /// 2. **Sent**: Sends maintainer state event to relay (returns OK, accepted but 'purgatory:...' message)
+    /// 2. **Sent**: Sends the reciprocal announcement, then the maintainer State event
     /// 3. **Verify Not Served**: Confirms event is not served by relays
     /// 4. **DataPushed**: Clones repo, creates maintainer deterministic commit, force-pushes to relay
     /// 5. **Verified**: Confirms event is served by relay
@@ -419,26 +421,27 @@ pub enum FixtureKind {
     /// - Git push verified to succeed (force push with maintainer's state event authorizes the commit)
     MaintainerStateDataPushed,
 
-    /// Recursive maintainer's state event with git data successfully pushed (full 5-stage fixture)
+    /// Transitively confirmed maintainer's state event with git data pushed.
     ///
-    /// This fixture tests that a recursive maintainer (authorized via maintainer chain) can
-    /// authorize pushes. The recursive maintainer is listed in the maintainer's announcement,
-    /// not the owner's announcement, so this tests the recursive maintainer traversal.
+    /// The legacy fixture name says “recursive maintainer”; authority actually
+    /// comes from reciprocal confirmation through the selected component. The
+    /// additional maintainer is listed by the direct maintainer, not by the
+    /// selected coordinate's author.
     ///
-    /// This fixture represents the complete flow for testing recursive maintainer push authorization:
+    /// This fixture represents the complete transitive-confirmation flow:
     /// 1. **Generated**: (MaintainerStateDataPushed dependency includes ValidRepoSent + OwnerStateDataPushed)
-    ///    Creates MaintainerAnnouncement + RecursiveMaintainerState
+    ///    Creates the additional maintainer's reciprocal announcement and State event
     /// 2. **Sent**: Sends events to relay (returns OK, accepted but 'purgatory:...' message)
     /// 3. **Verify Not Served**: Confirms event is not served by relays
-    /// 4. **DataPushed**: Clones repo, creates recursive maintainer deterministic commit, pushes to relay
+    /// 4. **DataPushed**: Clones repo, creates the additional maintainer's deterministic commit, pushes to relay
     /// 5. **Verified**: Confirms event is served by relay
     ///
-    /// Chain: Owner -> Maintainer -> RecursiveMaintainer
+    /// Component: selected author ↔ direct maintainer ↔ additional maintainer
     ///
     /// - Requires MaintainerStateDataPushed (establishes Owner -> Maintainer chain with git data)
-    /// - State event signed by recursive maintainer keys (`client.recursive_maintainer_keys()`)
+    /// - State event signed by the legacy-named recursive maintainer keys (`client.recursive_maintainer_keys()`)
     /// - Points to RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH
-    /// - Git push verified to succeed (recursive maintainer's state event authorizes the commit)
+    /// - Git push verified to succeed through transitively confirmed membership
     RecursiveMaintainerStateDataPushed,
 }
 
@@ -1174,12 +1177,73 @@ impl<'a> TestContext<'a> {
                 vec![format!("{}/{}/{}.git", http_url, maintainer_npub, repo_id)],
             ))
             .tag(Tag::custom("relays", vec![relay_url]))
+            // List the owner back (reciprocal acknowledgment: NIP-34 treats a
+            // listed pubkey as invited until their own announcement assigns a
+            // role to an existing member) and assign the recursive maintainer.
             .tag(Tag::custom(
                 "maintainers",
-                vec![self.client.recursive_maintainer_pubkey_hex()],
+                vec![
+                    self.client.keys().public_key().to_hex(),
+                    self.client.recursive_maintainer_pubkey_hex(),
+                ],
             ))
             .build(self.client.maintainer_keys())
             .map_err(|e| anyhow::anyhow!("Failed to build maintainer repo announcement: {}", e))
+    }
+
+    /// Build the recursive maintainer's reciprocal announcement for the given repo_id
+    ///
+    /// NIP-34 requires an assigned pubkey to acknowledge the role and assign a
+    /// role to an existing member before their events become authoritative.
+    /// The recursive maintainer lists the maintainer (who assigned them) back.
+    ///
+    /// The announcement deliberately points at another host: it is accepted via
+    /// the maintainer exception, confirms membership, and leaves this relay
+    /// free of a hosted repo view for the recursive maintainer. Later specs
+    /// replace it with other external announcements, which would be treated as
+    /// a de-list request if this one listed the service.
+    async fn build_recursive_maintainer_reciprocal_announcement(
+        &self,
+        repo_id: &str,
+    ) -> Result<Event> {
+        use nostr_sdk::prelude::*;
+
+        let recursive_maintainer_npub = self
+            .client
+            .recursive_maintainer_keys()
+            .public_key()
+            .to_bech32()
+            .map_err(|e| anyhow::anyhow!("Failed to convert recursive maintainer pubkey: {}", e))?;
+
+        self.client
+            .event_builder(
+                Kind::GitRepoAnnouncement,
+                format!("Recursive maintainer announcement for {}", repo_id),
+            )
+            .tag(Tag::identifier(repo_id))
+            .tag(Tag::custom(
+                "name",
+                vec![format!("{} (recursive maintainer)", repo_id)],
+            ))
+            .tag(Tag::custom(
+                "clone",
+                vec![format!(
+                    "https://another-grasp-server.com/{}/{}.git",
+                    recursive_maintainer_npub, repo_id
+                )],
+            ))
+            .tag(Tag::custom("relays", vec!["wss://relay.damus.io"]))
+            .tag(Tag::custom(
+                "maintainers",
+                vec![self.client.maintainer_pubkey_hex()],
+            ))
+            .build(self.client.recursive_maintainer_keys())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to build recursive maintainer reciprocal announcement: {}",
+                    e
+                )
+            })
     }
 
     /// Extract repo_id from a repo announcement event
@@ -1471,15 +1535,18 @@ impl<'a> TestContext<'a> {
 
     /// Build MaintainerStateDataPushed fixture: full 5-stage fixture for maintainer push authorization
     ///
-    /// This tests that a maintainer can authorize pushes with ONLY a state event,
-    /// without publishing their own repo announcement.
+    /// This tests that a confirmed maintainer can authorize pushes with a state
+    /// event. Per NIP-34 a listed pubkey is only *invited* until their own
+    /// announcement acknowledges the role and lists back an existing member, so
+    /// the maintainer's reciprocal announcement is published before their state
+    /// event becomes authoritative.
     ///
     /// Depends on OwnerStateDataPushed - the owner's data has already been pushed.
     /// The maintainer force-pushes their commit on top.
     ///
     /// This handles all stages of the fixture:
     /// 1. **OwnerStateDataPushed dependency**: Owner's repo and state event already on relay, git data pushed
-    /// 2. **Sent**: Sends maintainer state event to relay (returns OK, accepted but 'purgatory:...' message)
+    /// 2. **Sent**: Sends maintainer reciprocal announcement + state event to relay
     /// 3. **Verify Not Served**: Confirms event is not served by relays
     /// 4. **DataPushed**: Clones repo, creates maintainer deterministic commit, force-pushes to relay
     /// 5. **Verified**: Confirms event is served by relay
@@ -1500,7 +1567,13 @@ impl<'a> TestContext<'a> {
         // Get the repo (ValidRepoSent, also cached) for the owner's npub
         let repo = self.get_cached_dependency(FixtureKind::ValidRepoSent)?;
 
-        // Build maintainer's state event (state event ONLY - no announcement)
+        // Publish the maintainer's reciprocal announcement first: without it
+        // the maintainer is merely invited and their state event would be
+        // rejected as unauthorized.
+        let maintainer_announcement = self.build_maintainer_announcement(&repo_id).await?;
+        self.client.send_event(maintainer_announcement).await?;
+
+        // Build maintainer's state event
         let base_time = Timestamp::now().as_secs();
         let maintainer_timestamp = Timestamp::from(base_time - 5); // 5 seconds ago (more recent than owner's state)
 
@@ -1611,10 +1684,10 @@ impl<'a> TestContext<'a> {
                 if !res {
                     return Err(anyhow::anyhow!(
                         "Push was rejected but should have been accepted. \
-                The maintainer published a state event with commit {}, \
-                and even without a separate announcement, the relay should \
-                authorize pushes matching this state event since the maintainer \
-                is listed in the owner's announcement.",
+                The maintainer published a reciprocal announcement and a state \
+                event with commit {}; as a confirmed member of the owner's \
+                maintainer set the relay should authorize pushes matching this \
+                state event.",
                         MAINTAINER_DETERMINISTIC_COMMIT_HASH
                     ));
                 }
@@ -1639,26 +1712,28 @@ impl<'a> TestContext<'a> {
         Ok(maintainer_state_event)
     }
 
-    /// Build RecursiveMaintainerStateDataPushed fixture: full 5-stage fixture for recursive maintainer push authorization
+    /// Build the legacy-named recursive fixture for transitive confirmed authorization.
     ///
-    /// This tests that a recursive maintainer (authorized via maintainer chain) can authorize pushes.
-    /// The recursive maintainer is listed in the maintainer's announcement, not the owner's announcement,
-    /// so this tests the recursive maintainer traversal (Owner -> Maintainer -> RecursiveMaintainer).
+    /// The additional maintainer is listed in the direct maintainer's
+    /// announcement rather than the selected author's announcement, and
+    /// publishes a reciprocal announcement before gaining authority.
     ///
-    /// Depends on MaintainerStateDataPushed - the maintainer's data has already been pushed.
-    /// We then send the MaintainerAnnouncement (which lists the recursive maintainer), and the
-    /// recursive maintainer force-pushes their commit on top.
+    /// Depends on MaintainerStateDataPushed - the maintainer's data has already been
+    /// pushed and the maintainer's announcement (which assigns the recursive
+    /// maintainer) is on the relay. We then send the recursive maintainer's
+    /// reciprocal announcement (confirming them as a member), and the recursive
+    /// maintainer force-pushes their commit on top.
     ///
     /// This handles all stages of the fixture:
     /// 1. **Generated**: (MaintainerStateDataPushed dependency includes ValidRepoSent + OwnerStateDataPushed)
-    ///    Creates MaintainerAnnouncement + RecursiveMaintainerState
+    ///    Creates the additional maintainer's reciprocal announcement and State event
     /// 2. **Sent**: Sends events to relay (returns OK, accepted but 'purgatory:...' message)
     /// 3. **Verify Not Served**: Confirms event is not served by relays
-    /// 4. **DataPushed**: Clones repo, creates recursive maintainer deterministic commit, pushes to relay
+    /// 4. **DataPushed**: Clones repo, creates the additional maintainer's deterministic commit, pushes to relay
     /// 5. **Verified**: Confirms event is served by relay
     ///
     /// # Returns
-    /// The recursive maintainer's state event (kind 30618) after all stages complete successfully
+    /// The transitively confirmed maintainer's State event after all stages complete
     async fn build_recursive_maintainer_state_data_pushed(&self) -> Result<Event> {
         use nostr_sdk::prelude::*;
 
@@ -1675,10 +1750,17 @@ impl<'a> TestContext<'a> {
         let repo = self.get_cached_dependency(FixtureKind::ValidRepoSent)?;
 
         // ============================================================
-        // Stage 1 (continued): Generate MaintainerAnnouncement and RecursiveMaintainerState
+        // Stage 1 (continued): Generate the recursive maintainer's reciprocal
+        // announcement and their state event. The maintainer's announcement
+        // (which assigns the recursive maintainer) was already published by the
+        // MaintainerStateDataPushed dependency; the reciprocal announcement
+        // confirms the recursive maintainer as a member so their state event
+        // becomes authoritative.
         // ============================================================
-        let maintainer_announcement = self.build_maintainer_announcement(&repo_id).await?;
-        self.client.send_event(maintainer_announcement).await?;
+        let reciprocal_announcement = self
+            .build_recursive_maintainer_reciprocal_announcement(&repo_id)
+            .await?;
+        self.client.send_event(reciprocal_announcement).await?;
 
         // Build recursive maintainer's state event
         let base_time = Timestamp::now().as_secs();
@@ -1798,7 +1880,7 @@ impl<'a> TestContext<'a> {
                         "Push was rejected but should have been accepted. \
                 The recursive maintainer published a state event with commit {}, \
                 and the relay should authorize pushes matching this state event \
-                through recursive maintainer traversal (Owner -> Maintainer -> RecursiveMaintainer).",
+                through the transitively confirmed reciprocal component.",
                         RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH
                     ));
                 }

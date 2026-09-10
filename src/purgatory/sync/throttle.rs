@@ -18,13 +18,234 @@
 use dashmap::DashMap;
 use indexmap::IndexMap;
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tracing::debug;
 
 use super::context::SyncContext;
 use super::functions::{sync_identifier_from_url, sync_identifier_next_url};
 use crate::sync::naughty_list::NaughtyListTracker;
+
+/// The first observation window admits a modest probe rather than launching a
+/// cold-sync burst before the kernel has produced a pressure signal. Healthy
+/// windows grow this allowance without a ceiling, so an unconstrained host
+/// progressively returns to effectively unrestricted background concurrency.
+const PURGATORY_GIT_FETCHES_PER_CPU: usize = 2;
+const MIN_PROBE_CONCURRENCY: usize = 2;
+const PRESSURE_CONCURRENCY: usize = 1;
+const PRESSURE_OBSERVATION_INTERVAL: Duration = Duration::from_secs(1);
+const PRESSURE_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+// Sustained CPU throttling can alternate healthy and pressured samples. Keep
+// the operational signal without turning that expected oscillation into spam.
+const PRESSURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const REPOSITORY_COORDINATOR_CLEANUP_THRESHOLD: usize = 4096;
+
+fn grow_healthy_allowance(current: usize) -> usize {
+    // Pressure counters describe work that has already run. Grow gradually so
+    // each one-second observation has a chance to expose the previous step.
+    current.saturating_add((current / 5).max(1))
+}
+
+fn parse_cpu_max(value: &str) -> Option<f64> {
+    let mut fields = value.split_whitespace();
+    let quota = fields.next()?;
+    let period = fields.next()?.parse::<u64>().ok()?;
+    if quota == "max" || period == 0 {
+        return None;
+    }
+    Some(quota.parse::<u64>().ok()? as f64 / period as f64)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_cpu_quota() -> Option<f64> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = membership.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("0"), Some(""), Some(path)) => Some(path.trim_start_matches('/')),
+            _ => None,
+        }
+    })?;
+    let cpu_max = std::fs::read_to_string(
+        std::path::Path::new("/sys/fs/cgroup")
+            .join(relative)
+            .join("cpu.max"),
+    )
+    .ok()?;
+    parse_cpu_max(&cpu_max)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_cpu_quota() -> Option<f64> {
+    None
+}
+
+fn purgatory_git_probe_limit() -> usize {
+    let effective_cpus = cgroup_cpu_quota().unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1) as f64
+    });
+    (effective_cpus.ceil() as usize * PURGATORY_GIT_FETCHES_PER_CPU).max(MIN_PROBE_CONCURRENCY)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ResourceSnapshot {
+    throttled_usec: u64,
+    memory_high_events: u64,
+    memory_current: u64,
+    memory_high: Option<u64>,
+}
+
+impl ResourceSnapshot {
+    fn pressured_since(self, previous: Self) -> bool {
+        self.throttled_usec > previous.throttled_usec
+            || self.memory_high_events > previous.memory_high_events
+            || self
+                .memory_high
+                .is_some_and(|high| high > 0 && self.memory_current >= high * 9 / 10)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_resource_snapshot() -> Option<ResourceSnapshot> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = membership.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("0"), Some(""), Some(path)) => Some(path.trim_start_matches('/')),
+            _ => None,
+        }
+    })?;
+    let directory = std::path::Path::new("/sys/fs/cgroup").join(relative);
+    let stat = std::fs::read_to_string(directory.join("cpu.stat")).ok()?;
+    let throttled_usec = named_stat(&stat, "throttled_usec").unwrap_or(0);
+    let memory_events = std::fs::read_to_string(directory.join("memory.events")).ok()?;
+    let memory_high_events = named_stat(&memory_events, "high").unwrap_or(0);
+    let memory_current = read_u64(directory.join("memory.current")).unwrap_or(0);
+    let memory_high = std::fs::read_to_string(directory.join("memory.high"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok());
+    Some(ResourceSnapshot {
+        throttled_usec,
+        memory_high_events,
+        memory_current,
+        memory_high,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_resource_snapshot() -> Option<ResourceSnapshot> {
+    None
+}
+
+fn named_stat(contents: &str, name: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == name).then(|| fields.next()?.parse().ok())?
+    })
+}
+
+fn read_u64(path: impl AsRef<std::path::Path>) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+#[derive(Debug)]
+struct PressureGateState {
+    active: usize,
+    allowance: usize,
+    last_adjustment: Instant,
+    last_pressure_log: Option<Instant>,
+    last_snapshot: Option<ResourceSnapshot>,
+}
+
+#[derive(Debug)]
+struct BackgroundPressureGate {
+    probe_allowance: usize,
+    state: Mutex<PressureGateState>,
+    notify: Notify,
+}
+
+impl BackgroundPressureGate {
+    fn new() -> Arc<Self> {
+        let probe_allowance = purgatory_git_probe_limit();
+        Arc::new(Self {
+            probe_allowance,
+            state: Mutex::new(PressureGateState {
+                active: 0,
+                allowance: probe_allowance,
+                last_adjustment: Instant::now(),
+                last_pressure_log: None,
+                last_snapshot: cgroup_resource_snapshot(),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>) -> BackgroundPressurePermit {
+        loop {
+            let notified = self.notify.notified();
+            let snapshot = cgroup_resource_snapshot();
+            let admitted = {
+                let mut state = self.state.lock().unwrap();
+                let now = Instant::now();
+                let pressured = snapshot
+                    .zip(state.last_snapshot)
+                    .is_some_and(|(current, previous)| current.pressured_since(previous));
+                if snapshot.is_some() {
+                    state.last_snapshot = snapshot;
+                }
+                if pressured {
+                    if state
+                        .last_pressure_log
+                        .is_none_or(|last| now.duration_since(last) >= PRESSURE_LOG_INTERVAL)
+                    {
+                        tracing::warn!(
+                            active = state.active,
+                            "Resource pressure paused new background Git fan-out"
+                        );
+                        state.last_pressure_log = Some(now);
+                    }
+                    state.allowance = PRESSURE_CONCURRENCY;
+                    state.last_adjustment = now;
+                } else if now.duration_since(state.last_adjustment) >= PRESSURE_OBSERVATION_INTERVAL
+                {
+                    state.allowance = grow_healthy_allowance(state.allowance);
+                    state.last_adjustment = now;
+                    tracing::debug!(
+                        allowance = state.allowance,
+                        "Raised background Git allowance after a healthy resource window"
+                    );
+                }
+                if state.active < state.allowance {
+                    state.active += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if admitted {
+                return BackgroundPressurePermit { gate: self.clone() };
+            }
+            let _ = tokio::time::timeout(PRESSURE_RECHECK_INTERVAL, notified).await;
+        }
+    }
+}
+
+pub(super) struct BackgroundPressurePermit {
+    gate: Arc<BackgroundPressureGate>,
+}
+
+impl Drop for BackgroundPressurePermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.gate.notify.notify_waiters();
+    }
+}
 
 /// State for an identifier waiting in a domain's queue.
 ///
@@ -128,6 +349,35 @@ impl DomainThrottle {
         recent_count < self.max_per_minute as usize
     }
 
+    /// Reserve capacity while holding the domain mutex.
+    ///
+    /// Combining the capacity check and accounting increment closes the race
+    /// where several callers could all observe the last slot before any of
+    /// them recorded their request.
+    fn try_start_request(&mut self) -> bool {
+        self.cleanup_request_times();
+        if !self.has_capacity() {
+            return false;
+        }
+        self.start_request();
+        true
+    }
+
+    /// Time until rate-window capacity can become available. `None` means the
+    /// caller is blocked only by concurrent work and should await a release.
+    fn retry_after(&mut self) -> Option<Duration> {
+        self.cleanup_request_times();
+        if self.in_flight >= self.max_concurrent {
+            return None;
+        }
+        if self.request_times.len() < self.max_per_minute as usize {
+            return Some(Duration::ZERO);
+        }
+        self.request_times.front().map(|started| {
+            Duration::from_secs(60).saturating_sub(Instant::now().duration_since(*started))
+        })
+    }
+
     /// Check if there are any identifiers in the queue.
     pub fn has_queued_work(&self) -> bool {
         !self.queue.is_empty()
@@ -147,7 +397,10 @@ impl DomainThrottle {
     pub fn complete_request(&mut self) {
         self.in_flight = self.in_flight.saturating_sub(1);
 
-        // Clean old timestamps outside the 60-second window
+        self.cleanup_request_times();
+    }
+
+    fn cleanup_request_times(&mut self) {
         let now = Instant::now();
         let window = Duration::from_secs(60);
         while self
@@ -263,6 +516,18 @@ pub struct ThrottleManager {
     /// Maximum requests per minute per domain.
     max_per_minute_per_domain: u32,
 
+    /// Resource-pressure admission gate shared across every remote domain.
+    pressure_gate: Arc<BackgroundPressureGate>,
+
+    /// Wakes fetch passes waiting for a per-domain slot. The domain state is
+    /// still checked under its mutex, so a shared notifier is sufficient and
+    /// a wake for another domain is only a harmless extra check.
+    domain_capacity: Arc<Notify>,
+
+    /// One coordinator lock per local object database. Waiting callers join
+    /// the active wave and re-check demand after it completes.
+    repository_fetches: DashMap<PathBuf, Weak<AsyncMutex<()>>>,
+
     /// Sync context for processing queued identifiers.
     /// Set once at startup via `set_context()`.
     ctx: OnceLock<Arc<dyn SyncContext>>,
@@ -272,6 +537,19 @@ pub struct ThrottleManager {
     git_naughty_list: OnceLock<Arc<NaughtyListTracker>>,
 }
 
+/// Cancellation-safe ownership of one remote Git pass's admission.
+pub(super) struct FetchPassPermit {
+    manager: Arc<ThrottleManager>,
+    domain: String,
+    _global: BackgroundPressurePermit,
+}
+
+impl Drop for FetchPassPermit {
+    fn drop(&mut self) {
+        self.manager.release_domain_request(&self.domain);
+    }
+}
+
 impl ThrottleManager {
     /// Create a new throttle manager with the specified limits.
     ///
@@ -279,13 +557,89 @@ impl ThrottleManager {
     /// * `max_concurrent` - Maximum concurrent in-flight requests per domain
     /// * `max_per_minute` - Maximum requests per 60-second window per domain
     pub fn new(max_concurrent: u32, max_per_minute: u32) -> Self {
+        let pressure_gate = BackgroundPressureGate::new();
+        tracing::info!(
+            probe_allowance = pressure_gate.probe_allowance,
+            cpu_quota = ?cgroup_cpu_quota(),
+            "Configured resource-aware background Git admission"
+        );
         Self {
             throttles: DashMap::new(),
             max_concurrent_per_domain: max_concurrent,
             max_per_minute_per_domain: max_per_minute,
+            pressure_gate,
+            domain_capacity: Arc::new(Notify::new()),
+            repository_fetches: DashMap::new(),
             ctx: OnceLock::new(),
             git_naughty_list: OnceLock::new(),
         }
+    }
+
+    pub(super) async fn coordinate_repository(&self, path: &Path) -> OwnedMutexGuard<()> {
+        if self.repository_fetches.len() >= REPOSITORY_COORDINATOR_CLEANUP_THRESHOLD {
+            self.repository_fetches
+                .retain(|_, lock| lock.strong_count() > 0);
+        }
+        let mut entry = self
+            .repository_fetches
+            .entry(path.to_path_buf())
+            .or_default();
+        let lock = match entry.upgrade() {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(AsyncMutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            }
+        };
+        drop(entry);
+        lock.lock_owned().await
+    }
+
+    /// Atomically admit one complete remote Git pass.
+    ///
+    /// The returned permit spans `ls-remote` and every fetch needed by the
+    /// pass. It owns both process-wide pressure admission and the per-domain
+    /// reservation, and releases both on every return, panic, or cancellation.
+    /// Keeping this as the sole admission API also ensures that extracting the
+    /// `ls-remote` phase cannot accidentally bypass domain accounting.
+    pub(super) async fn acquire_fetch_pass(self: &Arc<Self>, domain: &str) -> FetchPassPermit {
+        loop {
+            // Register before checking capacity so a release between the
+            // failed check and the await cannot be lost.
+            let notified = self.domain_capacity.notified();
+            let global = self.pressure_gate.acquire().await;
+
+            let retry_after = {
+                let entry = self.get_or_create_throttle(domain);
+                let mut throttle = entry.lock().unwrap();
+                if throttle.try_start_request() {
+                    return FetchPassPermit {
+                        manager: self.clone(),
+                        domain: domain.to_string(),
+                        _global: global,
+                    };
+                }
+                throttle.retry_after()
+            };
+
+            // Do not pin scarce process-wide capacity while this particular
+            // remote domain is full.
+            drop(global);
+            if let Some(delay) = retry_after {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn acquire_global_request(&self) -> BackgroundPressurePermit {
+        self.pressure_gate.acquire().await
     }
 
     /// Set the sync context (called once at startup).
@@ -345,9 +699,9 @@ impl ThrottleManager {
         self.throttles.get(domain).unwrap()
     }
 
-    /// Record that a request is starting for a domain.
-    ///
-    /// Increments in-flight count and records timestamp for rate limiting.
+    /// Direct accounting hook retained only for tests that arrange a domain's
+    /// pre-existing saturation before exercising URL selection.
+    #[cfg(test)]
     pub fn start_request(&self, domain: &str) {
         let entry = self.get_or_create_throttle(domain);
         let mut throttle = entry.lock().unwrap();
@@ -373,7 +727,7 @@ impl ThrottleManager {
     ///
     /// # Arguments
     /// * `domain` - The domain that completed a request
-    pub fn complete_request(self: &Arc<Self>, domain: &str) {
+    fn release_domain_request(self: &Arc<Self>, domain: &str) {
         let should_trigger = {
             if let Some(entry) = self.throttles.get(domain) {
                 let mut throttle = entry.lock().unwrap();
@@ -383,6 +737,8 @@ impl ThrottleManager {
                 false
             }
         };
+
+        self.domain_capacity.notify_waiters();
 
         if should_trigger {
             self.try_process_next(domain);
@@ -767,6 +1123,119 @@ mod tests {
 
         // Domain throttle should now exist
         assert!(manager.throttles.contains_key("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fetch_pass_admission_atomically_holds_the_domain_slot() {
+        let manager = Arc::new(ThrottleManager::new(1, 100));
+        let first = manager.acquire_fetch_pass("example.com").await;
+
+        let waiting_manager = manager.clone();
+        let mut waiting =
+            tokio::spawn(async move { waiting_manager.acquire_fetch_pass("example.com").await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err(),
+            "a second pass must not race through the same domain's last slot"
+        );
+
+        drop(first);
+        let _second = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("dropping the first permit should wake the waiter")
+            .expect("waiter task should finish");
+
+        let throttle = manager.throttles.get("example.com").unwrap();
+        assert_eq!(throttle.lock().unwrap().request_times.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_fetch_pass_releases_domain_admission() {
+        let manager = Arc::new(ThrottleManager::new(1, 100));
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+        let holding_manager = manager.clone();
+        let holding = tokio::spawn(async move {
+            let _permit = holding_manager.acquire_fetch_pass("example.com").await;
+            let _ = acquired_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        acquired_rx.await.expect("holder should acquire the permit");
+
+        holding.abort();
+        holding
+            .await
+            .expect_err("the holding task should be cancelled");
+
+        let _replacement = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.acquire_fetch_pass("example.com"),
+        )
+        .await
+        .expect("cancellation must return domain capacity");
+    }
+
+    #[tokio::test]
+    async fn initial_probe_bounds_work_before_pressure_is_observable() {
+        let manager = Arc::new(ThrottleManager::new(5, 100));
+        let probe_allowance = purgatory_git_probe_limit();
+        let mut permits = Vec::new();
+        for _ in 0..probe_allowance {
+            permits.push(manager.acquire_global_request().await);
+        }
+
+        let waiting_manager = manager.clone();
+        let mut waiting =
+            tokio::spawn(async move { waiting_manager.acquire_global_request().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err(),
+            "the initial probe must wait before launching an unmeasured burst"
+        );
+
+        permits.pop();
+        let _permit = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("released capacity should wake a waiter")
+            .expect("waiter task should finish");
+    }
+
+    #[test]
+    fn cpu_quota_scales_background_git_capacity() {
+        assert_eq!(parse_cpu_max("200000 100000\n"), Some(2.0));
+        assert_eq!(parse_cpu_max("150000 100000\n"), Some(1.5));
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+    }
+
+    #[test]
+    fn healthy_allowance_grows_gradually_without_a_ceiling() {
+        assert_eq!(grow_healthy_allowance(4), 5);
+        assert_eq!(grow_healthy_allowance(5), 6);
+        assert_eq!(grow_healthy_allowance(10), 12);
+        assert_eq!(grow_healthy_allowance(100), 120);
+        assert_eq!(grow_healthy_allowance(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn resource_snapshot_detects_new_pressure_only() {
+        let previous = ResourceSnapshot {
+            throttled_usec: 10,
+            memory_high_events: 2,
+            memory_current: 50,
+            memory_high: Some(100),
+        };
+        assert!(!previous.pressured_since(previous));
+        assert!(ResourceSnapshot {
+            throttled_usec: 11,
+            ..previous
+        }
+        .pressured_since(previous));
+        assert!(ResourceSnapshot {
+            memory_current: 90,
+            ..previous
+        }
+        .pressured_since(previous));
     }
 
     #[test]

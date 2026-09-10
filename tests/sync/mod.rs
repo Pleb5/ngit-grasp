@@ -128,10 +128,14 @@
 //! - `fetch_metrics()` - Prometheus metrics fetching
 
 // Test modules
+pub mod historic_recovery;
 pub mod historic_sync;
 pub mod catchup;
 pub mod discovery;
 pub mod live_sync;
 pub mod maintainer_reprocessing;
 pub mod metrics;
+pub mod neg_concurrency;
+pub mod purgatory_fetch;
+pub mod req_concurrency;
 pub mod tag_variations;

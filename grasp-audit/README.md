@@ -43,11 +43,21 @@ grasp-audit probe --relay wss://relay.ngit.dev --watch 10
 # Pipe JSON output to a log file
 grasp-audit probe --relay wss://relay.ngit.dev --json --watch 10 >> probe.log
 
+# Harden a scheduled read-only probe against untrusted network targets
+grasp-audit probe --relay wss://relay.ngit.dev --json --harden-network
+
 # Full write-path check: publish events, git push, verify refs match state
 # (requires write access; use --nsec for whitelisted relays)
 grasp-audit probe --relay wss://relay.ngit.dev --create-repo
 grasp-audit probe --relay wss://relay.ngit.dev --create-repo --nsec nsec1...
 ```
+
+`--harden-network` is opt-in so `ws://localhost` remains available for local
+development. Scheduled probes of discovered servers should enable it. Hardened
+probes require `wss://`, pin validated public addresses for WebSocket and HTTP
+connections, refuse redirects and cross-origin clone URLs, and bound response
+bodies. They are deliberately read-only and cannot be combined with
+`--create-repo`.
 
 **Probe checks (read-only):**
 
@@ -80,6 +90,36 @@ grasp-audit audit --relay ws://localhost:7334 --spec nip01-smoke
 
 # Run with isolated fixtures (for testing/debugging)
 grasp-audit audit --relay ws://localhost:7334 --mode isolated --spec push-auth
+
+# Emit one stable JSON document for a scheduled full audit
+grasp-audit audit --relay wss://relay.ngit.dev --spec all --json
+```
+
+`audit --json` writes one schema-versioned document to stdout and suppresses
+the human progress/report output. Completed runs include tool and run metadata,
+pinned GRASP revisions, aggregate counts, and per-test outcomes. Invalid
+arguments and setup/runtime errors use the same envelope with an `error`
+outcome. Exit status is `0` for a passing audit, `1` for completed test
+failures, and `2` for invocation or runtime errors.
+
+### Audit identity
+
+Probe write checks and full audits can use an explicit identity. Key sources
+are checked in this order:
+
+1. `--nsec <nsec-or-hex>`
+2. `--nsec-file <path>`
+3. `GRASP_AUDIT_NSEC`
+
+`--nsec` is convenient for disposable keys, but command arguments may be
+visible to other local users. Prefer `--nsec-file` or `GRASP_AUDIT_NSEC` for
+scheduled jobs. The two command-line options cannot be used together. If no
+source is supplied, the tool generates a fresh key as before.
+
+```bash
+grasp-audit probe --relay wss://relay.ngit.dev --create-repo --nsec nsec1...
+grasp-audit audit --relay wss://relay.ngit.dev --nsec-file /run/credentials/audit_nsec
+GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --relay wss://relay.ngit.dev
 ```
 
 ### As a Library (Audit)
@@ -116,7 +156,7 @@ Test coverage of GRASP-01 specification:
 
 - Repository announcement acceptance
 - State event handling
-- Push authorization (owner, maintainer, recursive maintainer)
+- Push authorization (selected coordinate, direct maintainer, and transitively confirmed maintainer)
 - Event acceptance policy
 - Git clone over HTTP
 - CORS headers
@@ -327,7 +367,7 @@ pub async fn test_something(client: &AuditClient) -> TestResult {
 | `PREventSentAfterWrongPush`          | PR event sent after wrong commit was pushed. Tests cleanup behavior.                                                                             | Testing post-event ref cleanup             |
 | `OwnerStateDataPushed`               | Full owner push flow: state event + git data pushed. Points to `DETERMINISTIC_COMMIT_HASH`.                                                      | Testing owner push authorization           |
 | `MaintainerStateDataPushed`          | Full maintainer push flow: force-pushes over owner's data. Points to `MAINTAINER_DETERMINISTIC_COMMIT_HASH`.                                     | Testing maintainer push authorization      |
-| `RecursiveMaintainerStateDataPushed` | Full recursive maintainer push flow: Owner → Maintainer → RecursiveMaintainer chain. Points to `RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH`. | Testing recursive maintainer authorization |
+| `RecursiveMaintainerStateDataPushed` | Full transitive reciprocal-confirmation flow: selected coordinate → maintainer → additional maintainer. Points to `RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH`. | Testing transitively confirmed authorization |
 | `HeadSetToDevelopBranch`             | State event with HEAD=refs/heads/develop. Depends on RecursiveMaintainerStateDataPushed.                                                         | Testing HEAD branch switching              |
 
 #### Deterministic Commit Hashes

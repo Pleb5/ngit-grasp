@@ -33,7 +33,9 @@ pub mod client;
 pub mod fixtures;
 pub mod git;
 pub mod isolation;
+mod pinned_proxy;
 pub mod probe;
+pub mod report;
 pub mod result;
 pub mod specs;
 
@@ -63,8 +65,14 @@ pub use fixtures::{
     PR_TEST_COMMIT_HASH,
     RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH,
 };
-pub use git::git_command;
-pub use probe::{run_probe, ProbeCheck, ProbeReport};
+pub use git::{git_command, GRASP_AUDIT_NSEC_ENV};
+pub use probe::{
+    run_probe, run_probe_with_options, ProbeCheck, ProbeCheckName, ProbeOptions, ProbeReport,
+};
+pub use report::{
+    unix_timestamp, AuditOutcome, AuditReport, AuditRunOutcome, AuditSpec, AuditSuite,
+    ResultCounts, SpecReport, TestOutcome, TestReport, ToolInfo, AUDIT_REPORT_SCHEMA_VERSION,
+};
 pub use result::{AuditResult, TestResult};
 
 // Re-export commonly used types

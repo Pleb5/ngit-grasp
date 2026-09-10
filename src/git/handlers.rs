@@ -18,6 +18,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
 use super::protocol::{GitService, PktLine};
+use super::storage::{FamilyKey, FamilyWriteLease, LocalGitStorage};
 use super::subprocess::GitSubprocess;
 use super::{full_body, GitResponseBody};
 
@@ -50,7 +51,7 @@ pub async fn handle_info_refs(
 
     // Check if repository exists
     if !repo_path.exists() {
-        warn!("Repository not found: {:?}", repo_path);
+        debug!("Repository not found: {:?}", repo_path);
         return Err(GitError::RepositoryNotFound);
     }
 
@@ -258,6 +259,12 @@ pub(crate) fn is_git_protocol_error(exit_code: Option<i32>, stderr: &[u8]) -> bo
     // Git uses exit code 128 for protocol/usage errors
     // If there's stderr content, it's a protocol error message
     exit_code == Some(128) && !stderr.is_empty()
+}
+
+fn is_routine_missing_object_error(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.contains("not our ref")
+        || stderr.contains("Server does not allow request for unadvertised object")
 }
 
 /// Build the common channel-backed Git response used by streaming handlers.
@@ -566,7 +573,13 @@ async fn stream_upload_pack_output<S, E>(
             stderr_str.to_string()
         };
 
-        if is_git_protocol_error(status.code(), &stderr_output) {
+        if is_routine_missing_object_error(&stderr_output) {
+            debug!(
+                exit_code = ?status.code(),
+                stderr = %stderr_str.trim(),
+                "Git upload-pack request referenced an unavailable object"
+            );
+        } else if is_git_protocol_error(status.code(), &stderr_output) {
             warn!(
                 "Git upload-pack protocol error (returning ERR pkt-line): {}",
                 stderr_str
@@ -584,10 +597,23 @@ async fn stream_upload_pack_output<S, E>(
     } else if !status.success() {
         record_git_operation(&metrics, "clone", "error");
         let stderr_str = String::from_utf8_lossy(&stderr_output);
-        error!(
-            "Git upload-pack failed after streaming stdout: {}",
-            stderr_str
-        );
+        if is_routine_missing_object_error(&stderr_output) {
+            debug!(
+                exit_code = ?status.code(),
+                stderr = %stderr_str.trim(),
+                "Git upload-pack stream referenced an unavailable object"
+            );
+        } else if is_git_protocol_error(status.code(), &stderr_output) {
+            warn!(
+                "Git upload-pack protocol error after streaming stdout: {}",
+                stderr_str
+            );
+        } else {
+            error!(
+                "Git upload-pack failed after streaming stdout: {}",
+                stderr_str
+            );
+        }
     } else if matches!(pump_result, PumpResult::Eof { .. }) {
         debug!("Git upload-pack stream completed successfully");
         record_git_operation(&metrics, "clone", "success");
@@ -615,7 +641,7 @@ async fn stream_upload_pack_output<S, E>(
 /// * `request_body` - The git pack data from the client
 /// * `database` - Database reference for authorization queries
 /// * `identifier` - The repository identifier (d tag) for authorization lookup
-/// * `owner_pubkey` - The owner's public key (hex) from the URL path, scoping authorization
+/// * `owner_pubkey` - Announcement pubkey from the URL path; selects the repository coordinate whose authority is resolved
 /// * `git_data_path` - Base path for git repositories (for syncing to other owner repos)
 /// * `git_protocol` - Optional Git protocol version (e.g., "version=2")
 #[allow(clippy::too_many_arguments)]
@@ -704,9 +730,34 @@ pub async fn handle_receive_pack(
         }
     }
 
-    // Spawn git receive-pack
-    let mut git = GitSubprocess::spawn(GitService::ReceivePack, &repo_path, false, git_protocol)
-        .map_err(GitError::ProcessSpawnFailed)?;
+    let storage = LocalGitStorage::new(git_data_path);
+    let family_key = FamilyKey::sha1(identifier).map_err(|e| GitError::Storage(e.to_string()))?;
+    let family_lease = if storage.is_thin_view(&family_key, &repo_path) {
+        Some(
+            storage
+                .write_lease(&family_key)
+                .await
+                .map_err(|e| GitError::Storage(e.to_string()))?,
+        )
+    } else {
+        // Legacy repositories remain self-contained until startup migration.
+        // This fallback also keeps direct library callers safe: never point a
+        // ref at a family object database the view cannot read.
+        None
+    };
+
+    // Ref updates remain in the selected view; receive-pack's quarantine and
+    // final objects are installed directly in the shared family inventory.
+    let mut git = GitSubprocess::spawn_with_object_directory(
+        GitService::ReceivePack,
+        &repo_path,
+        false,
+        git_protocol,
+        family_lease
+            .as_ref()
+            .map(|lease| lease.family_objects_path.as_path()),
+    )
+    .map_err(GitError::ProcessSpawnFailed)?;
 
     // Write request to git's stdin
     if let Some(mut stdin) = git.take_stdin() {
@@ -759,6 +810,10 @@ pub async fn handle_receive_pack(
             promotion_hooks,
             metrics,
             operation_guard,
+            storage,
+            family_key,
+            family_lease,
+            pushed_refs,
         )
         .await;
     });
@@ -785,6 +840,10 @@ async fn stream_receive_pack_output<S, E>(
     promotion_hooks: Option<Arc<dyn PurgatoryPromotionHooks>>,
     metrics: Option<Arc<Metrics>>,
     _operation_guard: crate::purgatory::GitOperationGuard,
+    storage: LocalGitStorage,
+    family_key: FamilyKey,
+    family_lease: Option<FamilyWriteLease>,
+    pushed_refs: Vec<(String, String, String)>,
 ) where
     S: tokio::io::AsyncRead + Unpin + Send + 'static,
     E: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -860,6 +919,15 @@ async fn stream_receive_pack_output<S, E>(
     }
 
     debug!("Git receive-pack stream completed successfully");
+
+    if family_lease.is_some() {
+        retain_accepted_tips(&storage, &family_key, &repo_path, &pushed_refs);
+    }
+
+    // Received objects and their retention roots are complete. Release the
+    // family writer before post-push processing: purgatory promotion and
+    // archive recovery may need to re-enter this same identifier family.
+    drop(family_lease);
 
     // Release the repository lifecycle read lock once git-receive-pack itself
     // has finished. The lock's purpose is to keep deletion/archive/restore from
@@ -999,7 +1067,7 @@ pub(crate) async fn verify_required_promotions(
     }
 }
 
-async fn send_body_bytes(
+pub(crate) async fn send_body_bytes(
     tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
     bytes: Vec<u8>,
 ) -> Result<(), mpsc::error::SendError<Result<Frame<Bytes>, io::Error>>> {
@@ -1018,6 +1086,7 @@ pub enum GitError {
     IoError(std::io::Error),
     GitFailed(Option<i32>),
     ShuttingDown,
+    Storage(String),
 }
 
 impl std::fmt::Display for GitError {
@@ -1028,6 +1097,41 @@ impl std::fmt::Display for GitError {
             Self::IoError(e) => write!(f, "IO error: {}", e),
             Self::GitFailed(code) => write!(f, "git process failed with code: {:?}", code),
             Self::ShuttingDown => write!(f, "server is shutting down"),
+            Self::Storage(error) => write!(f, "Git storage error: {error}"),
+        }
+    }
+}
+
+pub(crate) fn retain_accepted_tips(
+    storage: &LocalGitStorage,
+    family_key: &FamilyKey,
+    repo_path: &std::path::Path,
+    pushed_refs: &[(String, String, String)],
+) {
+    const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+    for (_, new_oid, ref_name) in pushed_refs {
+        if new_oid == ZERO_OID
+            || super::get_ref_commit(repo_path, ref_name).as_deref() != Some(new_oid.as_str())
+        {
+            continue;
+        }
+        if let Err(error) = storage.retain_tip(family_key, ref_name, new_oid) {
+            warn!(
+                family = %family_key.identifier,
+                %ref_name,
+                %new_oid,
+                %error,
+                "Failed to install family retention root"
+            );
+        }
+        if let Err(error) = storage.advertise_base_tip(family_key, ref_name, new_oid) {
+            warn!(
+                family = %family_key.identifier,
+                %ref_name,
+                %new_oid,
+                %error,
+                "Failed to install family negotiation root"
+            );
         }
     }
 }
@@ -1048,6 +1152,19 @@ impl GitError {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn missing_object_probe_errors_are_routine_client_diagnostics() {
+        assert!(is_routine_missing_object_error(
+            b"fatal: git upload-pack: not our ref deadbeef"
+        ));
+        assert!(is_routine_missing_object_error(
+            b"error: Server does not allow request for unadvertised object deadbeef"
+        ));
+        assert!(!is_routine_missing_object_error(
+            b"fatal: unable to read repository data"
+        ));
+    }
 
     /// Build a single-update receive-pack request body pkt-line for tests.
     ///

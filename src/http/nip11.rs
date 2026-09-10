@@ -38,6 +38,9 @@ pub struct RelayInformationDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
 
+    /// Standard NIP-11 limits enforced by the embedded relay.
+    pub limitation: RelayLimitation,
+
     // GRASP-01 Extensions (lines 24-28 of GRASP-01 spec)
     /// List of supported GRASPs (e.g., ["GRASP-01"])
     /// Required by GRASP-01 specification line 26
@@ -53,8 +56,18 @@ pub struct RelayInformationDocument {
     pub curation: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayLimitation {
+    pub max_message_length: usize,
+    pub max_subscriptions: usize,
+    pub max_limit: usize,
+    pub max_subid_length: usize,
+    pub default_limit: usize,
+    pub restricted_writes: bool,
+}
+
 impl RelayInformationDocument {
-    /// Create NIP-11 relay information document from configuration
+    /// Create a NIP-11 document for the configured public mount path.
     pub fn from_config(config: &Config) -> Self {
         // Get validated configuration (config.validate() must be called at startup)
         let archive_config = config.archive_config();
@@ -67,8 +80,14 @@ impl RelayInformationDocument {
             supported_grasps.push("GRASP-05".to_string());
         }
         supported_grasps.push("GRASP-02".to_string());
+        if config.sync_plus_enabled {
+            supported_grasps.push("GRASP-03".to_string());
+        }
         if config.grasp06_enable {
             supported_grasps.push("GRASP-06".to_string());
+        }
+        if config.private_mode {
+            supported_grasps.push("GRASP-08".to_string());
         }
 
         // Build curation field for archive read-only mode or repository whitelist
@@ -112,6 +131,9 @@ impl RelayInformationDocument {
                     34, // NIP-34: Git repository announcements
                     77, // NIP-77: Negentropy sync (reconciliation protocol)
                 ];
+                if config.is_domain_root() {
+                    nips.push(5); // NIP-05: Root-domain identity
+                }
                 // NIP-09 (deletion) and NIP-62 (request to vanish) are honoured
                 // only when not running as an archival "disrespector" relay. When
                 // disrespector mode is on the relay stores but ignores deletion /
@@ -121,8 +143,12 @@ impl RelayInformationDocument {
                 if !config.deletion_request_disrespector {
                     nips.push(9); // NIP-09: Event deletion requests
                     nips.push(62); // NIP-62: Request to vanish
-                    nips.sort_unstable();
                 }
+                if config.private_mode {
+                    nips.push(42); // NIP-42: relay client authentication
+                    nips.push(98); // NIP-98: HTTP authentication
+                }
+                nips.sort_unstable();
                 nips
             },
             software: "https://gitworkshop.dev/danconwaydev.com/ngit-grasp".to_string(),
@@ -130,7 +156,15 @@ impl RelayInformationDocument {
                 Some(commit) => format!("{}-{}", env!("CARGO_PKG_VERSION"), commit),
                 None => env!("CARGO_PKG_VERSION").to_string(),
             },
-            icon: Some(format!("https://{}/icon.png", config.domain)),
+            icon: Some(format!("https://{}/icon.png", config.service_address())),
+            limitation: RelayLimitation {
+                max_message_length: 5 * 1024 * 1024,
+                max_subscriptions: config.relay_max_subscriptions,
+                max_limit: config.relay_filter_limit,
+                max_subid_length: 250,
+                default_limit: config.relay_filter_limit,
+                restricted_writes: true,
+            },
 
             // GRASP Extensions
             supported_grasps,
@@ -169,6 +203,7 @@ mod tests {
         assert!(pubkey.chars().all(|c| c.is_ascii_hexdigit()));
 
         assert!(doc.supported_nips.contains(&1));
+        assert!(doc.supported_nips.contains(&5));
         assert!(doc.supported_nips.contains(&11));
         assert!(doc.supported_nips.contains(&34));
         assert!(doc.supported_nips.contains(&77));
@@ -176,14 +211,21 @@ mod tests {
         // (disrespector off).
         assert!(doc.supported_nips.contains(&9));
         assert!(doc.supported_nips.contains(&62));
-        // Without archive mode, only GRASP-01 and GRASP-02
-        assert_eq!(doc.supported_grasps, vec!["GRASP-01", "GRASP-02"]);
+        assert_eq!(
+            doc.supported_grasps,
+            vec!["GRASP-01", "GRASP-02", "GRASP-03"]
+        );
         assert!(doc.repo_acceptance_criteria.contains("None"));
         assert!(doc.curation.is_none());
         assert_eq!(
             doc.icon,
             Some("https://relay.example.com/icon.png".to_string())
         );
+        assert_eq!(doc.limitation.max_subscriptions, 500);
+        assert_eq!(doc.limitation.max_limit, 500);
+        assert_eq!(doc.limitation.default_limit, 500);
+        assert_eq!(doc.limitation.max_message_length, 5 * 1024 * 1024);
+        assert!(doc.limitation.restricted_writes);
     }
 
     #[test]
@@ -210,7 +252,24 @@ mod tests {
         assert_eq!(parsed["name"], "Test Relay");
         assert_eq!(parsed["supported_grasps"][0], "GRASP-01");
         assert_eq!(parsed["supported_grasps"][1], "GRASP-02");
+        assert_eq!(parsed["supported_grasps"][2], "GRASP-03");
         assert_eq!(parsed["icon"], "https://relay.example.com/icon.png");
+        assert_eq!(parsed["limitation"]["max_subscriptions"], 500);
+        assert_eq!(parsed["limitation"]["max_limit"], 500);
+        assert_eq!(parsed["limitation"]["default_limit"], 500);
+    }
+
+    #[test]
+    fn test_nip11_advertises_configured_sync_limits() {
+        let mut config = Config::for_testing();
+        config.relay_max_subscriptions = 20;
+        config.relay_filter_limit = 300;
+
+        let doc = RelayInformationDocument::from_config(&config);
+
+        assert_eq!(doc.limitation.max_subscriptions, 20);
+        assert_eq!(doc.limitation.max_limit, 300);
+        assert_eq!(doc.limitation.default_limit, 300);
     }
 
     #[test]
@@ -226,7 +285,7 @@ mod tests {
         // Archive mode enabled: should include GRASP-05
         assert_eq!(
             doc.supported_grasps,
-            vec!["GRASP-01", "GRASP-05", "GRASP-02"]
+            vec!["GRASP-01", "GRASP-05", "GRASP-02", "GRASP-03"]
         );
         // Archive read-only: should have curation field
         assert!(doc.curation.is_some());
@@ -249,7 +308,7 @@ mod tests {
         // Archive whitelist enabled: should include GRASP-05
         assert_eq!(
             doc.supported_grasps,
-            vec!["GRASP-01", "GRASP-05", "GRASP-02"]
+            vec!["GRASP-01", "GRASP-05", "GRASP-02", "GRASP-03"]
         );
         // Archive read-only defaults to true: should have curation field
         assert!(doc.curation.is_some());
@@ -270,7 +329,10 @@ mod tests {
         let doc = RelayInformationDocument::from_config(&config);
 
         // Repository whitelist doesn't enable GRASP-05
-        assert_eq!(doc.supported_grasps, vec!["GRASP-01", "GRASP-02"]);
+        assert_eq!(
+            doc.supported_grasps,
+            vec!["GRASP-01", "GRASP-02", "GRASP-03"]
+        );
         // Should have curation field for repository whitelist
         assert!(doc.curation.is_some());
         assert!(doc
@@ -294,7 +356,7 @@ mod tests {
         // Should have GRASP-05 enabled due to archive whitelist
         assert_eq!(
             doc.supported_grasps,
-            vec!["GRASP-01", "GRASP-05", "GRASP-02"]
+            vec!["GRASP-01", "GRASP-05", "GRASP-02", "GRASP-03"]
         );
         // Should have curation field reflecting BOTH archive and repository whitelist
         assert!(doc.curation.is_some());
@@ -324,8 +386,18 @@ mod tests {
         // to match the insertion order in from_config().
         assert_eq!(
             doc.supported_grasps,
-            vec!["GRASP-01", "GRASP-02", "GRASP-06"]
+            vec!["GRASP-01", "GRASP-02", "GRASP-03", "GRASP-06"]
         );
+    }
+
+    #[test]
+    fn test_nip11_omits_grasp_03_when_sync_plus_is_disabled() {
+        let mut config = Config::for_testing();
+        config.sync_plus_enabled = false;
+
+        let doc = RelayInformationDocument::from_config(&config);
+
+        assert_eq!(doc.supported_grasps, vec!["GRASP-01", "GRASP-02"]);
     }
 
     #[test]
@@ -337,6 +409,25 @@ mod tests {
         // by default.
         assert!(doc.supported_nips.contains(&9));
         assert!(doc.supported_nips.contains(&62));
+    }
+
+    #[test]
+    fn test_nip11_advertises_nip05_only_at_domain_root() {
+        let root_config = Config::for_testing();
+        let nested_config = Config {
+            base_path: "/relay".to_string(),
+            ..Config::for_testing()
+        };
+
+        let root_doc = RelayInformationDocument::from_config(&root_config);
+        let nested_doc = RelayInformationDocument::from_config(&nested_config);
+
+        assert!(root_doc.supported_nips.contains(&5));
+        assert!(!nested_doc.supported_nips.contains(&5));
+        assert_eq!(
+            nested_doc.icon.as_deref(),
+            Some("https://localhost:7334/relay/icon.png")
+        );
     }
 
     #[test]

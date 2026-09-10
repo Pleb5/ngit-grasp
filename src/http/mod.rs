@@ -1,7 +1,9 @@
-/// HTTP Server Module
-///
-/// Provides hyper HTTP server with WebSocket upgrade support for the Nostr relay.
+//! HTTP Server Module
+//!
+//! Provides hyper HTTP server with WebSocket upgrade support for the Nostr relay.
+mod client_ip;
 pub mod landing;
+pub mod nip05;
 pub mod nip11;
 
 use std::future::Future;
@@ -19,6 +21,7 @@ use hyper::server::conn::http1;
 use hyper::service::Service;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
+use nostr_sdk::error::ErrorKind as RelayErrorKind;
 use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::PublicKey;
 use tokio::net::TcpListener;
@@ -31,16 +34,39 @@ use crate::metrics::Metrics;
 use crate::nostr::builder::Nip34WritePolicy;
 use crate::nostr::lifecycle::RepositoryLifecycle;
 use crate::nostr::SharedDatabase;
+use crate::private::{nip98, PrivateAccess};
 use crate::purgatory::promotion_hooks::NostrPurgatoryPromotionHooks;
 use crate::purgatory::Purgatory;
 use crate::sync::rejected_index::RejectedEventsIndex;
 
 type HttpBody = GitResponseBody;
 
+fn is_peer_scoped_relay_error(kind: RelayErrorKind) -> bool {
+    matches!(
+        kind,
+        RelayErrorKind::Protocol
+            | RelayErrorKind::IO
+            | RelayErrorKind::Transport
+            | RelayErrorKind::Timeout
+            | RelayErrorKind::Rejected
+            | RelayErrorKind::LimitExceeded
+            | RelayErrorKind::Other
+    )
+}
+
+fn is_peer_scoped_http_error(error: &hyper::Error) -> bool {
+    error.is_parse()
+        || error.is_canceled()
+        || error.is_closed()
+        || error.is_incomplete_message()
+        || error.is_body_write_aborted()
+}
+
 /// CORS headers required by GRASP-01 specification (lines 48-51)
 const CORS_ALLOW_ORIGIN: &str = "*";
 const CORS_ALLOW_METHODS: &str = "GET, POST";
-const CORS_ALLOW_HEADERS: &str = "Content-Type";
+const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, Git-Protocol";
+const CORS_EXPOSE_HEADERS: &str = "WWW-Authenticate";
 
 /// Embedded icon image (Grasp logo)
 const ICON_PNG: &[u8] = include_bytes!("../../static/icon.png");
@@ -63,43 +89,7 @@ fn parse_repo_url(path: &str) -> Option<(String, String)> {
     if path.starts_with("/prs/") || path.starts_with("prs/") {
         return None;
     }
-
-    // Remove leading slash
-    let path = path.strip_prefix('/').unwrap_or(path);
-
-    // Split into components
-    let parts: Vec<&str> = path.split('/').collect();
-
-    // Must be exactly 2 parts: npub and repo.git (no subpath)
-    if parts.len() != 2 {
-        return None;
-    }
-
-    let npub = parts[0];
-    let repo_part = git::percent_decode(parts[1]);
-
-    // The repo part must end with .git
-    if !repo_part.ends_with(".git") {
-        return None;
-    }
-
-    // Must have an npub that looks valid (starts with npub1)
-    if !npub.starts_with("npub1") {
-        return None;
-    }
-
-    // Extract identifier (remove .git suffix)
-    let identifier = repo_part
-        .strip_suffix(".git")
-        .unwrap_or(&repo_part)
-        .to_string();
-
-    // Identifier must not be empty
-    if identifier.is_empty() {
-        return None;
-    }
-
-    Some((npub.to_string(), identifier))
+    git::parse_repository_root_url(path)
 }
 
 /// Add CORS headers to a response builder
@@ -108,6 +98,7 @@ fn add_cors_headers(builder: hyper::http::response::Builder) -> hyper::http::res
         .header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
         .header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
         .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+        .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
 }
 
 /// HTTP Service that serves both WebSocket (relay) and HTML landing page
@@ -130,6 +121,8 @@ struct HttpService {
     /// Per-path init mutexes for GRASP-06 `/prs/` on-demand bare-repo
     /// creation. See [`crate::grasp06::receive::RepoInitLocks`].
     repo_init_locks: RepoInitLocks,
+    /// GRASP-08 access list. Present only when private mode is enabled.
+    private_access: Option<PrivateAccess>,
 }
 
 impl HttpService {
@@ -145,6 +138,7 @@ impl HttpService {
         lifecycle: Arc<RepositoryLifecycle>,
         rejected_events_index: Arc<RejectedEventsIndex>,
         repo_init_locks: RepoInitLocks,
+        private_access: Option<PrivateAccess>,
     ) -> Self {
         Self {
             relay,
@@ -157,6 +151,7 @@ impl HttpService {
             lifecycle,
             rejected_events_index,
             repo_init_locks,
+            private_access,
         }
     }
 }
@@ -168,7 +163,24 @@ impl Service<Request<Incoming>> for HttpService {
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         let base = add_cors_headers(Response::builder().header("server", "ngit-grasp"));
-        let path = req.uri().path().to_string();
+        let request_path = req.uri().path().to_string();
+        let Some(path) = self
+            .config
+            .strip_base_path(&request_path)
+            .map(str::to_string)
+        else {
+            let config = self.config.clone();
+            return Box::pin(async move {
+                let html = landing::get_generic_404_html(&config, &request_path);
+                Ok(
+                    add_cors_headers(Response::builder().header("server", "ngit-grasp"))
+                        .status(404)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .body(full_body(html))
+                        .unwrap(),
+                )
+            });
+        };
         let query = req.uri().query().map(|s| s.to_string());
         let method = req.method().clone();
         let git_data_path = self.config.effective_git_data_path();
@@ -189,6 +201,46 @@ impl Service<Request<Incoming>> for HttpService {
                         .body(empty_body())
                         .unwrap(),
                 )
+            });
+        }
+
+        // NIP-05 root identity: `_@domain` resolves to the relay operator's
+        // public key. This exact-path route must remain ahead of generic NIP-11
+        // content negotiation so clients receive the well-known document even
+        // if they send a broad or unusual Accept header.
+        if self.config.is_domain_root()
+            && path == "/.well-known/nostr.json"
+            && (method == Method::GET || method == Method::HEAD)
+        {
+            let method = method.clone();
+            let document = nip05::Nip05Document::from_config(&self.config);
+
+            return Box::pin(async move {
+                match document.and_then(|document| document.to_json()) {
+                    Ok(json) => {
+                        let body = if method == Method::HEAD {
+                            empty_body()
+                        } else {
+                            full_body(json)
+                        };
+                        Ok(
+                            add_cors_headers(Response::builder().header("server", "ngit-grasp"))
+                                .status(200)
+                                .header("content-type", "application/json; charset=utf-8")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Failed to build NIP-05 root identity document");
+                        Ok(
+                            add_cors_headers(Response::builder().header("server", "ngit-grasp"))
+                                .status(500)
+                                .body(full_body("Failed to build NIP-05 document"))
+                                .unwrap(),
+                        )
+                    }
+                }
             });
         }
 
@@ -338,7 +390,7 @@ impl Service<Request<Incoming>> for HttpService {
                                     &git_data_path,
                                     git_protocol.as_deref(),
                                     repo_init_locks.clone(),
-                                    &config_clone.domain,
+                                    &config_clone.service_address(),
                                     metrics_clone.clone(),
                                 )
                                 .await;
@@ -392,6 +444,24 @@ impl Service<Request<Incoming>> for HttpService {
 
         // Check for Git HTTP requests first
         if let Some((npub, identifier, subpath)) = git::parse_git_url(&path) {
+            if let Some(access) = &self.private_access {
+                let authorized = nip98::canonical_repository_url(&self.config, &request_path)
+                    .is_some_and(|url| nip98::validate_request(&req, &url, access).is_ok());
+                if !authorized {
+                    let response = nip98::unauthorized_response(&self.config);
+                    return Box::pin(async move {
+                        let (parts, body) = response.into_parts();
+                        Ok(add_cors_headers(Response::builder().status(parts.status))
+                            .header(
+                                "www-authenticate",
+                                parts.headers["www-authenticate"].clone(),
+                            )
+                            .body(body)
+                            .unwrap())
+                    });
+                }
+            }
+
             // Extract Git-Protocol header for protocol v2 support
             let git_protocol = req
                 .headers()
@@ -418,7 +488,8 @@ impl Service<Request<Incoming>> for HttpService {
                 content_encoding
             );
 
-            let repo_path = git::resolve_repo_path(&git_data_path, &npub, &identifier);
+            let repo_path = git::resolve_repo_path(&git_data_path, &npub, &identifier)
+                .expect("parse_git_url validated repository coordinate");
             let metrics_clone = self.metrics.clone();
             let relay = self.relay.clone();
 
@@ -637,7 +708,7 @@ impl Service<Request<Incoming>> for HttpService {
         }
 
         // Check for NIP-11 relay information request (Accept: application/nostr+json)
-        if let Some(accept) = req.headers().get("accept") {
+        if let ("/", Some(accept)) = (path.as_str(), req.headers().get("accept")) {
             if accept
                 .to_str()
                 .map(|s| s.contains("application/nostr+json"))
@@ -670,8 +741,27 @@ impl Service<Request<Incoming>> for HttpService {
         // GRASP-01: "SHOULD serve a webpage at the same endpoint linking to git nostr client(s)
         // to browse the repository and a 404 page for repositories it doesn't host"
         if let Some((npub, identifier)) = parse_repo_url(&path) {
+            if let Some(access) = &self.private_access {
+                let authorized = nip98::canonical_repository_url(&self.config, &request_path)
+                    .is_some_and(|url| nip98::validate_request(&req, &url, access).is_ok());
+                if !authorized {
+                    let response = nip98::unauthorized_response(&self.config);
+                    return Box::pin(async move {
+                        let (parts, body) = response.into_parts();
+                        Ok(add_cors_headers(Response::builder().status(parts.status))
+                            .header(
+                                "www-authenticate",
+                                parts.headers["www-authenticate"].clone(),
+                            )
+                            .body(body)
+                            .unwrap())
+                    });
+                }
+            }
+
             let config = self.config.clone();
-            let repo_path = git::resolve_repo_path(&git_data_path, &npub, &identifier);
+            let repo_path = git::resolve_repo_path(&git_data_path, &npub, &identifier)
+                .expect("parse_repo_url validated repository coordinate");
 
             tracing::debug!(
                 "Repository URL request: {} (npub={}, id={}, path={:?})",
@@ -708,7 +798,8 @@ impl Service<Request<Incoming>> for HttpService {
         }
 
         // Check if this is a WebSocket upgrade request
-        if let (Some(c), Some(w)) = (
+        if let ("/", Some(c), Some(w)) = (
+            path.as_str(),
             req.headers().get("connection"),
             req.headers().get("upgrade"),
         ) {
@@ -722,31 +813,96 @@ impl Service<Request<Incoming>> for HttpService {
                 let key = req.headers().get("sec-websocket-key");
                 let derived = key.map(|k| derive_accept_key(k.as_bytes()));
 
-                let addr = self.remote;
+                let peer = self.remote;
+                let addr = client_ip::resolve_client_addr(
+                    peer,
+                    req.headers(),
+                    &self.config.trusted_proxy_cidrs,
+                );
                 let relay = self.relay.clone();
                 let metrics_clone = self.metrics.clone();
+                let private_access = self.private_access.clone();
+                let relay_domain = self.config.service_address();
 
                 tokio::spawn(async move {
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
-                            tracing::info!("WebSocket connection established from {}", addr);
+                            tracing::debug!(
+                                client_ip = %addr.ip(),
+                                peer = %peer,
+                                "WebSocket connection established"
+                            );
                             // Track connection
+                            let _connection_timer =
+                                metrics_clone.as_ref().map(|m| m.start_connection_timer());
                             if let Some(ref m) = metrics_clone {
                                 m.connection_tracker().on_connect(addr.ip());
                                 m.record_websocket_connection();
                             }
-                            if let Err(e) =
+                            if let Some(access) = private_access {
+                                if let Err(e) = crate::private::ws_auth::authenticate_and_bridge(
+                                    TokioIo::new(upgraded),
+                                    addr,
+                                    relay,
+                                    &relay_domain,
+                                    access,
+                                )
+                                .await
+                                {
+                                    tracing::debug!(
+                                        "Private relay connection ended for {}: {}",
+                                        addr,
+                                        e
+                                    );
+                                }
+                            } else if let Err(e) =
                                 relay.take_connection(TokioIo::new(upgraded), addr).await
                             {
-                                tracing::error!("Relay error for {}: {}", addr, e);
+                                if is_peer_scoped_relay_error(e.kind()) {
+                                    tracing::debug!(
+                                        client_ip = %addr.ip(),
+                                        peer = %peer,
+                                        error_kind = ?e.kind(),
+                                        error = %e,
+                                        "Relay client session ended with an error"
+                                    );
+                                } else {
+                                    tracing::error!(
+                                        client_ip = %addr.ip(),
+                                        peer = %peer,
+                                        error_kind = ?e.kind(),
+                                        error = %e,
+                                        "Relay connection failed"
+                                    );
+                                }
                             }
-                            tracing::info!("WebSocket connection closed for {}", addr);
+                            tracing::debug!(
+                                client_ip = %addr.ip(),
+                                peer = %peer,
+                                "WebSocket connection closed"
+                            );
                             // Untrack connection
                             if let Some(ref m) = metrics_clone {
                                 m.connection_tracker().on_disconnect(addr.ip());
                             }
                         }
-                        Err(e) => tracing::error!("Upgrade error: {}", e),
+                        Err(e) => {
+                            if is_peer_scoped_http_error(&e) {
+                                tracing::debug!(
+                                    client_ip = %addr.ip(),
+                                    peer = %peer,
+                                    error = %e,
+                                    "WebSocket upgrade ended before completion"
+                                );
+                            } else {
+                                tracing::error!(
+                                    client_ip = %addr.ip(),
+                                    peer = %peer,
+                                    error = %e,
+                                    "WebSocket upgrade failed"
+                                );
+                            }
+                        }
                     }
                 });
 
@@ -818,7 +974,7 @@ impl Service<Request<Incoming>> for HttpService {
                 )
             } else {
                 // Serve generic 404 for unknown paths
-                let html = landing::get_generic_404_html(&config, &path);
+                let html = landing::get_generic_404_html(&config, &request_path);
                 Ok(
                     add_cors_headers(Response::builder().header("server", "ngit-grasp"))
                         .status(404)
@@ -859,6 +1015,7 @@ pub async fn run_server(
     lifecycle: Arc<RepositoryLifecycle>,
     rejected_events_index: Arc<RejectedEventsIndex>,
     repo_init_locks: RepoInitLocks,
+    private_access: Option<PrivateAccess>,
 ) -> anyhow::Result<()> {
     let bind_addr: SocketAddr = config.bind_address.parse()?;
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -873,6 +1030,7 @@ pub async fn run_server(
         lifecycle,
         rejected_events_index,
         repo_init_locks,
+        private_access,
     )
     .await
 }
@@ -901,10 +1059,17 @@ pub async fn run_server_on_listener(
     lifecycle: Arc<RepositoryLifecycle>,
     rejected_events_index: Arc<RejectedEventsIndex>,
     repo_init_locks: RepoInitLocks,
+    private_access: Option<PrivateAccess>,
 ) -> anyhow::Result<()> {
     tracing::info!("Starting HTTP server on {}", listener.local_addr()?);
     tracing::info!("Relay name: {}", config.relay_name());
-    tracing::info!("Domain: {}", config.domain);
+    tracing::info!("Public service: {}", config.service_address());
+    if !config.trusted_proxy_cidrs.is_empty() {
+        tracing::info!(
+            trusted_proxy_cidrs = ?config.trusted_proxy_cidrs,
+            "Trusted proxy client IP resolution enabled"
+        );
+    }
 
     loop {
         let (socket, addr) = listener.accept().await?;
@@ -920,6 +1085,7 @@ pub async fn run_server_on_listener(
             lifecycle.clone(),
             rejected_events_index.clone(),
             repo_init_locks.clone(),
+            private_access.clone(),
         );
 
         tokio::spawn(async move {
@@ -928,8 +1094,61 @@ pub async fn run_server_on_listener(
                 .with_upgrades()
                 .await
             {
-                tracing::error!("Failed to handle request from {}: {}", addr, e);
+                if is_peer_scoped_http_error(&e) {
+                    tracing::debug!(
+                        peer = %addr,
+                        error = %e,
+                        "HTTP client connection ended before completion"
+                    );
+                } else {
+                    tracing::error!(
+                        peer = %addr,
+                        error = %e,
+                        "Failed to handle HTTP request"
+                    );
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_client_failures_are_peer_scoped() {
+        for kind in [
+            RelayErrorKind::Protocol,
+            RelayErrorKind::IO,
+            RelayErrorKind::Transport,
+            RelayErrorKind::Timeout,
+            RelayErrorKind::Rejected,
+            RelayErrorKind::LimitExceeded,
+            RelayErrorKind::Other,
+        ] {
+            assert!(
+                is_peer_scoped_relay_error(kind),
+                "unexpected kind: {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_internal_failures_remain_operator_actionable() {
+        for kind in [
+            RelayErrorKind::Database,
+            RelayErrorKind::Gossip,
+            RelayErrorKind::Policy,
+            RelayErrorKind::NotFound,
+            RelayErrorKind::Invalid,
+            RelayErrorKind::State,
+            RelayErrorKind::Unsupported,
+        ] {
+            assert!(
+                !is_peer_scoped_relay_error(kind),
+                "unexpected kind: {kind:?}"
+            );
+        }
     }
 }

@@ -20,6 +20,9 @@ pub use crate::sync::SyncMetrics;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+
 use lazy_static::lazy_static;
 use prometheus::{
     Counter, CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
@@ -29,9 +32,53 @@ use prometheus::{
 use bandwidth::BandwidthTracker;
 use connection::ConnectionTracker;
 
+#[cfg(target_os = "linux")]
+fn cgroup_v2_directory() -> Option<PathBuf> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = membership.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("0"), Some(""), Some(path)) => Some(path.trim_start_matches('/')),
+            _ => None,
+        }
+    })?;
+    Some(PathBuf::from("/sys/fs/cgroup").join(relative))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_cpu_seconds(directory: &std::path::Path) -> Option<f64> {
+    let stat = std::fs::read_to_string(directory.join("cpu.stat")).ok()?;
+    let usage_usec = stat.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next()) {
+            (Some("usage_usec"), Some(value)) => value.parse::<u64>().ok(),
+            _ => None,
+        }
+    })?;
+    Some(usage_usec as f64 / 1_000_000.0)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_memory_bytes(directory: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(directory.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 lazy_static! {
     /// Global Prometheus registry for ngit-grasp metrics
-    pub static ref REGISTRY: Registry = Registry::new();
+    pub static ref REGISTRY: Registry = {
+        let registry = Registry::new();
+        #[cfg(target_os = "linux")]
+        registry
+            .register(Box::new(
+                prometheus::process_collector::ProcessCollector::for_self(),
+            ))
+            .expect("register process metrics");
+        registry
+    };
     static ref BLACKLIST_DELETIONS_TOTAL: CounterVec = {
         let metric = CounterVec::new(
             Opts::new(
@@ -176,6 +223,189 @@ lazy_static! {
             .expect("register manual ejection deleted metric");
         metric
     };
+    static ref PURGATORY_GIT_FETCH_PASSES_TOTAL: Counter = {
+        let metric = Counter::with_opts(Opts::new(
+            "ngit_purgatory_git_fetch_passes_total",
+            "Outbound purgatory git fetch passes (one ls-remote comparison plus fetches per pass)",
+        ))
+        .expect("build purgatory git fetch passes metric");
+        REGISTRY
+            .register(Box::new(metric.clone()))
+            .expect("register purgatory git fetch passes metric");
+        metric
+    };
+    static ref PURGATORY_GIT_FETCH_OIDS_TOTAL: CounterVec = {
+        let metric = CounterVec::new(
+            Opts::new(
+                "ngit_purgatory_git_fetch_oids_total",
+                "Purgatory git fetch OID outcomes by kind \
+                 (advertised_tip, residual_attempted, residual_missing, residual_skipped, fetched)",
+            ),
+            &["kind"],
+        )
+        .expect("build purgatory git fetch oids metric");
+        REGISTRY
+            .register(Box::new(metric.clone()))
+            .expect("register purgatory git fetch oids metric");
+        metric
+    };
+    static ref PURGATORY_GIT_SUBPROCESS_ACTIVE: GaugeVec = {
+        let metric = GaugeVec::new(
+            Opts::new(
+                "ngit_purgatory_git_subprocess_active",
+                "Active outbound purgatory Git subprocesses by operation and hedge role",
+            ),
+            &["operation", "role"],
+        )
+        .expect("register purgatory Git subprocess active gauge");
+        REGISTRY.register(Box::new(metric.clone())).expect("register metric");
+        metric
+    };
+    static ref PURGATORY_GIT_SUBPROCESS_TOTAL: CounterVec = {
+        let metric = CounterVec::new(
+            Opts::new(
+                "ngit_purgatory_git_subprocess_total",
+                "Completed outbound purgatory Git subprocesses by operation, hedge role, and outcome",
+            ),
+            &["operation", "role", "outcome"],
+        )
+        .expect("register purgatory Git subprocess counter");
+        REGISTRY.register(Box::new(metric.clone())).expect("register metric");
+        metric
+    };
+    static ref PURGATORY_GIT_SUBPROCESS_DURATION_SECONDS: HistogramVec = {
+        let metric = HistogramVec::new(
+            HistogramOpts::new(
+                "ngit_purgatory_git_subprocess_duration_seconds",
+                "Outbound purgatory Git subprocess duration by operation and hedge role",
+            ),
+            &["operation", "role"],
+        )
+        .expect("register purgatory Git subprocess duration histogram");
+        REGISTRY.register(Box::new(metric.clone())).expect("register metric");
+        metric
+    };
+    static ref PURGATORY_GIT_SUBPROCESS_OUTPUT_BYTES_TOTAL: CounterVec = {
+        let metric = CounterVec::new(
+            Opts::new(
+                "ngit_purgatory_git_subprocess_output_bytes_total",
+                "Bytes drained from outbound purgatory Git subprocess output by operation, hedge role, and stream",
+            ),
+            &["operation", "role", "stream"],
+        )
+        .expect("register purgatory Git subprocess output counter");
+        REGISTRY.register(Box::new(metric.clone())).expect("register metric");
+        metric
+    };
+    static ref TRANSIENT_REQ_WATCHDOG_TOTAL: CounterVec = {
+        let metric = CounterVec::new(
+            Opts::new(
+                "ngit_sync_transient_req_watchdog_total",
+                "Transient REQ watchdog outcomes by bounded request class",
+            ),
+            &["class", "outcome"],
+        )
+        .expect("build transient REQ watchdog metric");
+        REGISTRY
+            .register(Box::new(metric.clone()))
+            .expect("register transient REQ watchdog metric");
+        metric
+    };
+}
+
+pub fn record_transient_req_watchdog(class: &str, outcome: &str) {
+    TRANSIENT_REQ_WATCHDOG_TOTAL
+        .with_label_values(&[class, outcome])
+        .inc();
+}
+
+/// Record one completed outbound purgatory git fetch pass.
+///
+/// Together with the per-pass summary log line this gives production the
+/// client-side view of purgatory git fetching: how many needed OIDs were
+/// advertised by the remote (batch-fetched), how many residual OIDs were
+/// attempted individually, how many the remote did not have, and how many
+/// unchanged-advertisement misses were skipped, and how many OIDs actually arrived.
+pub fn record_purgatory_git_fetch_pass(
+    advertised_tips: usize,
+    residual_attempted: usize,
+    residual_missing: usize,
+    residual_skipped: usize,
+    fetched: usize,
+) {
+    PURGATORY_GIT_FETCH_PASSES_TOTAL.inc();
+    PURGATORY_GIT_FETCH_OIDS_TOTAL
+        .with_label_values(&["advertised_tip"])
+        .inc_by(advertised_tips as f64);
+    PURGATORY_GIT_FETCH_OIDS_TOTAL
+        .with_label_values(&["residual_attempted"])
+        .inc_by(residual_attempted as f64);
+    PURGATORY_GIT_FETCH_OIDS_TOTAL
+        .with_label_values(&["residual_missing"])
+        .inc_by(residual_missing as f64);
+    PURGATORY_GIT_FETCH_OIDS_TOTAL
+        .with_label_values(&["residual_skipped"])
+        .inc_by(residual_skipped as f64);
+    PURGATORY_GIT_FETCH_OIDS_TOTAL
+        .with_label_values(&["fetched"])
+        .inc_by(fetched as f64);
+}
+
+pub struct PurgatoryGitSubprocessGuard {
+    operation: &'static str,
+    role: &'static str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl PurgatoryGitSubprocessGuard {
+    pub fn finish(&mut self, success: bool) {
+        self.outcome = if success { "success" } else { "failure" };
+    }
+
+    pub fn finish_with_outcome(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for PurgatoryGitSubprocessGuard {
+    fn drop(&mut self) {
+        PURGATORY_GIT_SUBPROCESS_ACTIVE
+            .with_label_values(&[self.operation, self.role])
+            .dec();
+        PURGATORY_GIT_SUBPROCESS_TOTAL
+            .with_label_values(&[self.operation, self.role, self.outcome])
+            .inc();
+        PURGATORY_GIT_SUBPROCESS_DURATION_SECONDS
+            .with_label_values(&[self.operation, self.role])
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
+pub fn start_purgatory_git_subprocess(
+    operation: &'static str,
+    role: &'static str,
+) -> PurgatoryGitSubprocessGuard {
+    PURGATORY_GIT_SUBPROCESS_ACTIVE
+        .with_label_values(&[operation, role])
+        .inc();
+    PurgatoryGitSubprocessGuard {
+        operation,
+        role,
+        started: Instant::now(),
+        outcome: "cancelled",
+    }
+}
+
+pub fn record_purgatory_git_subprocess_output(
+    operation: &str,
+    role: &str,
+    stream: &str,
+    bytes: u64,
+) {
+    PURGATORY_GIT_SUBPROCESS_OUTPUT_BYTES_TOTAL
+        .with_label_values(&[operation, role, stream])
+        .inc_by(bytes as f64);
 }
 
 pub fn record_blacklist_deletion_attempt(phase: &str) {
@@ -596,6 +826,25 @@ impl Metrics {
             uptime
         ));
 
+        // A systemd service's cgroup includes ngit-grasp and the Git processes
+        // it launches, making these the headline measures of total service
+        // cost. ProcessCollector metrics remain useful for separating the
+        // daemon's own usage from its children. Omit these metrics gracefully
+        // outside a readable cgroup v2 hierarchy.
+        #[cfg(target_os = "linux")]
+        if let Some(directory) = cgroup_v2_directory() {
+            if let Some(cpu_seconds) = cgroup_cpu_seconds(&directory) {
+                output.push_str(&format!(
+                    "# HELP ngit_cgroup_cpu_seconds_total Total CPU time used by ngit-grasp and child processes\n# TYPE ngit_cgroup_cpu_seconds_total counter\nngit_cgroup_cpu_seconds_total {cpu_seconds}\n"
+                ));
+            }
+            if let Some(memory_bytes) = cgroup_memory_bytes(&directory) {
+                output.push_str(&format!(
+                    "# HELP ngit_cgroup_memory_current_bytes Current memory used by ngit-grasp and child processes\n# TYPE ngit_cgroup_memory_current_bytes gauge\nngit_cgroup_memory_current_bytes {memory_bytes}\n"
+                ));
+            }
+        }
+
         output
     }
 
@@ -774,7 +1023,7 @@ impl MetricsInner {
         build_info
             .with_label_values(&[
                 env!("CARGO_PKG_VERSION"),
-                option_env!("GIT_HASH").unwrap_or("unknown"),
+                option_env!("GIT_COMMIT").unwrap_or("unknown"),
             ])
             .set(1.0);
 
@@ -932,6 +1181,19 @@ mod tests {
         // render() recounts from disk)
         let output = metrics.render();
         assert!(output.contains("ngit_repositories_total 0"));
+        assert!(output.contains("process_cpu_seconds_total"));
+        assert!(output.contains("process_resident_memory_bytes"));
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(directory) = cgroup_v2_directory() {
+                if cgroup_cpu_seconds(&directory).is_some() {
+                    assert!(output.contains("ngit_cgroup_cpu_seconds_total"));
+                }
+                if cgroup_memory_bytes(&directory).is_some() {
+                    assert!(output.contains("ngit_cgroup_memory_current_bytes"));
+                }
+            }
+        }
 
         // Create some repositories
         let npub1 = git_data_path.join("npub1test");

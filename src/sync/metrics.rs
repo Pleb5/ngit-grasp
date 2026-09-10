@@ -28,10 +28,14 @@ pub struct SyncMetrics {
     relay_status: IntGaugeVec,
     /// Per-relay consecutive failure count
     relay_failures: IntGaugeVec,
+    /// Subscription policy refusals by relay and bounded category.
+    policy_refusals_total: IntCounterVec,
 
     // === Event metrics ===
     /// Total events synced (newly saved events only)
     events_synced_total: IntCounter,
+    /// Historic/live hydration deliveries and terminal processing outcomes.
+    hydration_events_total: IntCounterVec,
 
     // === Summary metrics ===
     /// Total relays discovered and tracked
@@ -40,6 +44,8 @@ pub struct SyncMetrics {
     relays_connected_total: IntGauge,
     /// Relays marked as dead
     relays_dead_total: IntGauge,
+    /// Aggregate cardinality of long-lived sync-manager state by fixed class.
+    retained_state_current: IntGaugeVec,
 
     // === Rejected Events Index Metrics (unified with event_type label) ===
     /// Current number of entries in hot cache (by event_type: announcement, state)
@@ -60,8 +66,6 @@ pub struct SyncMetrics {
     // === Naughty List Metrics ===
     /// Number of relays on naughty list by category
     naughty_relays_total: IntGaugeVec,
-    /// Detailed info about naughty relays (relay, category, reason)
-    naughty_relay_info: IntGaugeVec,
 }
 
 impl SyncMetrics {
@@ -94,7 +98,7 @@ impl SyncMetrics {
         let relay_status = IntGaugeVec::new(
             Opts::new(
                 "ngit_sync_relay_status",
-                "Relay health status (1=healthy, 2=disconnected, 3=degraded, 4=dead, 5=rate_limited)",
+                "Relay health status (1=healthy, 2=disconnected, 3=degraded, 4=dead, 5=rate_limited, 6=policy_limited)",
             ),
             &["relay"],
         )?;
@@ -109,12 +113,30 @@ impl SyncMetrics {
         )?;
         registry.register(Box::new(relay_failures.clone()))?;
 
+        let policy_refusals_total = IntCounterVec::new(
+            Opts::new(
+                "ngit_sync_policy_refusals_total",
+                "Subscription refusals by relay and bounded policy category",
+            ),
+            &["relay", "category"],
+        )?;
+        registry.register(Box::new(policy_refusals_total.clone()))?;
+
         // Event metrics
         let events_synced_total = IntCounter::with_opts(Opts::new(
             "ngit_sync_events_synced_total",
             "Total events synced (newly saved events only)",
         ))?;
         registry.register(Box::new(events_synced_total.clone()))?;
+
+        let hydration_events_total = IntCounterVec::new(
+            Opts::new(
+                "ngit_sync_hydration_events_total",
+                "Hydration events by relay, phase, and bounded delivery or persistence outcome",
+            ),
+            &["relay", "phase", "outcome"],
+        )?;
+        registry.register(Box::new(hydration_events_total.clone()))?;
 
         // Summary metrics
         let relays_tracked_total = IntGauge::with_opts(Opts::new(
@@ -134,6 +156,15 @@ impl SyncMetrics {
             "Number of relays marked as dead",
         ))?;
         registry.register(Box::new(relays_dead_total.clone()))?;
+
+        let retained_state_current = IntGaugeVec::new(
+            Opts::new(
+                "ngit_sync_retained_state_current",
+                "Current retained sync-manager entries by fixed state class",
+            ),
+            &["class"],
+        )?;
+        registry.register(Box::new(retained_state_current.clone()))?;
 
         // Rejected events metrics (unified with event_type label)
         let rejected_hot_cache_current = IntGaugeVec::new(
@@ -209,24 +240,18 @@ impl SyncMetrics {
         )?;
         registry.register(Box::new(naughty_relays_total.clone()))?;
 
-        let naughty_relay_info = IntGaugeVec::new(
-            Opts::new(
-                "ngit_sync_naughty_relay_info",
-                "Detailed info about naughty relays (occurrence count)",
-            ),
-            &["relay", "category", "reason"],
-        )?;
-        registry.register(Box::new(naughty_relay_info.clone()))?;
-
         Ok(Self {
             relay_connected,
             connection_attempts_total,
             relay_status,
             relay_failures,
+            policy_refusals_total,
             events_synced_total,
+            hydration_events_total,
             relays_tracked_total,
             relays_connected_total,
             relays_dead_total,
+            retained_state_current,
             rejected_hot_cache_current,
             rejected_hot_cache_hits_total,
             rejected_hot_cache_misses_total,
@@ -235,7 +260,6 @@ impl SyncMetrics {
             rejected_cold_index_expired_total,
             rejected_invalidated_total,
             naughty_relays_total,
-            naughty_relay_info,
         })
     }
 
@@ -297,6 +321,7 @@ impl SyncMetrics {
     /// - Degraded = 3 (connection problems or unstable after recovery)
     /// - Dead = 4 (24h+ of failures)
     /// - RateLimited = 5 (rate limit cooldown active)
+    /// - PolicyLimited = 6 (relay policy refusal; daily probe pending)
     ///
     /// # Arguments
     ///
@@ -309,6 +334,7 @@ impl SyncMetrics {
             HealthState::Degraded => 3,
             HealthState::Dead => 4,
             HealthState::RateLimited => 5,
+            HealthState::PolicyLimited => 6,
         };
         self.relay_status
             .with_label_values(&[relay])
@@ -357,6 +383,12 @@ impl SyncMetrics {
             .set(count as i64);
     }
 
+    pub fn record_policy_refusal(&self, relay: &str, category: &str) {
+        self.policy_refusals_total
+            .with_label_values(&[relay, category])
+            .inc();
+    }
+
     /// Update dead relay count.
     pub fn update_dead_count(&self, count: i64) {
         self.relays_dead_total.set(count);
@@ -382,6 +414,18 @@ impl SyncMetrics {
         self.events_synced_total.inc();
     }
 
+    /// Record hydration work using a fixed outcome vocabulary supplied by the
+    /// sync manager. `count` allows exact-ID attempts to account for a batch
+    /// without performing one Prometheus update per absent response.
+    pub fn record_hydration_events(&self, relay: &str, phase: &str, outcome: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.hydration_events_total
+            .with_label_values(&[relay, phase, outcome])
+            .inc_by(count as u64);
+    }
+
     // === Summary Recording Methods ===
 
     /// Set the total tracked relay count.
@@ -392,6 +436,14 @@ impl SyncMetrics {
     /// Increment tracked relay count by one.
     pub fn inc_tracked_count(&self) {
         self.relays_tracked_total.inc();
+    }
+
+    /// Remove current-state metric series for a relay that is no longer tracked.
+    pub fn forget_relay(&self, relay: &str) {
+        let _ = self.relay_connected.remove_label_values(&[relay]);
+        let _ = self.relay_status.remove_label_values(&[relay]);
+        let _ = self.relay_failures.remove_label_values(&[relay]);
+        self.relays_tracked_total.dec();
     }
 
     /// Get current tracked relay count.
@@ -407,6 +459,14 @@ impl SyncMetrics {
     /// Get current dead relay count.
     pub fn get_dead_count(&self) -> i64 {
         self.relays_dead_total.get()
+    }
+
+    /// Record one aggregate long-lived state cardinality. Callers must use the
+    /// fixed class vocabulary documented by the sync manager.
+    pub fn set_retained_state(&self, class: &str, count: usize) {
+        self.retained_state_current
+            .with_label_values(&[class])
+            .set(count as i64);
     }
 
     // === Rejected Events Recording Methods (unified with event_type parameter) ===
@@ -507,28 +567,20 @@ impl SyncMetrics {
     pub fn update_naughty_list(&self, entries: Vec<(String, super::naughty_list::NaughtyEntry)>) {
         use super::naughty_list::NaughtyCategory;
 
-        // Reset all naughty list metrics
+        // Reset the bounded aggregate before rebuilding its three categories.
         self.naughty_relays_total.reset();
-        self.naughty_relay_info.reset();
 
         // Count by category
         let mut dns_count = 0;
         let mut tls_count = 0;
         let mut protocol_count = 0;
 
-        // Update metrics for each naughty relay
-        for (url, entry) in entries {
-            // Update category counts
+        for (_, entry) in entries {
             match entry.category {
                 NaughtyCategory::DnsLookupFailed => dns_count += 1,
                 NaughtyCategory::TlsCertificateInvalid => tls_count += 1,
                 NaughtyCategory::ProtocolError => protocol_count += 1,
             }
-
-            // Update detailed info (occurrence count)
-            self.naughty_relay_info
-                .with_label_values(&[url.as_str(), entry.category.as_str(), entry.reason.as_str()])
-                .set(entry.occurrence_count as i64);
         }
 
         // Set category totals
@@ -547,6 +599,8 @@ impl SyncMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prometheus::{Encoder, TextEncoder};
+    use std::time::Instant;
 
     fn create_test_registry() -> Registry {
         Registry::new()
@@ -613,6 +667,25 @@ mod tests {
         metrics.record_synced_event();
         metrics.record_synced_event();
         metrics.record_synced_event();
+
+        metrics.record_hydration_events("wss://relay.example", "recovery", "requested", 3);
+        metrics.record_hydration_events("wss://relay.example", "recovery", "saved", 2);
+        metrics.record_hydration_events("wss://relay.example", "recovery", "not_delivered", 1);
+
+        let hydration = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "ngit_sync_hydration_events_total")
+            .expect("hydration outcome metric must be exported");
+        assert_eq!(hydration.get_metric().len(), 3);
+        assert_eq!(
+            hydration
+                .get_metric()
+                .iter()
+                .map(|metric| metric.get_counter().value() as u64)
+                .sum::<u64>(),
+            6
+        );
     }
 
     #[test]
@@ -626,6 +699,14 @@ mod tests {
 
         metrics.inc_tracked_count();
         assert_eq!(metrics.get_tracked_count(), 6);
+
+        metrics.record_connection_status(
+            "wss://obsolete.example",
+            crate::sync::ConnectionStatus::Connected,
+        );
+        metrics.record_health_state("wss://obsolete.example", HealthState::Healthy);
+        metrics.forget_relay("wss://obsolete.example");
+        assert_eq!(metrics.get_tracked_count(), 5);
 
         // Test connected count
         metrics.update_connected_count(3);
@@ -643,6 +724,30 @@ mod tests {
         // Second registration should fail (metrics already registered)
         let metrics2 = SyncMetrics::register(&registry);
         assert!(metrics2.is_err());
+    }
+
+    #[test]
+    fn retained_state_metric_uses_fixed_aggregate_classes() {
+        let registry = create_test_registry();
+        let metrics = SyncMetrics::register(&registry).unwrap();
+
+        metrics.set_retained_state("pending_batches", 12);
+        metrics.set_retained_state("queued_connection_attempts", 3);
+
+        let family = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "ngit_sync_retained_state_current")
+            .expect("retained-state metric must be exported");
+        assert_eq!(family.get_metric().len(), 2);
+        assert_eq!(
+            family
+                .get_metric()
+                .iter()
+                .map(|metric| metric.get_gauge().value() as i64)
+                .sum::<i64>(),
+            15
+        );
     }
 
     #[test]
@@ -677,5 +782,62 @@ mod tests {
 
         // Test state invalidation metrics
         metrics.record_rejected_invalidation("state", 1);
+    }
+
+    #[test]
+    fn test_naughty_list_metrics_have_fixed_peer_independent_cardinality() {
+        use super::super::naughty_list::{NaughtyCategory, NaughtyEntry};
+
+        let registry = create_test_registry();
+        let metrics = SyncMetrics::register(&registry).unwrap();
+        let categories = [
+            NaughtyCategory::DnsLookupFailed,
+            NaughtyCategory::TlsCertificateInvalid,
+            NaughtyCategory::ProtocolError,
+        ];
+
+        for batch in 0..4 {
+            let entries = (0..300)
+                .map(|index| {
+                    (
+                        format!("wss://peer-{batch}-{index}.attacker.example"),
+                        NaughtyEntry {
+                            category: categories[index % categories.len()],
+                            reason: format!("peer-controlled-reason-{batch}-{index}"),
+                            first_seen: Instant::now(),
+                            last_seen: Instant::now(),
+                            occurrence_count: index as u32 + 1,
+                        },
+                    )
+                })
+                .collect();
+
+            metrics.update_naughty_list(entries);
+
+            let families = registry.gather();
+            assert!(families
+                .iter()
+                .all(|family| family.name() != "ngit_sync_naughty_relay_info"));
+            let aggregate = families
+                .iter()
+                .find(|family| family.name() == "ngit_sync_naughty_relays_total")
+                .expect("missing aggregate naughty-list metric");
+            assert_eq!(aggregate.get_metric().len(), 3);
+            assert!(aggregate.get_metric().iter().all(|metric| {
+                metric.get_label().len() == 1
+                    && metric.get_label()[0].name() == "category"
+                    && matches!(
+                        metric.get_label()[0].value(),
+                        "dns_lookup_failed" | "tls_certificate_invalid" | "protocol_error"
+                    )
+                    && metric.get_gauge().value() == 100.0
+            }));
+
+            let mut encoded = Vec::new();
+            TextEncoder::new().encode(&families, &mut encoded).unwrap();
+            let encoded = String::from_utf8(encoded).unwrap();
+            assert!(!encoded.contains("attacker.example"));
+            assert!(!encoded.contains("peer-controlled-reason"));
+        }
     }
 }

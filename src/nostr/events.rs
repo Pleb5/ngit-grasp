@@ -7,7 +7,45 @@
 /// - NIP-34: https://nips.nostr.com/34
 /// - GRASP-01: https://gitworkshop.dev/danconwaydev.com/grasp/01.md
 use anyhow::{anyhow, Result};
-use nostr_sdk::prelude::{Event, Kind, ToBech32};
+use nostr_sdk::prelude::{Event, Kind, PublicKey, ToBech32};
+
+/// Whether a NIP-34 indexed role record is syntactically valid and active.
+///
+/// Values after the pubkey alternate between numeric start and end
+/// boundaries. `defer` is valid only as the final end boundary and is never
+/// active. Malformed history must not grant repository authority.
+fn role_entry_is_currently_active(slice: &[String]) -> bool {
+    if slice.len() < 2 {
+        return false;
+    }
+
+    let boundaries = &slice[2..];
+    for (index, value) in boundaries.iter().enumerate() {
+        if value == "defer" {
+            let is_final_end = index % 2 == 1 && index + 1 == boundaries.len();
+            if !is_final_end {
+                return false;
+            }
+        } else if value.parse::<u64>().is_err() {
+            return false;
+        }
+    }
+
+    boundaries.is_empty() || boundaries.len() % 2 == 1
+}
+
+/// Present-tense authorization facts derived from NIP-34 indexed roles.
+///
+/// Role history is consumed while parsing the announcement, but is not kept:
+/// relay authorization only needs the current maintainer set, current lead
+/// targets, and whether the announcement author currently claims a maintainer
+/// role.
+#[derive(Debug, Clone)]
+struct CurrentMaintainerRoles {
+    active_maintainers: Vec<String>,
+    active_leads: Vec<String>,
+    announcement_author_is_active_maintainer: bool,
+}
 
 // NOTE: Using rust-nostr Kind variants instead of hardcoded constants:
 // - KIND_REPOSITORY_ANNOUNCEMENT -> Kind::GitRepoAnnouncement (30617)
@@ -26,7 +64,27 @@ pub struct RepositoryAnnouncement {
     pub clone_urls: Vec<String>,
     pub relays: Vec<String>,
     pub web_urls: Vec<String>,
+    /// Pubkeys from the deprecated `maintainers` tag. Empty when the
+    /// announcement uses `M`/`m`/`o` role tags, which take precedence per
+    /// NIP-34.
     pub maintainers: Vec<String>,
+    /// Compatibility projection of currently active indexed `M`/`m` roles.
+    ///
+    /// Internal authorization uses the single parsed `CurrentMaintainerRoles`
+    /// snapshot. This field preserves the v3.0 public API and should not be
+    /// interpreted as role history.
+    #[doc(hidden)]
+    pub role_maintainers: Option<Vec<String>>,
+    /// Present-tense authorization facts derived from NIP-34 `M`/`m`/`o`
+    /// role tags; `None` when the announcement contains no indexed roles.
+    /// Moderator (`o`) entries never contribute maintainer authority.
+    ///
+    /// Both `M` and `m` grant maintainer authority, so they collapse into one
+    /// maintainer set. Active `M` entries additionally drive lead resolution.
+    /// Entries whose role history is malformed or ended are excluded entirely
+    /// after parsing: historic listing never grants authority for a past
+    /// period.
+    current_roles: Option<CurrentMaintainerRoles>,
 }
 
 impl RepositoryAnnouncement {
@@ -107,19 +165,89 @@ impl RepositoryAnnouncement {
             })
             .collect();
 
-        // Extract maintainers from "maintainers" tag per NIP-34
+        // Extract maintainer pubkeys from NIP-34 `M`/`m`/`o` role tags
+        // Format: ["M"|"m"|"o", "<pubkey-hex>", "<start>", "<end>", ...]
+        // A role tag lists a pubkey followed by optional alternating start/end
+        // history timestamps; it is currently active when it has no history
+        // or its final valid boundary is a start. `defer` is accepted only as
+        // the final end boundary. Ended and malformed entries are ignored for
+        // authority. A pubkey may appear in multiple role tags: one tag of
+        // each letter records transitions between roles, and out-of-spec
+        // duplicates under the same letter are tolerated. The histories are
+        // consolidated - the pubkey is a maintainer while any of its valid
+        // `M`/`m` entries is active.
+        //
+        // The moderator role (`o`) grants no maintainership: moderators are
+        // only empowered to have status events (kinds 1630-1633) treated as
+        // authoritative, and this relay does not reject status events from
+        // non-maintainers, so the role needs no handling of its own.
+        // Moderators never publish authoritative repository state, and `o`
+        // listings do not create maintainer invitations. An `o` tag still
+        // counts as a role tag: its presence suppresses the deprecated
+        // `maintainers` fallback, and a self-`o` entry is a self-role, so
+        // the author is not implicitly a maintainer.
+        let mut role_tags_present = false;
+        let mut author_has_role_entry = false;
+        let mut active_maintainers: Vec<String> = Vec::new();
+        let mut active_leads: Vec<String> = Vec::new();
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            let Some(kind) = slice.first() else { continue };
+            if kind != "M" && kind != "m" && kind != "o" {
+                continue;
+            }
+            role_tags_present = true;
+            let Some(pubkey) = slice.get(1).filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            let parsed_pubkey = PublicKey::from_hex(pubkey).ok();
+            if parsed_pubkey.as_ref() == Some(&event.pubkey) {
+                author_has_role_entry = true;
+            }
+            if kind == "o" {
+                continue;
+            }
+            if role_entry_is_currently_active(slice) {
+                let Some(parsed_pubkey) = parsed_pubkey else {
+                    continue;
+                };
+                let pubkey = parsed_pubkey.to_hex();
+                if !active_maintainers.contains(&pubkey) {
+                    active_maintainers.push(pubkey.clone());
+                }
+                if kind == "M" && !active_leads.contains(&pubkey) {
+                    active_leads.push(pubkey);
+                }
+            }
+        }
+        let current_roles = role_tags_present.then(|| CurrentMaintainerRoles {
+            announcement_author_is_active_maintainer: !author_has_role_entry
+                || active_maintainers.contains(&event.pubkey.to_hex()),
+            active_maintainers,
+            active_leads,
+        });
+        let role_maintainers = current_roles
+            .as_ref()
+            .map(|roles| roles.active_maintainers.clone());
+
+        // Extract maintainers from the deprecated "maintainers" tag per NIP-34
         // Format: ["maintainers", "<pubkey1-hex>", "<pubkey2-hex>", ...]
-        let maintainers = event
-            .tags
-            .iter()
-            .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("maintainers"))
-            .map(|tag| {
-                tag.as_slice()[1..] // Skip the "maintainers" tag name
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Ignored entirely when role tags (`M`/`m`/`o`) are present.
+        let maintainers = if role_tags_present {
+            Vec::new()
+        } else {
+            event
+                .tags
+                .iter()
+                .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("maintainers"))
+                .map(|tag| {
+                    tag.as_slice()[1..] // Skip the "maintainers" tag name
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         Ok(RepositoryAnnouncement {
             event,
@@ -130,7 +258,74 @@ impl RepositoryAnnouncement {
             relays,
             web_urls,
             maintainers,
+            role_maintainers,
+            current_roles,
         })
+    }
+
+    /// Pubkeys this announcement currently lists as maintainers, excluding
+    /// the author (who implicitly asserts maintainership of their own
+    /// announcement).
+    ///
+    /// This is the invitation set for membership computation: listed pubkeys'
+    /// announcements must be fetched so their acceptance is noticed, but a
+    /// listing alone makes none of their events authoritative.
+    pub fn listed_maintainers(&self) -> Vec<String> {
+        let author = self.event.pubkey.to_hex();
+        let source = match &self.current_roles {
+            Some(roles) => &roles.active_maintainers,
+            None => &self.maintainers,
+        };
+        let mut listed: Vec<String> = Vec::new();
+        for pubkey in source {
+            if *pubkey != author && !listed.contains(pubkey) {
+                listed.push(pubkey.clone());
+            }
+        }
+        listed
+    }
+
+    /// Distinct targets of syntactically valid, currently-active `M` records.
+    ///
+    /// An active `M` is both a maintainer edge and an explicit lead pointer.
+    /// Duplicate records for one target are consolidated; distinct targets
+    /// remain visible so authority resolution can fail closed on ambiguity.
+    pub fn active_leads(&self) -> &[String] {
+        self.current_roles
+            .as_ref()
+            .map_or(&[], |roles| roles.active_leads.as_slice())
+    }
+
+    /// Whether this announcement asserts an active maintainer role for its
+    /// own author.
+    ///
+    /// With role tags the author is active via an active `M`/`m` self-entry,
+    /// or implicitly: per NIP-34 an author who appears in no role tag is a
+    /// maintainer for the repository's entire history. A self-entry with no
+    /// active valid `M`/`m` role - ended, deferred, malformed, or
+    /// moderator-only (`o`) - means the author is not a maintainer. That
+    /// present-tense result takes precedence over assignments in other
+    /// announcements. In the deprecated format the author always asserts
+    /// maintainership; a `u` (subordinate fork) tag has no effect.
+    pub fn announcement_author_is_active_maintainer(&self) -> bool {
+        self.current_roles
+            .as_ref()
+            .is_none_or(|roles| roles.announcement_author_is_active_maintainer)
+    }
+
+    /// Compatibility alias for v3.0 callers.
+    #[deprecated(since = "3.0.1", note = "use announcement_author_is_active_maintainer")]
+    pub fn author_role_active(&self) -> bool {
+        self.announcement_author_is_active_maintainer()
+    }
+
+    /// Compatibility alias for v3.0 callers.
+    #[deprecated(
+        since = "3.0.1",
+        note = "test announcement_author_is_active_maintainer directly"
+    )]
+    pub fn author_has_left(&self) -> bool {
+        self.current_roles.is_some() && !self.announcement_author_is_active_maintainer()
     }
 
     /// Check if this announcement lists the given domain in clone URLs
@@ -150,7 +345,7 @@ impl RepositoryAnnouncement {
     pub fn has_relay(&self, relay: &str) -> bool {
         self.relays
             .iter()
-            .any(|r| crate::outbound::url_matches_service_domain(r, relay))
+            .any(|r| crate::outbound::relay_url_matches_service(r, relay))
     }
 
     /// Check if this announcement lists the service (both clone and relay)
@@ -427,7 +622,7 @@ pub fn validate_announcement(
     let blacklist_config = config.blacklist_config();
 
     let npub = announcement.owner_npub();
-    let lists_service = announcement.lists_service(&config.domain);
+    let lists_service = announcement.lists_service(&config.service_address());
 
     // Check blacklist FIRST - it overrides everything
     if let Some(reason) = blacklist_config.check(&npub, &announcement.identifier) {
@@ -629,6 +824,40 @@ mod tests {
     }
 
     #[test]
+    fn path_mounted_service_requires_path_in_clone_and_relay_urls() {
+        use crate::config::Config;
+        use crate::nostr::policy::AnnouncementResult;
+
+        let keys = create_test_keys();
+        let config = Config {
+            domain: "gitnostr.com".to_string(),
+            base_path: "/grasp".to_string(),
+            ..Config::for_testing()
+        };
+        let matching = create_announcement_event(
+            &keys,
+            "test-repo",
+            vec!["https://gitnostr.com/grasp/alice/test-repo.git"],
+            vec!["wss://gitnostr.com/grasp"],
+        );
+        let root_only = create_announcement_event(
+            &keys,
+            "test-repo",
+            vec!["https://gitnostr.com/alice/test-repo.git"],
+            vec!["wss://gitnostr.com"],
+        );
+
+        assert!(matches!(
+            validate_announcement(&matching, &config),
+            AnnouncementResult::Accept
+        ));
+        assert!(matches!(
+            validate_announcement(&root_only, &config),
+            AnnouncementResult::Reject(_)
+        ));
+    }
+
+    #[test]
     fn test_validate_announcement_missing_clone() {
         use crate::config::Config;
         use crate::nostr::policy::AnnouncementResult;
@@ -754,6 +983,333 @@ mod tests {
             announcement.maintainers[0],
             maintainer_keys.public_key().to_hex()
         );
+    }
+
+    fn role_announcement(keys: &Keys, tags: Vec<(&str, Vec<String>)>) -> RepositoryAnnouncement {
+        use nostr_sdk::prelude::Tag;
+
+        let mut event_tags = vec![Tag::custom("d", vec!["test-repo".to_string()])];
+        for (name, values) in tags {
+            event_tags.push(Tag::custom(name, values));
+        }
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "Test repository")
+            .tags(event_tags)
+            .finalize(keys)
+            .unwrap();
+        RepositoryAnnouncement::from_event(event).unwrap()
+    }
+
+    #[test]
+    fn test_role_tag_activeness_requires_valid_history() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let other = create_test_keys().public_key().to_hex();
+
+        // (history values after the pubkey, expected active)
+        let cases: Vec<(Vec<&str>, bool)> = vec![
+            (vec![], true),
+            (vec!["100"], true),
+            (vec!["100", "200"], false),
+            (vec!["100", "200", "300"], true),
+            (vec!["100", "200", "300", "400"], false),
+            (vec!["100", "defer"], false),
+            (vec!["not-a-timestamp"], false),
+            (vec!["defer"], false),
+            (vec!["100", "defer", "300"], false),
+        ];
+
+        for (history, expected_active) in cases {
+            let mut values = vec![other.clone()];
+            values.extend(history.iter().map(|s| s.to_string()));
+            let announcement =
+                role_announcement(&keys, vec![("M", vec![author.clone()]), ("m", values)]);
+            assert_eq!(
+                announcement.listed_maintainers().contains(&other),
+                expected_active,
+                "history {history:?} expected active={expected_active}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_active_leads_include_only_valid_distinct_targets() {
+        let keys = create_test_keys();
+        let first = create_test_keys().public_key().to_hex();
+        let second = create_test_keys().public_key().to_hex();
+        let ended = create_test_keys().public_key().to_hex();
+        let malformed = create_test_keys().public_key().to_hex();
+
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("M", vec![first.clone()]),
+                ("M", vec![first.clone(), "100".to_string()]),
+                ("M", vec![second.clone()]),
+                ("M", vec![ended, "100".to_string(), "200".to_string()]),
+                ("M", vec![malformed, "not-a-timestamp".to_string()]),
+            ],
+        );
+
+        assert_eq!(announcement.active_leads(), vec![first, second]);
+    }
+
+    #[test]
+    fn test_lead_and_co_maintainer_roles_are_equivalent() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let listed_as_lead = create_test_keys().public_key().to_hex();
+        let listed_as_co = create_test_keys().public_key().to_hex();
+
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("M", vec![author.clone()]),
+                ("M", vec![listed_as_lead.clone()]),
+                ("m", vec![listed_as_co.clone()]),
+            ],
+        );
+
+        let listed = announcement.listed_maintainers();
+        assert!(listed.contains(&listed_as_lead));
+        assert!(listed.contains(&listed_as_co));
+        assert!(
+            !listed.contains(&author),
+            "author is excluded from the listed set"
+        );
+        assert!(announcement.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_maintainers_tag_ignored_when_role_tags_present() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let legacy_listed = create_test_keys().public_key().to_hex();
+
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("M", vec![author]),
+                ("maintainers", vec![legacy_listed.clone()]),
+            ],
+        );
+
+        assert!(announcement.maintainers.is_empty());
+        assert!(!announcement.listed_maintainers().contains(&legacy_listed));
+    }
+
+    #[test]
+    fn test_author_leave_via_ended_self_role() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let lead = create_test_keys().public_key().to_hex();
+
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("M", vec![lead.clone()]),
+                ("m", vec![author, "0".to_string(), "1700000000".to_string()]),
+            ],
+        );
+
+        assert!(!announcement.announcement_author_is_active_maintainer());
+        assert!(announcement.listed_maintainers().contains(&lead));
+    }
+
+    #[test]
+    fn test_malformed_self_role_is_inactive() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+
+        let announcement = role_announcement(
+            &keys,
+            vec![("m", vec![author, "not-a-timestamp".to_string()])],
+        );
+
+        assert!(!announcement.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_u_tag_has_no_effect_on_maintainership() {
+        let keys = create_test_keys();
+        let upstream = create_test_keys().public_key().to_hex();
+
+        // Deprecated format: the author implicitly asserts maintainership,
+        // with or without a `u` (subordinate fork) tag.
+        let plain = role_announcement(&keys, vec![("maintainers", vec![upstream.clone()])]);
+        assert!(plain.announcement_author_is_active_maintainer());
+
+        let fork = role_announcement(
+            &keys,
+            vec![
+                ("maintainers", vec![upstream.clone()]),
+                ("u", vec![format!("30617:{upstream}:test-repo")]),
+            ],
+        );
+        assert!(fork.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_author_without_self_role_entry_is_implicitly_active() {
+        let keys = create_test_keys();
+        let other = create_test_keys().public_key().to_hex();
+
+        // Role tags that do not name the author: the author is implicitly a
+        // maintainer for the repository's entire history.
+        let announcement = role_announcement(&keys, vec![("m", vec![other])]);
+        assert!(announcement.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_role_transition_across_letters_is_active_while_either_entry_active() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let demoted = create_test_keys().public_key().to_hex();
+        let gone = create_test_keys().public_key().to_hex();
+
+        // One `M` and one `m` tag for the same pubkey record a transition
+        // between the roles: the pubkey is a maintainer while either entry
+        // is active, and no longer one when both have ended.
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("M", vec![author.clone()]),
+                (
+                    "M",
+                    vec![demoted.clone(), "0".to_string(), "100".to_string()],
+                ),
+                ("m", vec![demoted.clone(), "100".to_string()]),
+                ("M", vec![gone.clone(), "0".to_string(), "100".to_string()]),
+                (
+                    "m",
+                    vec![gone.clone(), "100".to_string(), "200".to_string()],
+                ),
+            ],
+        );
+
+        let listed = announcement.listed_maintainers();
+        assert!(listed.contains(&demoted));
+        assert!(!listed.contains(&gone));
+    }
+
+    #[test]
+    fn test_moderator_tag_suppresses_maintainers_and_grants_no_maintainership() {
+        let keys = create_test_keys();
+        let moderator = create_test_keys().public_key().to_hex();
+        let legacy_listed = create_test_keys().public_key().to_hex();
+
+        // An `o` tag is a role tag: the deprecated `maintainers` fallback is
+        // ignored, and the moderator is neither listed as a maintainer nor
+        // invited. The author, whom no role tag names, remains implicitly a
+        // maintainer.
+        let announcement = role_announcement(
+            &keys,
+            vec![
+                ("o", vec![moderator.clone()]),
+                ("maintainers", vec![legacy_listed.clone()]),
+            ],
+        );
+
+        assert!(announcement.maintainers.is_empty());
+        assert!(announcement.listed_maintainers().is_empty());
+        assert!(!announcement.listed_maintainers().contains(&moderator));
+        assert!(announcement.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_moderator_only_self_role_is_not_maintainership() {
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let lead = create_test_keys().public_key().to_hex();
+
+        // A self-`o` entry is a self-role: the author is a moderator, not a
+        // maintainer, so the implicit-maintainer rule does not apply.
+        let announcement = role_announcement(&keys, vec![("M", vec![lead]), ("o", vec![author])]);
+
+        assert!(!announcement.announcement_author_is_active_maintainer());
+    }
+
+    #[test]
+    fn test_duplicate_moderator_tags_are_consolidated() {
+        use nostr_sdk::prelude::Tag;
+
+        let keys = create_test_keys();
+        let moderator = create_test_keys().public_key().to_hex();
+
+        // Out-of-spec duplicate `o` tags do not reject the announcement, and
+        // moderator entries still grant no maintainership.
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "Test repository")
+            .tags(vec![
+                Tag::custom("d", vec!["test-repo".to_string()]),
+                Tag::custom(
+                    "o",
+                    vec![moderator.clone(), "0".to_string(), "100".to_string()],
+                ),
+                Tag::custom("o", vec![moderator.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let announcement = RepositoryAnnouncement::from_event(event).unwrap();
+        assert!(!announcement.listed_maintainers().contains(&moderator));
+    }
+
+    #[test]
+    fn test_duplicate_same_letter_role_tags_are_consolidated() {
+        use nostr_sdk::prelude::Tag;
+
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+        let returned = create_test_keys().public_key().to_hex();
+        let gone = create_test_keys().public_key().to_hex();
+
+        // Out-of-spec duplicate tags under the same letter are consolidated
+        // instead of rejecting the announcement: a pubkey is a maintainer
+        // while any of its entries is active.
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "Test repository")
+            .tags(vec![
+                Tag::custom("d", vec!["test-repo".to_string()]),
+                Tag::custom("M", vec![author]),
+                Tag::custom(
+                    "m",
+                    vec![returned.clone(), "0".to_string(), "100".to_string()],
+                ),
+                Tag::custom("m", vec![returned.clone(), "200".to_string()]),
+                Tag::custom("m", vec![gone.clone(), "0".to_string(), "100".to_string()]),
+                Tag::custom(
+                    "m",
+                    vec![gone.clone(), "200".to_string(), "300".to_string()],
+                ),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let announcement = RepositoryAnnouncement::from_event(event).unwrap();
+        let listed = announcement.listed_maintainers();
+        assert!(listed.contains(&returned));
+        assert!(!listed.contains(&gone));
+    }
+
+    #[test]
+    fn test_author_duplicate_entries_consolidate_to_active() {
+        use nostr_sdk::prelude::Tag;
+
+        let keys = create_test_keys();
+        let author = keys.public_key().to_hex();
+
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "Test repository")
+            .tags(vec![
+                Tag::custom("d", vec!["test-repo".to_string()]),
+                Tag::custom(
+                    "m",
+                    vec![author.clone(), "0".to_string(), "100".to_string()],
+                ),
+                Tag::custom("m", vec![author]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let announcement = RepositoryAnnouncement::from_event(event).unwrap();
+        assert!(announcement.announcement_author_is_active_maintainer());
     }
 
     #[test]

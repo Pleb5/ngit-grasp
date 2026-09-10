@@ -1,13 +1,11 @@
 use std::collections::{BTreeSet, HashSet};
 
-use nostr_sdk::prelude::{
-    Alphabet, Event, EventId, Filter, Kind, PublicKey, SingleLetterTag, Timestamp,
-};
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, SingleLetterTag, Timestamp};
 
 use super::policy::{identifier_from_event, repository_identifiers_from_event, DeletionPolicy};
 use crate::git;
 use crate::git::authorization::{
-    collect_authorized_maintainers, fetch_repository_data_excluding_purgatory,
+    collect_state_maintainers_by_coordinate, fetch_repository_data_excluding_purgatory,
 };
 use crate::git::process;
 use crate::nostr::events::RepositoryState;
@@ -191,10 +189,7 @@ impl DeletionPolicy {
     ) -> Option<Event> {
         let mut filter = Filter::new().kind(kind).author(*author);
         if kind.is_addressable() {
-            filter = filter.custom_tag(
-                SingleLetterTag::lowercase(Alphabet::D),
-                identifier.to_string(),
-            );
+            filter = filter.custom_tag(SingleLetterTag::LOWERCASE_D, identifier.to_string());
         }
         if let Some(cutoff) = until {
             filter = filter.until(cutoff);
@@ -291,7 +286,7 @@ impl DeletionPolicy {
             }
         };
 
-        if crate::git::authorization::pubkey_authorised_for_repo_owners(
+        if crate::git::authorization::repository_coordinates_authorized_by(
             &candidate.pubkey,
             &repo_data,
         )
@@ -445,7 +440,7 @@ impl DeletionPolicy {
             return;
         }
 
-        let by_owner = collect_authorized_maintainers(&repo_data.announcements);
+        let by_owner = collect_state_maintainers_by_coordinate(&repo_data.announcements);
 
         for announcement in &repo_data.announcements {
             let owner_hex = announcement.event.pubkey.to_hex();

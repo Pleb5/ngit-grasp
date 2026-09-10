@@ -1,4 +1,15 @@
-on: push
+# Docs-only pushes are skipped: a push runs only when at least one changed
+# file falls outside the ignore list, so mixed code+docs pushes still run.
+# Tag pushes always run regardless of path filters, and pull_request stays
+# unfiltered because ngit-ci does not evaluate PR path filters yet (filtered
+# PR triggers would run unconditionally anyway).
+on:
+  push:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "work/**"
+  pull_request:
 
 name: Rust CI
 
@@ -11,6 +22,26 @@ jobs:
       - uses: cachix/install-nix-action@v31
         with:
           nix_path: nixpkgs=channel:nixos-unstable
+      - name: Restore Nix store cache
+        continue-on-error: true
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          # cache-nix-action requires a token even with purge disabled;
+          # github.token is empty under ngit-ci, so any non-empty value works.
+          token: unused
+      - name: Restore Rust build cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', 'flake.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-
       # The suite must be hermetic with respect to ambient git configuration,
       # so CI always runs it under a deliberately hostile global config: a
       # failing pre-commit hook delivered via both core.hooksPath and

@@ -108,6 +108,27 @@ Explanation documentation helps you **understand concepts** and design decisions
 
 ---
 
+### [GRASP-03 Proactive Sync Plus](grasp-03-proactive-sync-plus.md)
+**NIP-65 inbox/outbox discovery for accepted repository conversations**
+
+**Read when:** You want to understand how accepted conversations are recovered from participant mailboxes
+
+---
+
+### [Sync Scaling Constraints and Budgets](sync-scaling-constraints.md)
+**Relay-imposed limits and how sync spends them at scale**
+
+**Topics:**
+- Verified relay limits (strfry, live NIP-11, our embedded relay)
+- Per-connection budget ledger (live vs historic vs fallback)
+- Byte-budgeted filter chunking and REQ packing
+- Bounded negentropy concurrency
+- Multi-connection escalation and serving-side obligations
+
+**Read when:** You're changing filter construction, subscription management, or sync concurrency, and need the constraint justification
+
+---
+
 ### [GRASP-02 Purgatory Git Data Fetching](grasp-02-proactive-sync-purgatory-git-data.md)
 **Proactive git data fetching from remote servers**
 
@@ -151,6 +172,21 @@ Explanation documentation helps you **understand concepts** and design decisions
 
 ---
 
+### [Administration, Private Analytics, and Runtime Configuration Vision](administration-vision.md)
+**Nostr-authenticated management API, embedded UI, and layered configuration**
+
+**Topics:**
+- NIP-98 authentication and NIP-86-compatible methods
+- Scoped private analytics and future quota accounting
+- Embedded static administration application
+- Provenance-aware configuration and database overrides
+- Incremental live reconfiguration
+
+**Read when:** You are designing administration APIs, operator tooling,
+runtime settings, or quota features
+
+---
+
 ### [Defensive Measures & Rate Limiting](defensive-measures.md)
 **Protection against abuse, spam, and denial-of-service attacks**
 
@@ -180,6 +216,20 @@ Explanation documentation helps you **understand concepts** and design decisions
 
 ---
 
+### [GRASP-08 Private Service Authentication](grasp-08-private-service.md)
+**Service-wide NIP-42/NIP-98 authentication for private repositories**
+
+**Topics:**
+- Fail-closed private mode and indistinguishable 401 responses
+- The GRASP-08 repository-scoped NIP-98 profile vs generic NIP-98
+- NIP-42 authentication outside the embedded relay
+- Service-wide membership and dynamic accepted-relay-owner admission
+- Trust model and follow-up scope
+
+**Read when:** You want to understand how a private GRASP instance authenticates clients and peers
+
+---
+
 ### [Repository Lifecycle](repository-lifecycle.md)
 **Handling repository removal, holding, archive, recovery, and purgatory**
 
@@ -194,6 +244,20 @@ Explanation documentation helps you **understand concepts** and design decisions
 
 ---
 
+### [Identifier-family Git Object Storage](git-family-object-storage.md)
+**Deduplicating Git objects across related owner and contributor views**
+
+**Topics:**
+- Identifier-scoped object families and thin repository views
+- Anonymous receive-pack negotiation through Git alternates
+- Local-first storage with an opt-in S3 backend and bounded cache
+- No-GC rollback preservation
+- Crash-safe launch-time migration from legacy bare repositories
+
+**Read when:** You are changing Git storage, `/prs/` delivery, rollback retention, or server startup migration
+
+---
+
 ## Planned Explanation Documentation
 
 ### GRASP Protocol Design
@@ -204,17 +268,6 @@ Explanation documentation helps you **understand concepts** and design decisions
 - Authorization model
 - Trust and verification
 - Decentralization benefits
-
----
-
-### Storage Architecture
-**Status:** 🔜 Planned
-
-**Topics:**
-- Why separate Git and Nostr storage?
-- Indexing strategy
-- Performance considerations
-- Scaling approach
 
 ---
 

@@ -1,6 +1,6 @@
 //! Integration coverage for Git Smart HTTP response streaming.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -37,19 +37,21 @@ static PATH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 #[derive(Debug)]
 struct FailingSaveDatabase {
     inner: nostr_memory::MemoryDatabase,
+    reported_status: Option<SaveEventStatus>,
 }
 
 impl FailingSaveDatabase {
     fn new() -> Self {
         Self {
             inner: nostr_memory::MemoryDatabase::unbounded(),
+            reported_status: None,
         }
     }
 }
 
 impl NostrDatabase for FailingSaveDatabase {
-    fn backend(&self) -> Backend {
-        Backend::custom("failing-save-test")
+    fn backend(&self) -> &'static str {
+        "failing-save-test"
     }
 
     fn features(&self) -> Features {
@@ -60,10 +62,13 @@ impl NostrDatabase for FailingSaveDatabase {
         &'a self,
         _event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DatabaseError>> + Send + 'a>> {
-        Box::pin(async {
-            Err(DatabaseError::other(std::io::Error::other(
-                "injected save failure",
-            )))
+        Box::pin(async move {
+            match self.reported_status {
+                Some(status) => Ok(status),
+                None => Err(DatabaseError::other(std::io::Error::other(
+                    "injected save failure",
+                ))),
+            }
         })
     }
 
@@ -91,7 +96,7 @@ impl NostrDatabase for FailingSaveDatabase {
     fn query(
         &self,
         filter: Filter,
-    ) -> Pin<Box<dyn Future<Output = Result<Events, DatabaseError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DatabaseError>> + Send + '_>> {
         self.inner.query(filter)
     }
 
@@ -547,6 +552,117 @@ async fn deletion_gate_recheck_blocks_stale_announcement_promotion() {
         .is_none());
 }
 
+fn pending_announcement_fixture() -> (tempfile::TempDir, std::path::PathBuf, Purgatory, Event) {
+    let git_data = tempfile::tempdir().unwrap();
+    let keys = Keys::generate();
+    let identifier = "exact-persistence";
+    let repo_path = git_data
+        .path()
+        .join(keys.public_key().to_bech32().unwrap())
+        .join(format!("{identifier}.git"));
+    std::fs::create_dir_all(&repo_path).unwrap();
+    let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+        .tags([Tag::identifier(identifier)])
+        .finalize(&keys)
+        .unwrap();
+    let purgatory = Purgatory::new(git_data.path());
+    purgatory.add_announcement(
+        announcement.clone(),
+        identifier.to_string(),
+        keys.public_key(),
+        repo_path.clone(),
+        HashSet::new(),
+    );
+    (git_data, repo_path, purgatory, announcement)
+}
+
+#[tokio::test]
+async fn reported_success_or_duplicate_cannot_release_an_absent_event() {
+    use ngit_grasp::nostr::persistence::{EventPersistence, SaveContext};
+    for status in [
+        SaveEventStatus::Success,
+        SaveEventStatus::Rejected(RejectedReason::Duplicate),
+    ] {
+        let (git_data, repo_path, purgatory, announcement) = pending_announcement_fixture();
+        let database: SharedDatabase = Arc::new(FailingSaveDatabase {
+            inner: nostr_memory::MemoryDatabase::unbounded(),
+            reported_status: Some(status),
+        });
+        let result = process_newly_available_git_data(
+            &repo_path,
+            &HashSet::new(),
+            &database,
+            None,
+            &purgatory,
+            git_data.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.announcements_released, 0);
+        assert!(!result.errors.is_empty());
+        assert!(purgatory.contains_event(&announcement.id));
+        assert!(purgatory.has_promotion_retry("exact-persistence"));
+        assert!(
+            EventPersistence::new(&database)
+                .save_accepted_event(&announcement, SaveContext::HotCacheReprocess)
+                .await
+                .is_err(),
+            "hot-cache persistence must verify the exact ID too"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_duplicate_is_released_once_without_losing_idempotence() {
+    let (git_data, repo_path, purgatory, announcement) = pending_announcement_fixture();
+    let inner = nostr_memory::MemoryDatabase::unbounded();
+    inner.save_event(&announcement).await.unwrap();
+    let database: SharedDatabase = Arc::new(FailingSaveDatabase {
+        inner,
+        reported_status: Some(SaveEventStatus::Rejected(RejectedReason::Duplicate)),
+    });
+    for expected_releases in [1, 0] {
+        let result = process_newly_available_git_data(
+            &repo_path,
+            &HashSet::new(),
+            &database,
+            None,
+            &purgatory,
+            git_data.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.announcements_released, expected_releases);
+        assert!(result.errors.is_empty());
+    }
+    assert!(!purgatory.contains_event(&announcement.id));
+    assert!(!purgatory.has_promotion_retry("exact-persistence"));
+}
+
+#[tokio::test]
+async fn replaced_event_is_not_a_successful_direct_finalization() {
+    use ngit_grasp::nostr::persistence::{AcceptedEventSaveOutcome, EventPersistence, SaveContext};
+    let (_git_data, _repo_path, _purgatory, announcement) = pending_announcement_fixture();
+    let database: SharedDatabase = Arc::new(FailingSaveDatabase {
+        inner: nostr_memory::MemoryDatabase::unbounded(),
+        reported_status: Some(SaveEventStatus::Rejected(RejectedReason::Replaced)),
+    });
+    let persistence = EventPersistence::new(&database);
+    assert_eq!(
+        persistence
+            .save_accepted_event(&announcement, SaveContext::RelaySync)
+            .await
+            .unwrap(),
+        AcceptedEventSaveOutcome::Replaced
+    );
+    assert!(persistence
+        .save_accepted_event(&announcement, SaveContext::DirectWritePolicyFinalization)
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn receive_pack_reports_failure_when_exact_announcement_is_rejected() {
     let _env_lock = PATH_ENV_LOCK.lock().await;
@@ -643,11 +759,63 @@ async fn receive_pack_reports_failure_when_exact_announcement_is_rejected() {
 }
 
 #[tokio::test]
+async fn prs_nonzero_exit_replaces_terminal_flush_with_error() {
+    let _env_lock = PATH_ENV_LOCK.lock().await;
+    let fake_bin = tempfile::tempdir().unwrap();
+    write_fake_git_with_terminal_flush_failure(fake_bin.path());
+    let _path = PathOverride::prepend(fake_bin.path());
+    let keys = Keys::generate();
+    let git_data = tempfile::tempdir().unwrap();
+    let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
+    let purgatory = Arc::new(Purgatory::new(git_data.path()));
+    let repo_init_locks = new_repo_init_locks();
+    let write_policy = Arc::new(test_write_policy(
+        database.clone(),
+        purgatory.clone(),
+        repo_init_locks.clone(),
+        git_data.path(),
+    ));
+    let prs = PrsUrl {
+        submitter: keys.public_key(),
+        identifier: "failed-prs".to_string(),
+        subpath: "git-receive-pack".to_string(),
+    };
+    let response = handle_prs_receive_pack(
+        &prs,
+        receive_pack_request_body(),
+        database,
+        LocalRelayBuilder::default().build(),
+        purgatory,
+        write_policy,
+        Arc::new(RejectedEventsIndex::new(
+            Duration::from_secs(120),
+            Duration::from_secs(7 * 24 * 60 * 60),
+        )),
+        git_data.path().to_str().unwrap(),
+        None,
+        repo_init_locks,
+        "streaming-test.example",
+        None,
+    )
+    .await
+    .unwrap();
+    let streamed = timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .expect("failed PR push must finish")
+        .unwrap()
+        .to_bytes();
+    assert!(!streamed.ends_with(b"0000"));
+    assert!(streamed
+        .windows(b"\x03ERR git receive-pack failed".len())
+        .any(|window| window == b"\x03ERR git receive-pack failed"));
+}
+
+#[tokio::test]
 async fn prs_receive_pack_streams_stdout_before_cleanup_removes_empty_repo() {
     let _env_lock = PATH_ENV_LOCK.lock().await;
 
     let fake_bin = tempfile::tempdir().expect("fake git bin tempdir");
-    write_fake_git(fake_bin.path());
+    write_fake_git_with_terminal_flush(fake_bin.path());
     let _path = PathOverride::prepend(fake_bin.path());
 
     let keys = Keys::generate();
@@ -705,7 +873,7 @@ async fn prs_receive_pack_streams_stdout_before_cleanup_removes_empty_repo() {
     let mut streamed = frame_data(first).to_vec();
     assert!(
         b"first-progress\n".starts_with(&streamed),
-        "the terminal-aware pump may retain up to four trailing bytes"
+        "the four-byte terminal look-behind may split the first progress chunk"
     );
 
     assert!(
@@ -788,6 +956,7 @@ fn test_write_policy(
         purgatory,
         config,
         repo_init_locks,
+        None,
     )
 }
 
@@ -833,15 +1002,28 @@ fi
 
 if [ "$1" = "init" ]; then
   repo="${@: -1}"
-  mkdir -p "$repo"
+  mkdir -p "$repo/objects/info"
   exit 0
+fi
+
+if [ "$1" = "config" ]; then
+  exit 0
+fi
+
+if [ "$1" = "rev-parse" ] && [ "${2:-}" = "--show-object-format" ]; then
+  printf 'sha1\n'
+  exit 0
+fi
+
+if [ "$1" = "cat-file" ]; then
+  exit 1
 fi
 
 if [ "$1" = "for-each-ref" ]; then
   exit 0
 fi
 
-echo "fake git only supports init, for-each-ref, and receive-pack" >&2
+echo "unsupported fake git invocation: $*" >&2
 exit 1
 "#
         .replace("__TERMINAL_FLUSH__", terminal_flush)

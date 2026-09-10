@@ -7,6 +7,393 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Ported the fork's promotion-durability fix to v3.0.1. Git push success now
+  requires exact event persistence before the terminal receive-pack flush;
+  rejected or missing events produce a protocol-valid error warning that refs
+  have already changed. This applies to standard and GRASP-06 pushes while
+  retaining v3's shared-family object storage and retention roots.
+- Retained retryable announcement, state, and PR promotions across checkpoints
+  and restart, including retries when all Git objects are already local.
+  Conditional removal and lifecycle locks protect replacements and deletion
+  gates; shutdown drains active operations before the final checkpoint.
+- Kept v3.0.1's selected-coordinate and reciprocal-maintainer authority rules
+  when tracking the pending announcements required to authorize a push.
+
+## [3.0.1] - 2026-08-29
+
+### Fixed
+
+- Correct kind `30618` repository-state authority for a view explicitly
+  selected through a former maintainer's coordinate. Previously, only that
+  selected view could continue accepting state signed by the former
+  maintainer after the lead stopped assigning them; this did not restore the
+  former maintainer's authority over views selected through the lead or any
+  other maintainer. Selected views now resolve authority through valid active
+  `M` records to the terminal maintainer. Ended selected authors, malformed
+  role histories, missing or ambiguous lead targets, and lead cycles fail
+  closed.
+
+## [3.0.0] - 2026-08-20
+
+### Summary
+
+ngit-grasp 3.0.0 adds self-hosted private repositories through GRASP-08, with
+the protocol designed so hosting providers can offer managed private services
+later.
+
+Proactive Sync Plus (GRASP-03) enables maintainer-based moderation and simpler,
+more performant Nostr Git clients.
+
+This major release also includes significant security and performance fixes;
+an immediate upgrade is recommended. Its Git storage migration makes the
+v2-to-v3 upgrade one-way without restoring a pre-upgrade snapshot.
+
+Plan for downtime while the first v3 startup migrates Git data. The largest
+GRASP service tested so far, `relay.ngit.dev`, took approximately 51 minutes.
+
+### Breaking changes
+
+- Version 3 performs an automatic, one-way migration of `NGIT_GIT_DATA_PATH`
+  from complete per-owner and `/prs/` repositories to thin views backed by
+  shared identifier families. Version 2 does not coordinate reads and writes
+  through this layout and must not be run against migrated Git data. Rollback
+  requires restoring the Git and relay-data snapshot taken before the v3
+  launch, not only downgrading the binary.
+- The v3 storage migration finishes before the HTTP server starts listening,
+  so operators must plan for relay downtime during the upgrade. The largest
+  GRASP service migrated so far spent 51 minutes migrating 2,294 repository views
+  into 2,014 identifier families, retired 2,291 backups, and retained three for automatic integrity repair.
+- Maintainer authorization now uses reciprocal membership. A pubkey listed by
+  a confirmed maintainer is only invited and cannot publish authoritative
+  repository state until its own kind-30617 announcement for the same
+  identifier lists back an existing confirmed maintainer. At release time,
+  this changes the effective authorization state of zero live repositories;
+  it is breaking for future invitations because they now require an explicit
+  acceptance step. Repository announcements now support the NIP-34 `M`
+  (lead maintainer), `m` (co-maintainer), and `o` (moderator) role tags.
+  Active `M` and `m` entries define maintainers; `o` does not grant
+  repository-state authority. The deprecated `maintainers` tag is used as a
+  fallback only when none of those role tags are present.
+- Added `trusted_proxy_cidrs` to the public `Config` struct. Rust consumers
+  that construct `Config` with a struct literal must provide it.
+- Added `base_path` to the public `Config` struct. Rust consumers that
+  construct `Config` with a struct literal must provide it.
+- Added `startup_integrity_identifiers` to the public `Config` struct. Rust
+  consumers that construct `Config` with a struct literal must provide it.
+
+### Security
+
+- Reject unsuitable peer-advertised NIP-65 relay URLs before they can occupy
+  mailbox selection slots, overlays, probe queues, or metrics: URLs failing
+  the static outbound-target checks, `.onion` hosts (temporary mailbox
+  policy), URLs matching nostr-watch's 52-word generated-path rule, 64-hex
+  path segments, hostname-repeating path segments, and URLs over 2,048 bytes.
+  These are single-URL rules; relay lists are never rejected wholesale, and
+  legitimate path-based relays (`/inbox`, `/outbox`, language and versioned
+  paths, semantic queries) remain accepted.
+- Canonicalize accepted NIP-65 relay URLs and bound every per-author selection
+  to at most four relays per purpose, taken in published tag order after
+  deduplication so trailing-root-slash and default-port variants of one relay
+  consume a single slot. Live inbox coverage and owner/maintainer repository
+  inboxes select `read`/unmarked relays, identity refresh selects
+  `write`/unmarked relays, and participant history prefers `write`/unmarked
+  relays with read-only relays filling remaining slots. The bound is a hard
+  internal constant, so one hostile or machine-generated kind `10002` list
+  cannot inflate mailbox inventory. Canonical keys now match the connection
+  map, fixing trailing-root-slash mailbox relays that previously could never
+  start their history probe.
+- Bound every sync-actor notification channel and require `auth-required`
+  retry IDs to own a current subscription-ledger permit. Repeated terminals,
+  forged subscription IDs, and delayed worker results can no longer create
+  unbounded retained memory.
+- Added opt-in trusted-proxy CIDRs so WebSocket connection policy, per-IP
+  metrics, abuse indicators, and logs can use the real client address without
+  trusting spoofable forwarding headers from arbitrary direct peers.
+- Reject non-canonical and path-traversing repository coordinates after URL
+  decoding across repository landing pages, Git Smart HTTP, and GRASP-06.
+  All tagged releases through v2.1.2 could resolve crafted requests outside
+  the requested repository namespace, allowing unauthenticated reads of Git
+  repositories accessible to the service. With GRASP-06 enabled, crafted PR
+  submissions could also write Git objects and PR refs into another hosted
+  repository without its maintainer authorization. Any deployment that enabled
+  GRASP-06 on a tagged build through v2.1.2 should treat its hosted Git
+  repositories as potentially containing unauthorized objects or refs until it
+  completes the v3 integrity checks. Conforming Nostr Git clients that resolve
+  refs from valid signed State, PR, and PR Update events are not expected to
+  accept this unauthorized data; direct Git consumers do not have that
+  protection. Operators must upgrade to v3.0.0. By default, every v3 startup
+  runs a non-blocking authorization-integrity pass that compares every served
+  branch, tag, `HEAD`, and `refs/nostr/*` ref with the
+  accepted State, PR, and PR Update events (including precisely scoped
+  in-flight events). Owner-view PR refs require either confirmed-maintainer
+  overlap with the target or an exact standard clone URL naming that owner and
+  identifier on the service; similar, foreign, and `/prs/` URLs do not count.
+  It repairs unambiguous differences and emits
+  `manual_inspection=true` errors without deleting unexplained PR refs that
+  may be evidence. GRASP-06 operators must check those logs and the terminal
+  `Git authorization-integrity startup pass completed` summary; any non-zero
+  `manual_inspection` or `failed` count means the named repository still
+  requires review. `NGIT_STARTUP_INTEGRITY_IDENTIFIERS` can temporarily scope
+  both startup integrity passes for release-candidate validation, but scoped
+  logs establish integrity only for the named repositories. Operators must
+  remove the scope and complete the default all-family sweep before treating
+  the v3 upgrade as complete. The live `integrity-check --identifier` command
+  now compares storage and event authorization together; it is check-only by
+  default and applies safe fixes with `--repair`.
+
+### Added
+
+- Build a reproducible, statically linked x86_64 Linux archive and checksum
+  from every version tag.
+
+- Add `NGIT_BASE_PATH` / `--base-path` (NixOS `basePath`) so one GRASP server
+  can be mounted below a shared domain path. WebSocket, Git Smart HTTP,
+  GRASP-06, NIP-11, metrics, icons, landing pages, service matching, generated
+  NIP-65 identity, and self-sync all use the configured prefix. Requests
+  outside it are rejected. Path-mounted servers neither serve nor advertise
+  the root-domain NIP-05 identity, and their generated kind-0 profile omits
+  the `nip05` field.
+
+- Publish the relay-owner identity on startup as a minimal kind-0 profile with
+  the scheme-less public URL as `name`, `bot: true`, and `_@domain` NIP-05 for
+  domain-root deployments,
+  plus a kind-10002 list naming this relay as its sole read/write relay. An
+  operator-customized profile survives restarts, and no identity event —
+  stored or generated — is published before the local database and at least
+  one user-index relay have been checked for that kind. Every send is
+  preceded by a per-relay re-check: an identity found on a user-index relay
+  (for example after a local database wipe) is adopted locally and never
+  overwritten, so the relay only fills identity gaps on the indexes,
+  retrying transient failures with a capped backoff. In private mode the
+  identity is seeded locally but never published, so a private relay's
+  existence is not advertised. The relay also trusts events signed by its
+  own key so that key can operate an `ngit-ci` coordinator, but only for
+  kinds without a dedicated admission policy: owner-signed NIP-34 repository
+  events pass the normal announcement, state, and PR policies, and
+  NIP-09/NIP-62 tombstones still prevent replaying retracted owner events.
+- Serve the relay owner's public key as the NIP-05 `_@domain` identity from
+  `/.well-known/nostr.json`. NIP-11 advertises NIP-05 only when requested at
+  the domain root (`/`); relays mounted below a path do not claim support.
+- Add fixed-cardinality aggregate metrics for important long-lived sync state
+  and document the producer, cleanup owner, bound, and terminal behavior of
+  every peer-influenced transient subsystem.
+- Add bounded, operator-configurable inbox fallback coverage when a successful
+  Sync+ user-index query finds no accepted NIP-65 relay list for a root author.
+- Add a default-on `NGIT_SYNC_PLUS_ENABLED` opt-out and advertise GRASP-03 in
+  NIP-11 only when the Sync+ overlay is effective.
+- Recover repository-event descendants which reference a direct thread member
+  but omit the repository and root-event tags. When the per-connection ledger
+  can retain complete descendant coverage while preserving control and
+  historic capacity, those filters stay live; otherwise bounded EOSE-closing
+  history provides eventual coverage. Direct replaceable and addressable
+  members contribute both their event ID and NIP-01 coordinate, covering
+  descendants which use `a`, `A`, or coordinate-valued `q` tags. The frontier
+  is deliberately non-recursive and connection sharding remains unnecessary.
+
+### Changed
+
+- Retire identifier-family migration backups family by family. Once every
+  view of a family is installed, each backup is verified (family contains
+  every Git-readable backup object, thin views match their journal snapshot,
+  family packs are indexed and valid), and the ordinary family integrity
+  report must be healthy before deletion. Unhealthy families retain their
+  backups for automatic repair. Healthy backups are deleted before the next
+  family migrates, bounding peak migration disk overhead to the family in
+  flight. Unindexed legacy packs are quarantined by content under
+  `.grasp/migration/unindexed-packs/`, unverifiable backups are retained with
+  a warning, backup-directory removals are fsynced before their journals are
+  removed, and completed installations whose backups were already removed
+  manually start unchanged.
+- Detect and reconcile incomplete object graphs inherited from legacy storage.
+  The v3 migration preserves the legacy repository and its backup; the online
+  integrity worker then requests missing objects from every accepted clone
+  source and logs any family that remains incomplete without making it less
+  available. A server-side
+  `shallow` marker specifically identifies repositories created by the
+  depth-one fallback in untagged development builds between 2026-01-05
+  (`623cae5`) and 2026-01-12 (`f25eea8`); no tagged v1 or v2 release shipped
+  that behavior. Missing ancestors without a `shallow` marker are not
+  attributed to that bug and can require a complete maintainer clone or bundle
+  when every announced server inherited the same incomplete history.
+- Scope bare log levels to ngit-grasp while keeping dependencies at warnings;
+  explicit tracing filter expressions remain unchanged.
+- Keep per-event discovery and validation details at debug, retain aggregate
+  sync outcomes at info, and report unsupported NIP-77 once per connection
+  instead of warning once per filter.
+- Treat routine client disconnects, incomplete HTTP/WebSocket sessions, and
+  Git missing-object probes as debug diagnostics while preserving internal
+  service and database failures as errors.
+- Metrics compatibility: removed the
+  `ngit_sync_naughty_relay_info{relay,category,reason}` metric because its relay
+  and raw reason labels were peer-controlled and unbounded. Use the unchanged
+  `ngit_sync_naughty_relays_total{category}` metric for fixed-cardinality
+  aggregate quarantine counts.
+
+- Minimise live-subscription churn as repository coverage grows: stable full
+  core groups and descendant groups remain open. The mutable core tail is
+  repacked in full when doing so releases slots; otherwise only the smallest
+  useful subset is replaced to absorb new filters. This accounts for both
+  filter-count and serialized-byte limits. Repository filter chunks are
+  deterministic, and failed tail replacement restores the previous tail.
+
+### Fixed
+
+- Restore cold rejected-maintainer recovery after policy admission pre-saves
+  the newly authorized announcement for membership reconciliation. An exact
+  duplicate from that intentional pre-save now still broadcasts the
+  announcement and expands its state/Git dependencies, while a genuinely
+  superseded replaceable event remains classified as a duplicate without
+  downstream fan-out.
+
+- Discover historical repository roots and descendants from the NIP-65
+  inboxes of accepted repository owners and maintainers. Public Sync+
+  instances probe exact repository coordinates and every known root on those
+  authors' bounded, sanitized read/unmarked inboxes through paced,
+  byte-bounded history workers. This coverage is deliberately historical-only:
+  owning or maintaining a repository never adds an author's inbox relays to
+  ordinary persistent live repository targets, while accepted root authors
+  retain the pre-existing live inbox coverage. Private instances continue to
+  withhold repository coordinates, and the ordinary write policy and
+  persistent deletion tombstones remain authoritative.
+
+- Retire peer-closed outbound subscriptions from rust-nostr's desired registry
+  without interrupting NIP-42: the first `auth-required` response keeps the
+  same subscription and ledger slot for one authenticated retry, while a repeat
+  refusal becomes a 24-hour policy pause. This prevents authentication replay
+  and live repair from multiplying rejected IDs without bound. Policy detection
+  precedes descendant fallback, while an unclassified live closure waits for
+  the ordinary cooldown before one repair attempt.
+
+- Bound duplicate repository Git acquisition to one primary and one delayed
+  distinct-domain hedge, and recover from silent transports without imposing a
+  total fetch deadline. Continuously active large transfers remain unbounded;
+  a process group silent for five minutes is terminated gracefully then
+  forcibly, after which remaining sources are tried sequentially. Concurrent
+  object acquisition does not write `FETCH_HEAD`, run automatic maintenance,
+  or infer source speed from a shared object database.
+
+## [2.1.2] - 2026-08-08
+
+ngit-grasp 2.1.2 is a patch release improving repository-event sync under
+cold-start archive load. It prevents permanent relay policy refusals from
+driving subscription rebuild loops, adapts request grouping to unusually low
+remote filter-count limits, and keeps valid purgatory events alive while their
+Git data is actively being fetched. It also adds whole-service resource
+metrics and reduces routine missing-repository log noise.
+
+### Changed
+
+- Log routine Git `info/refs` requests for repositories not yet available
+  locally at DEBUG rather than WARN; this is expected during propagation.
+
+### Added
+
+- Export total cgroup CPU and memory usage, including child Git processes,
+  through the Prometheus metrics endpoint on Linux. Process-only CPU, memory,
+  thread, and file-descriptor metrics provide diagnostic detail.
+
+### Fixed
+
+- Adapt to relays with undocumented per-REQ filter-count limits. Explicit
+  multi-filter refusals now lower a per-session grouping ceiling geometrically
+  and retry the exact live or historic coverage; response numbers are not
+  trusted because implementations variously report submitted counts or caps.
+- Stop permanently refused live subscriptions from rebuilding themselves in a
+  tight loop. Blocked, restricted, membership-required, and filter-incompatible
+  responses retain the connection, retire the rejected coverage for 24 hours,
+  then receive one recovery probe; bounded metrics distinguish the policies.
+- Keep purgatory announcements, state events, and PR events alive while a
+  concrete background Git sync for their repository is actively running. A
+  large healthy clone can exceed the nominal 30-minute purgatory window;
+  queued and backoff-only work remains eligible for normal expiry so broken
+  repositories cannot extend retention indefinitely.
+- Preserve purgatory and rejected-event recovery across abrupt termination.
+  Their snapshots now remain after restore and are atomically replaced every
+  60 seconds, bounding crash loss to one interval instead of consuming the
+  only durable copy at startup.
+- Treat cumulative retained-subscription byte refusals as capacity signals,
+  not temporary query-rate episodes. The sync client learns the disclosed cap,
+  rebuilds persistent coverage within it while reserving one maximum transient
+  REQ, serializes transient work against that reserve, and covers overflow with
+  paced five-minute history plus overlap instead of retrying the same
+  impossible live set.
+- Replace relay ownership when an addressable repository announcement changes,
+  rather than retaining every relay URL ever listed. Fully expired StateOnly
+  purgatory targets are pruned while soft-expired and promoted repositories are
+  preserved. Healthy connections and live requests are left undisturbed;
+  naturally closed subscriptions rebuild from current ownership, and naturally
+  ended connections omit obsolete items when deciding whether to reconnect.
+- Raise retained subscription state per connection from 1 MiB to 5 MiB. A
+  production 34-filter repository-sync live set reached roughly 1.2 MiB, so
+  rust-nostr's newly introduced default repeatedly closed part of persistent
+  coverage. The replacement remains a finite per-connection bound and matches
+  the relay's maximum admitted WebSocket message size.
+
+## [2.1.1] - 2026-08-08
+
+ngit-grasp 2.1.1 is a patch release improving relay-to-relay sync stability
+under newly introduced query-rate limits. It handles explicit query refusals,
+paces non-urgent background work per relay, and temporarily relaxes the
+embedded relay's over-restrictive rust-nostr 0.45 query allowance while the
+upstream NIP-77 accounting is reviewed.
+
+### Fixed
+
+- Temporarily override rust-nostr 0.45's newly introduced LocalRelay query
+  allowance from 120 to 1,200 messages per minute per connection. This retains
+  a finite DoS backstop while avoiding an unusually restrictive default that
+  also charges every SDK-managed NIP-77 `NEG-MSG` continuation. Re-evaluate
+  the 10× allowance after upstream revises that NIP-77 accounting.
+- Proactively space non-urgent historic sync, pagination, hydration, retry,
+  and dependency query starts at one per second per relay connection. Live
+  subscriptions bypass the background gate, while the existing adaptive
+  refusal handling remains the backstop for tighter or internally generated
+  traffic.
+- Pace query starts after a relay reports its per-connection query-rate budget
+  is exhausted, preventing fixed cooldown recovery from replaying the same
+  fast historic-sync burst indefinitely. If an SDK-managed NIP-77 exchange
+  exhausts that budget, use paced REQs for the rest of the connection session
+  because the application cannot pace individual `NEG-MSG` frames. This is a
+  reactive compatibility backstop for an unadvertised limit, layered over the
+  proactive background pacing while leaving live coverage prioritised.
+
+## [2.1.0] - 2026-08-07
+
+ngit-grasp 2.1.0 substantially improves proactive repository-event sync
+reliability, compatibility, resource accounting, and recovery without adding
+new sync features. It also updates rust-nostr to 0.45.0 and makes the relay's
+defensive limits explicit and operator-configurable.
+
+### Added
+
+- Expanded `grasp-audit` with stable machine-readable results, full JSON
+  reports, explicit audit identities, and hardened discovered-server probes.
+- Added bounded request-class labels to transient-sync watchdog logs and
+  metrics so operators can identify which historic recovery path is stalling.
+
+### Changed
+
+- Upgraded the rust-nostr crates from `0.45.0-alpha.8` to the stable `0.45.0`
+  release, including the upstream NEG-OPEN handling fix and new local-relay
+  resource hardening. The embedded relay now imposes 500 active REQs per
+  connection; per-minute connection quotas of 60 event writes, 120 queries,
+  30 authentication events, and 6,000 WebSocket messages (raised from
+  rust-nostr's 300/minute default after it disconnected legitimate bursty
+  clients in production); 20 filters per REQ; 500
+  results per filter; 250-byte
+  subscription IDs; 1 MiB retained subscription state; 10 active negentropy
+  sessions and 50,000 negentropy items per connection; 5 MiB WebSocket
+  messages; and a 10-second handshake deadline. ngit-grasp deliberately:
+  - makes the discoverable subscription and filter-result limits configurable
+    and advertises them in NIP-11;
+  - raises rust-nostr's new 64 KiB event bound to a configurable 192 KiB
+    default because valid NIP-34 patch events in production reach about
+    149 KiB; and
+  - overrides rust-nostr's new 128-connection default to preserve documented
+    unbounded-by-default inbound admission, while keeping configured caps exact.
+
 ### Security
 
 - Restricted event-directed sync targets to globally reachable endpoints.
@@ -32,35 +419,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed Git pushes reporting clean success when a required repository
-  announcement, state, or PR event was rejected or missing from the main
-  database after purgatory promotion. Promotion now verifies the exact event ID
-  before removing it, broadcasting it, counting it as released, or exposing the
-  terminal receive-pack flush. Late failures return a protocol-valid fatal
-  packet that explicitly warns that Git refs were already updated.
-- Fixed database errors permanently losing announcements by removing them from
-  purgatory before persistence. Retryable failures retain the exact pending
-  event and are retried by the background queue even when all Git objects are
-  already local. Exact event/repository retry markers survive graceful restart,
-  suppress normal expiry, and conditional removal protects replacements.
-- Fixed rejected state and PR saves being broadcast and removed as successful
-  promotions. Direct sync and hot-cache persistence now also require exact-ID
-  visibility before notifying subscribers.
-- Serialized announcement, state, and PR promotion with NIP-09/NIP-62 lifecycle
-  operations across every repository owner affected by recursive maintainer
-  authorization. Deletion gates are rechecked under those locks, and shutdown
-  drains active writes and promotions before saving purgatory state.
-- Hardened receive-pack finalization for standard and GRASP-06 pushes: late PR
-  validation is fail-closed, rejected refs use atomic expected-value deletion,
-  state/ref/HEAD failures retain events for retry, nonzero Git exits cannot
-  release a success flush, and sideband clients receive bounded keepalives and
-  fatal packets while exact event/ref verification completes.
+- Published the source revision in build metrics, NIP-11 metadata, and the
+  landing page for Nix-built releases, where the filtered source archive does
+  not contain Git metadata.
+- Stopped routine client connection resets without a WebSocket close handshake
+  from being reported as server errors, while retaining other embedded-relay
+  failures at their original severity.
+- Adapted historic pagination to each relay's observed page size and guarded
+  NIP-11 `default_limit` hint, so omitted-limit filters continue past relays
+  that return small pages without trusting unrelated maximum-limit metadata.
+- Batched unresolved purgatory dependency IDs into one query per relay on the
+  existing 30-second cadence, reducing subscription and rate-limit pressure
+  without delaying newly available repository data.
+- Prevented naughty-listed and self-referential relay targets from being
+  rescheduled while unavailable or unnecessary.
+- Kept NIP-77 reconciliation enabled when historic hydration leaves a small
+  recoverable residual, and stopped repeatedly requesting Git object IDs that
+  a remote has already advertised as missing.
+- Stopped structurally malformed synced events from being downloaded and
+  revalidated on every historic pass.
+- Kept proactive sync within each relay connection's active-subscription
+  allowance. Live subscriptions, negentropy rounds, historic and fallback
+  queries, pagination verification, and purgatory dependency polling now share
+  one per-session budget derived from NIP-11 with a conservative fallback.
+  Live coverage is consolidated first, capacity is reserved for control work,
+  and timed-out queries are closed relay-side before their slots are reused.
+- Fixed historic sync silently abandoning events a relay identified but failed
+  to deliver. Negentropy reconciliation finds event IDs missing locally, but a
+  relay's exact-ID response can return only a subset; for batches without
+  repository/root-event metadata (the Layer 1 announcements batch) no semantic
+  REQ+EOSE fallback exists, and production logs showed such batches completing
+  "with partial results" — dropping the missing IDs until the next daily sync
+  up to 25 hours later. The still-missing IDs are now kept in a per-relay
+  recovery index and refetched over the existing connection with bounded
+  exponential backoff (30s doubling to 15min, one in-flight attempt per relay,
+  300 IDs per fetch). Progress clears only the recovered IDs and resets the
+  backoff; duplicate incomplete responses merge without duplicating work; IDs
+  satisfied by live sync are cleared without consuming attempts; 12
+  consecutive zero-progress attempts expire the pending IDs explicitly, and
+  the relay stays observably degraded (`ConnectedHistoricSyncFailures`) until
+  the daily sync. Startup remains non-blocking throughout, and a relay whose
+  missing events are all recovered — with no unrelated batch failures — is now
+  promoted back to `Connected` instead of reporting failures forever. Also
+  fixed the retry-subscription-failure path confirming an incomplete batch as
+  successful, and bounded the previously unbounded `missing_ids` log arrays to
+  a five-ID sample.
 - Fixed malformed client messages tearing down the whole WebSocket connection.
   A single unparseable message - in production, requests carrying invalid event
   IDs that fail with `Invalid input length 64` - closed the session, forcing
   clients to reconnect and re-subscribe. Invalid messages are now answered with
   a `NOTICE` and the connection stays open. Fixed upstream in rust-nostr and
-  picked up by upgrading to `0.45.0-alpha.8`.
+  picked up by upgrading to the stable `0.45.0` release.
 - Fixed proactive sync losing repository events when public relays cap active
   subscriptions. Compatible GRASP filters now share bounded NIP-01 REQs while
   retaining per-filter history pagination.
@@ -106,8 +515,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed maintainer invitation acceptance and synchronization across owner-only,
   invitee-only, shared, and temporarily unavailable GRASP servers. Acceptance
   now converges without an invitee state event or additional Git push, handles
-  an invitee repository that already exists, and preserves the one-way
-  authority granted by an invitation before reciprocal acceptance.
+  an invitee repository that already exists, and withholds the invitee's state
+  authority until reciprocal acceptance.
 - Kept invitation recovery responsive during restarts, rate limits, large relay
   sets, and expired dependency caches by bounding actor work, retaining exact
   relay hints, and keeping connection and subscription retries scheduler-owned.
@@ -190,7 +599,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial release of ngit-grasp, a GRASP relay implementation in Rust.
 
-[unreleased]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.0.0...HEAD
+[unreleased]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v3.0.1...HEAD
+[3.0.1]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v3.0.0...v3.0.1
+[3.0.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.1.2...v3.0.0
+[2.1.2]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.1.1...v2.1.2
+[2.1.1]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.1.0...v2.1.1
+[2.1.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v2.0.0...v2.1.0
 [2.0.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.2.0...v2.0.0
 [1.2.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.1.0...v1.2.0
 [1.1.0]: https://gitworkshop.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp/compare/v1.0.2...v1.1.0

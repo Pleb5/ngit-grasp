@@ -1,12 +1,15 @@
+mod atomic_file;
 pub mod audit_cleanup;
 pub mod cleanup_empty_repos;
 pub mod config;
 pub mod git;
 pub mod grasp06;
 pub mod http;
+pub mod logging;
 pub mod metrics;
 pub mod nostr;
 pub mod outbound;
+pub mod private;
 pub mod purgatory;
 pub mod server;
 pub mod sync;

@@ -50,6 +50,24 @@ flowchart TB
 | Abuse threshold | `--abuse-threshold` | `NGIT_ABUSE_THRESHOLD` | `10` | Max connections per IP before flagging |
 | Top N repos | `--top-n-repos` | `NGIT_TOP_N_REPOS` | `10` | Number of top bandwidth repos to track |
 
+## Logging severity policy
+
+Operational logging classifies records by who can act on them:
+
+- `error` identifies an internal, persistence, or process failure that may
+  require an operator response.
+- `warn` identifies a degraded application path, bounded retry, or cooldown
+  that affects service behavior but remains recoverable.
+- `info` records application lifecycle, aggregate batch outcomes, and durable
+  state transitions.
+- `debug` carries individual client, peer, event, filter, and capability
+  negotiation details. Invalid or unsupported remote input is expected on a
+  public relay and is not operator-actionable by itself.
+
+For a bare `NGIT_LOG_LEVEL`, dependencies remain at `warn` while the selected
+level applies to ngit-grasp. Use an explicit tracing filter expression when a
+dependency needs temporary diagnostics.
+
 ## Privacy Model
 
 IP addresses are **never exposed in Prometheus metrics**. The connection tracker maintains per-IP counts internally only for abuse detection:
@@ -117,9 +135,11 @@ When GRASP-02 proactive sync is implemented, the following metrics will be added
 |--------|------|--------|-------------|
 | `ngit_sync_relay_connected` | Gauge | relay | Connection status (0=disconnected, 1=connecting, 2=syncing, 3=connected, 4=connected_historic_sync_failures) |
 | `ngit_sync_connection_attempts_total` | Counter | relay, result | Connection attempt outcomes |
-| `ngit_sync_relay_status` | Gauge | relay | Health status (1=healthy, 2=disconnected, 3=degraded, 4=dead, 5=rate_limited) |
+| `ngit_sync_relay_status` | Gauge | relay | Health status (1=healthy, 2=disconnected, 3=degraded, 4=dead, 5=rate_limited, 6=policy_limited) |
+| `ngit_sync_policy_refusals_total` | Counter | relay, category | Subscription policy refusals using bounded categories; raw reasons remain in logs |
 | `ngit_sync_relay_failures` | Gauge | relay | Current consecutive failure count |
 | `ngit_sync_events_synced_total` | Counter | - | Events synced (newly saved events only) |
+| `ngit_sync_hydration_events_total` | Counter | relay, phase, outcome | Remote hydration requests, deliveries, and bounded persistence/admission outcomes; phase is `stream` or `recovery` |
 | `ngit_sync_relays_tracked_total` | Gauge | - | Total relays discovered |
 | `ngit_sync_relays_connected_total` | Gauge | - | Currently connected relay count |
 | `ngit_sync_relays_dead_total` | Gauge | - | Relays marked as dead |
@@ -146,6 +166,17 @@ The `ngit_sync_relay_status` metric tracks relay health:
 - `4` = **Dead** - 24h+ of continuous failures
 - `5` = **RateLimited** - Rate limit cooldown active (65s)
 
+After a `too many queries` response, `Activated adaptive query-start pacing`
+reports the learned per-connection interval. It begins at 600 ms and doubles
+only when a distinct later episode proves that pace too fast. Queued starts
+unwind during the existing 65-second cooldown before paced recovery;
+reconnecting clears that reactive lesson. Independent proactive pacing still
+spaces background historic and dependency starts at one per second; persistent
+live subscriptions bypass the background gate.
+`Falling back to paced REQs for the query-limited connection session` means
+NIP-77 remains skipped until reconnect because SDK-managed `NEG-MSG` traffic
+cannot be passed individually through the learned gate.
+
 ### Example Grafana Queries
 
 ```promql
@@ -168,6 +199,14 @@ sum(rate(ngit_sync_connection_attempts_total{result="success"}[1h]))
 
 # Event sync rate (newly saved events)
 rate(ngit_sync_events_synced_total[5m])
+
+# Exact-ID responses that a source did not deliver
+sum by (relay) (rate(ngit_sync_hydration_events_total{phase="recovery",outcome="not_delivered"}[15m]))
+
+# Delivered events that were not made servable
+sum by (relay, outcome) (
+  rate(ngit_sync_hydration_events_total{outcome=~"purgatory|rejected_.*|persistence_error"}[15m])
+)
 
 # Relays with high failure counts (potential issues)
 topk(10, ngit_sync_relay_failures)
@@ -305,7 +344,7 @@ When a maintainer announcement arrives before the owner announcement:
 1. Maintainer event rejected → hot cache + cold index
 2. Reciprocal owner announcement enters purgatory → retain the cold ID until recovery succeeds
 3. If still in hot cache → immediate policy re-processing
-4. If expired from hot cache → exact-ID requests run in parallel across the recursive maintainer relay chain
+4. If expired from hot cache → exact-ID requests run in parallel across the maintainer-discovery relay dependencies
 5. Empty or failed requests keep the ID for a throttled retry
 6. Successful processing removes the event from both tiers
 

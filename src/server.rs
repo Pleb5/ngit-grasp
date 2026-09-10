@@ -28,11 +28,19 @@ use crate::{
     config::{Config, DatabaseBackend},
     git, grasp06, http,
     metrics::Metrics,
-    nostr::{self, builder::Nip34WritePolicy, lifecycle::RepositoryLifecycle, SharedDatabase},
+    nostr::{
+        self, builder::Nip34WritePolicy, lifecycle::RepositoryLifecycle, relay_identity,
+        SharedDatabase,
+    },
     outbound::OutboundTargetPolicy,
+    private::PrivateAccess,
     purgatory::{sync::RealSyncContext, sync::ThrottleManager, Purgatory},
     sync::{naughty_list::NaughtyListTracker, rejected_index::RejectedEventsIndex, SyncManager},
 };
+
+/// Limits recovery work lost to an abrupt process or machine stop without
+/// turning every in-memory mutation into synchronous disk I/O.
+const SYNC_STATE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A fully-wired relay that has bound its listener but not yet started
 /// accepting connections.
@@ -52,6 +60,7 @@ pub struct RelayServer {
     lifecycle: Arc<RepositoryLifecycle>,
     rejected_events_index: Arc<RejectedEventsIndex>,
     repo_init_locks: crate::grasp06::receive::RepoInitLocks,
+    private_access: Option<PrivateAccess>,
     deletion_cleanup: nostr::lifecycle::DeletionCleanupTask,
     /// Detached background loops (sync manager, purgatory cleanup, audit
     /// cleanup, purgatory sync loop). Aborted on shutdown so the host
@@ -93,18 +102,53 @@ impl RelayServer {
         // Recoverable issues (e.g., malformed whitelist entries) are logged
         // as warnings.
         config.validate()?;
+        let private_access = if config.private_mode {
+            let access = PrivateAccess::new(config.parse_private_members()?);
+            info!(
+                "GRASP-08 private mode enabled for {} configured member(s)",
+                access.len()
+            );
+            Some(access)
+        } else {
+            None
+        };
 
         info!(
             "Configuration loaded and validated: {}",
             config.bind_address
         );
-        info!("Domain: {}", config.domain);
+        info!("Public service: {}", config.service_address());
         info!("Relay name: {}", config.relay_name());
         info!("Git data directory: {}", config.effective_git_data_path());
         if config.database_backend != DatabaseBackend::Memory {
             info!("Relay data directory: {}", config.relay_data_path);
         }
         info!("Database backend: {}", config.database_backend);
+
+        // Upgrade Git storage before any runtime component can inspect or
+        // mutate repositories. Migration is resumable; each identifier
+        // family's legacy backups are verified and retired before the next
+        // family converts, so peak disk overhead is bounded by the family
+        // currently in flight. Backups that cannot be verified are retained
+        // as operator-managed rollback material.
+        let git_storage = git::storage::LocalGitStorage::new(config.effective_git_data_path());
+        let migration = git::migration::migrate_on_startup(&git_storage)
+            .await
+            .context("upgrade Git repositories to identifier-family storage")?;
+        if !migration.already_current
+            || migration.retired_backups > 0
+            || migration.retained_backups > 0
+        {
+            info!(
+                migrated_views = migration.migrated_views,
+                recovered_views = migration.recovered_views,
+                families_built = migration.families_built,
+                retired_backups = migration.retired_backups,
+                retained_backups = migration.retained_backups,
+                "Git identifier-family storage migration completed"
+            );
+        }
+        info!("Git object backend: local identifier families");
 
         // Initialize metrics if enabled
         let metrics = if config.metrics_enabled {
@@ -172,14 +216,18 @@ impl RelayServer {
         }
 
         // Create Nostr relay runtime with NIP-34 validation and shared stores.
-        let relay_runtime =
-            nostr::builder::create_relay(&config, purgatory.clone(), repo_init_locks.clone())
-                .await
-                .context("failed to create relay runtime")?;
+        let relay_runtime = nostr::builder::create_relay(
+            &config,
+            purgatory.clone(),
+            repo_init_locks.clone(),
+            private_access.clone(),
+        )
+        .await
+        .context("failed to create relay runtime")?;
 
         info!(
             "Relay created with NIP-34 validation for domain: {}",
-            config.domain
+            config.service_address()
         );
 
         // Set the local relay on the write policy for purgatory notifications
@@ -193,6 +241,31 @@ impl RelayServer {
             .run_startup_tasks()
             .await
             .context("failed deletion lifecycle startup reconciliation")?;
+
+        // Make the operator identity discoverable on this relay without
+        // overwriting identity events the owner already published — locally
+        // or on the configured user-index relays. Runs after deletion startup
+        // reconciliation so seeding sees settled tombstones. Kinds with no
+        // local copy are handed to the background publication task below,
+        // which seeds them only once a user-index relay is reachable and
+        // confirms no existing identity. Stored kinds pass the same gate:
+        // nothing is published before at least one user-index relay has been
+        // checked for the kind, and an identity found there is adopted
+        // locally instead of overwritten, so transient network failure never
+        // blocks relay startup and a wiped database cannot displace a
+        // customized profile surviving on the indexes. In private mode the
+        // identity stays local and is never published.
+        let generated_identity = relay_identity::build(&config)
+            .context("failed to build relay-owner identity events")?;
+        let relay_identity_plan = relay_identity::prepare(
+            &relay_runtime.relay,
+            &relay_runtime.stores.database,
+            &relay_runtime.deletion,
+            &config,
+            &generated_identity,
+        )
+        .await
+        .context("failed to prepare relay-owner identity publication")?;
 
         // Wire the GRASP-06 `/prs/` filesystem cleanup context into
         // purgatory so the standard expiry sweep can delete dangling
@@ -208,15 +281,37 @@ impl RelayServer {
         // Start SyncManager for proactive sync (Phase 2: multi-relay support, Phase 3: health tracking)
         // Even without bootstrap relay, SyncManager discovers relays from stored announcements
         // Pass the already-registered sync metrics from Metrics to avoid duplicate registration
+        // GRASP-08 peer registry and credential signer exist only on private
+        // instances: a public mirror never authenticates its Git fetches.
+        let grasp08_peers = config
+            .private_mode
+            .then(crate::private::Grasp08Peers::default);
+        let outbound_credential_keys = if config.private_mode {
+            match config.relay_owner_keys() {
+                Ok(keys) => Some(keys),
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "Relay owner key unavailable; outbound GRASP-08 credentials disabled"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let sync_manager = SyncManager::new(
             config.sync_bootstrap_relay_url.clone(),
-            config.domain.clone(),
+            config.service_address(),
             relay_runtime.stores.database.clone(),
             relay_runtime.write_policy.clone(),
             relay_runtime.relay.clone(),
             &config,
             PathBuf::from(config.effective_git_data_path()),
             metrics.as_ref().and_then(|m| m.sync_metrics().cloned()),
+            private_access.clone(),
+            grasp08_peers.clone(),
         );
 
         if config.sync_bootstrap_relay_url.is_some() {
@@ -249,9 +344,44 @@ impl RelayServer {
 
         let mut background_tasks = Vec::new();
 
+        if let Some(task) = relay_identity::spawn_user_index_publication(
+            &config,
+            relay_identity_plan,
+            relay_runtime.relay.clone(),
+            relay_runtime.deletion.clone(),
+        ) {
+            background_tasks.push(task);
+        }
+
         background_tasks.push(tokio::spawn(async move {
             sync_manager.run().await;
         }));
+
+        // Retain a recent durable copy after startup. Restore deliberately
+        // leaves the prior checkpoint in place, and these atomic replacements
+        // bound any later crash loss to one interval.
+        let checkpoint_purgatory = purgatory.clone();
+        let checkpoint_rejected = rejected_events_index.clone();
+        let checkpoint_root = PathBuf::from(config.effective_git_data_path());
+        background_tasks.push(tokio::spawn(async move {
+            let first = tokio::time::Instant::now() + SYNC_STATE_CHECKPOINT_INTERVAL;
+            let mut interval = tokio::time::interval_at(first, SYNC_STATE_CHECKPOINT_INTERVAL);
+            loop {
+                interval.tick().await;
+                let purgatory_path = checkpoint_root.join("purgatory-state.json");
+                if let Err(error) = checkpoint_purgatory.save_to_disk(&purgatory_path) {
+                    warn!(%error, "Failed to checkpoint purgatory state");
+                }
+                let rejected_path = checkpoint_root.join("rejected-events-cache.json");
+                if let Err(error) = checkpoint_rejected.save_to_disk(&rejected_path) {
+                    warn!(%error, "Failed to checkpoint rejected-events cache");
+                }
+            }
+        }));
+        info!(
+            interval_secs = SYNC_STATE_CHECKPOINT_INTERVAL.as_secs(),
+            "Crash-safe sync-state checkpoint task started"
+        );
 
         // Spawn background cleanup task for purgatory entries (60s interval)
         let cleanup_purgatory = purgatory.clone();
@@ -306,14 +436,28 @@ impl RelayServer {
             purgatory.clone(),
             relay_runtime.stores.database.clone(),
             PathBuf::from(config.effective_git_data_path()),
-            Some(config.domain.clone()),
+            Some(config.service_address()),
             Some(relay_runtime.relay.clone()),
             Some(relay_runtime.write_policy.clone()),
             git_naughty_list.clone(),
             OutboundTargetPolicy {
                 allow_non_global: config.sync_allow_non_global_targets,
             },
+            grasp08_peers,
+            outbound_credential_keys,
         ));
+
+        // Check the permanent identifier-family model after migration and
+        // database initialization. The pass is intentionally non-blocking:
+        // remote repair must not make availability depend on listed clone
+        // servers. It also owns filesystem-queued operator requests so all
+        // repair work remains inside the process holding family write leases.
+        background_tasks.push(git::integrity::spawn_integrity_worker(
+            git_storage,
+            sync_ctx.clone(),
+            config.startup_integrity_identifiers.clone(),
+        ));
+        info!("Git storage and authorization-integrity worker started");
 
         // Create throttle manager for rate limiting remote git servers
         // Default: 5 concurrent requests per domain, 60 requests per minute per domain
@@ -345,6 +489,7 @@ impl RelayServer {
             purgatory,
             rejected_events_index,
             repo_init_locks,
+            private_access,
             deletion_cleanup,
             background_tasks,
             git_data_path,
@@ -367,9 +512,9 @@ impl RelayServer {
     /// itself fails), then persist state and tear down background tasks.
     ///
     /// The shutdown sequence mirrors the binary's signal handling: stop the
-    /// holding-cleanup task gracefully, save purgatory state and the
-    /// rejected-events cache to disk, remove placeholder `refs/nostr/`
-    /// refs, and abort the remaining background loops.
+    /// holding-cleanup task gracefully, stop background mutation, save
+    /// purgatory state and the rejected-events cache to disk, and remove
+    /// placeholder `refs/nostr/` refs.
     pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         info!("Starting HTTP server on {}", self.config.bind_address);
 
@@ -384,6 +529,7 @@ impl RelayServer {
             self.lifecycle,
             self.rejected_events_index.clone(),
             self.repo_init_locks,
+            self.private_access,
         );
 
         let result = tokio::select! {

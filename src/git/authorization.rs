@@ -10,16 +10,17 @@
 //! ## Authorization Flow (Efficient Single-Query Approach)
 //!
 //! 1. Fetch announcement and state events for the repository from the relay database
-//! 2. Collect all authorized publishers: announcement authors + listed maintainers
-//! 3. Find the latest state event authored by any authorized publisher
+//! 2. Resolve the selected repository coordinate and compute its confirmed
+//!    maintainer set
+//! 3. Find the latest state event authored by a confirmed maintainer
 //! 4. Validate that the pushed refs match the state event
 //!
 //! ## Authorization Logic
 //!
-//! A pubkey is authorized to publish state events if, for ANY announcement with the
-//! same identifier:
-//! - They are the author of that announcement, OR
-//! - They are listed in the "maintainers" tag of that announcement
+//! Maintainership is reciprocal. A pubkey listed as a maintainer in an
+//! announcement is only *invited*: none of its events are authoritative until
+//! its own announcement for the same identifier lists back an existing
+//! confirmed maintainer. See [`compute_membership`].
 //!
 //! ## Shared Helper Functions
 //!
@@ -51,14 +52,14 @@ use nostr_sdk::prelude::{Kind, PublicKey};
 pub async fn authorize_push(
     database: &SharedDatabase,
     identifier: &str,
-    owner_pubkey: &str,
+    selected_pubkey: &str,
     request_body: &Bytes,
     purgatory: &Arc<Purgatory>,
     repo_path: &std::path::Path,
 ) -> anyhow::Result<AuthorizationResult> {
     debug!(
-        "Authorizing push for {} owned by {} via database query",
-        identifier, owner_pubkey
+        "Authorizing push for {} through selected coordinate {} via database query",
+        identifier, selected_pubkey
     );
 
     // Parse refs from the push request
@@ -129,10 +130,10 @@ pub async fn authorize_push(
             "Found {} non-refs/nostr/ refs - checking state authorization",
             state_refs.len()
         );
-        let auth_result = get_state_authorization_for_specific_owner_repo(
+        let auth_result = get_state_authorization_for_selected_repo(
             database,
             identifier,
-            owner_pubkey,
+            selected_pubkey,
             purgatory,
             &pushed_refs, //it would be better to accept state_refs but thats in different format
             repo_path,
@@ -217,10 +218,7 @@ pub async fn fetch_repository_data_excluding_purgatory(
 ) -> Result<RepositoryData> {
     let filter = Filter::new()
         .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
-        .custom_tag(
-            SingleLetterTag::lowercase(Alphabet::D),
-            identifier.to_string(),
-        );
+        .custom_tag(SingleLetterTag::LOWERCASE_D, identifier.to_string());
 
     let events: Vec<Event> = database
         .query(filter)
@@ -304,212 +302,355 @@ pub async fn fetch_repository_data_with_purgatory(
     Ok(repo_data)
 }
 
+pub fn repository_coordinates_authorized_by(
+    pubkey: &PublicKey,
+    db_repo_data: &RepositoryData,
+) -> Vec<String> {
+    let mut authorized_coordinates = HashSet::new();
+    let collections = collect_state_maintainers_by_coordinate(&db_repo_data.announcements);
+    let pubkey = pubkey.to_hex();
+    for (selected_pubkey, authorized) in collections {
+        if authorized.contains(&pubkey) {
+            authorized_coordinates.insert(selected_pubkey);
+        }
+    }
+    authorized_coordinates.into_iter().collect()
+}
+
+/// Compatibility alias retaining the v3.0 public API.
+#[deprecated(since = "3.0.1", note = "use repository_coordinates_authorized_by")]
 pub fn pubkey_authorised_for_repo_owners(
     pubkey: &PublicKey,
     db_repo_data: &RepositoryData,
 ) -> Vec<String> {
-    let mut repo_owners_authorising_pubkey = HashSet::new();
-    let collections = collect_authorized_maintainers(&db_repo_data.announcements);
-    for (owner, authoised) in collections {
-        if authoised.contains(&pubkey.to_hex()) {
-            repo_owners_authorising_pubkey.insert(owner.to_string());
-        }
-    }
-    repo_owners_authorising_pubkey.iter().cloned().collect()
+    repository_coordinates_authorized_by(pubkey, db_repo_data)
 }
 
-/// Collect authorized maintainers grouped by owner from a set of announcements
+/// Confirmed membership resolved from one selected repository coordinate.
+#[derive(Debug, Default)]
+pub struct RepoMembership {
+    /// Pubkeys whose repository state events are authoritative for this
+    /// selected repository view: the resolved lead or selected
+    /// leadless/legacy root plus every confirmed maintainer.
+    pub state_maintainers: HashSet<String>,
+    /// Pubkeys currently listed as maintainers whose own announcement does
+    /// not yet list back a confirmed maintainer. Their announcements must
+    /// still be fetched and accepted - that is how the relay notices an
+    /// invitation was accepted - but none of their events are authoritative.
+    pub invited: HashSet<String>,
+}
+
+/// Why a selected repository coordinate could not resolve an authority root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MembershipResolutionError {
+    SelectedAnnouncementMissing {
+        selected_pubkey: String,
+    },
+    SelectedAuthorInactive {
+        selected_pubkey: String,
+    },
+    LeadAnnouncementMissing {
+        lead_pubkey: String,
+    },
+    LeadPathIncomplete {
+        at_pubkey: String,
+    },
+    AmbiguousActiveLeads {
+        at_pubkey: String,
+        leads: Vec<String>,
+    },
+    LeadCycle {
+        at_pubkey: String,
+    },
+}
+
+/// Resolve the confirmed maintainer set for a selected repository coordinate.
 ///
-/// For each announcement, returns a map from owner pubkey to authorized maintainers:
-/// - The owner is always included in their own list
-/// - All pubkeys listed in the "maintainers" tag are also included
-/// - **Recursively**: if a maintainer also has an announcement for the same identifier,
-///   their maintainers are included too (transitive closure)
+/// A pubkey listed as a maintainer is only *invited* until its own
+/// announcement for the same identifier lists back a pubkey that is already
+/// a confirmed maintainer (reciprocal acknowledgment). Confirmation is
+/// evaluated as a fixpoint, so maintainers listed by other confirmed
+/// maintainers are reached recursively. The acknowledging announcement must
+/// also assert an active role for its own author: an ended `M`/`m`
+/// self-entry means the pubkey has left, which takes precedence over
+/// assignments in other announcements. An author who appears in no role tag
+/// implicitly asserts maintainership for the repository's entire history.
 ///
-/// This allows looking up who can publish state events for a specific owner's
-/// version of the repository.
+/// An explicit active `M` path is resolved before the fixpoint is seeded. A
+/// self-`M` terminates at the lead; an announcement without an active `M`
+/// seeds its author only when resolution has not already followed an explicit
+/// path. Missing, ambiguous, or cyclic explicit paths grant no authority.
+/// This prevents a removed maintainer's forwarding coordinate from restoring
+/// that signer to the confirmed set.
+fn resolve_membership(
+    announcements: &[RepositoryAnnouncement],
+    selected_pubkey: &str,
+    identifier: &str,
+) -> Result<RepoMembership, MembershipResolutionError> {
+    resolve_membership_tracking(announcements, selected_pubkey, identifier, None)
+}
+
+/// Optionally retain an exact announcement witness for each confirmed member.
+/// Normal membership callers avoid constructing these sets; push authorization
+/// uses them to require persistence of both sides of reciprocal acceptance and
+/// every announcement in an explicit lead path.
+fn resolve_membership_tracking(
+    announcements: &[RepositoryAnnouncement],
+    selected_pubkey: &str,
+    identifier: &str,
+    mut proofs: Option<&mut HashMap<String, HashSet<EventId>>>,
+) -> Result<RepoMembership, MembershipResolutionError> {
+    let find = |pubkey: &str| {
+        announcements
+            .iter()
+            .find(|a| a.event.pubkey.to_hex() == pubkey && a.identifier == identifier)
+    };
+    // Resolve the selected coordinate's explicit lead path before seeding
+    // reciprocal membership. With no active M on the selected announcement,
+    // this is a legacy or deliberately leadless view rooted at the selected
+    // author. Once an explicit path is followed, only an active self-M may
+    // terminate it; incomplete, ambiguous, and cyclic paths fail closed.
+    let mut root = selected_pubkey.to_string();
+    let mut followed_explicit_lead = false;
+    let mut visited = HashSet::new();
+    let mut lead_events = HashSet::new();
+    loop {
+        if !visited.insert(root.clone()) {
+            return Err(MembershipResolutionError::LeadCycle { at_pubkey: root });
+        }
+        let Some(announcement) = find(&root) else {
+            return Err(if followed_explicit_lead {
+                MembershipResolutionError::LeadAnnouncementMissing { lead_pubkey: root }
+            } else {
+                MembershipResolutionError::SelectedAnnouncementMissing {
+                    selected_pubkey: root,
+                }
+            });
+        };
+        if proofs.is_some() {
+            lead_events.insert(announcement.event.id);
+        }
+        let active_leads = announcement.active_leads();
+        match active_leads {
+            [] if !followed_explicit_lead
+                && announcement.announcement_author_is_active_maintainer() =>
+            {
+                break;
+            }
+            [] if !followed_explicit_lead => {
+                return Err(MembershipResolutionError::SelectedAuthorInactive {
+                    selected_pubkey: root,
+                });
+            }
+            [] => {
+                return Err(MembershipResolutionError::LeadPathIncomplete { at_pubkey: root });
+            }
+            // A valid active self-M necessarily makes the announcement
+            // author an active maintainer, so it is a complete terminal.
+            [lead] if lead == &root => break,
+            [lead] if lead != &root => {
+                root = lead.clone();
+                followed_explicit_lead = true;
+            }
+            _ => {
+                return Err(MembershipResolutionError::AmbiguousActiveLeads {
+                    at_pubkey: root,
+                    leads: active_leads.to_vec(),
+                });
+            }
+        }
+    }
+
+    if let Some(proofs) = proofs.as_deref_mut() {
+        proofs.insert(root.clone(), lead_events);
+    }
+    let mut confirmed: HashSet<String> = HashSet::from([root]);
+    // Fixpoint: keep confirming listed pubkeys whose own announcement lists
+    // back an already-confirmed maintainer. The confirmed set only grows, so
+    // the loop terminates.
+    loop {
+        let listed: HashSet<String> = confirmed
+            .iter()
+            .filter_map(|member| find(member))
+            .flat_map(|announcement| announcement.listed_maintainers())
+            .collect();
+
+        let mut progressed = false;
+        for candidate in &listed {
+            if confirmed.contains(candidate) {
+                continue;
+            }
+            let Some(candidate_announcement) = find(candidate) else {
+                continue; // invited: no announcement of their own yet
+            };
+            if !candidate_announcement.announcement_author_is_active_maintainer() {
+                continue; // left: an ended self-role takes precedence
+            }
+            let lists_back = candidate_announcement
+                .listed_maintainers()
+                .iter()
+                .any(|pubkey| confirmed.contains(pubkey));
+            if lists_back {
+                if let Some(proofs) = proofs.as_deref_mut() {
+                    // A candidate may acknowledge a different confirmed member
+                    // from the one inviting it. Both witnesses are necessary.
+                    let inviter = confirmed
+                        .iter()
+                        .filter(|member| {
+                            find(member).is_some_and(|a| a.listed_maintainers().contains(candidate))
+                        })
+                        .min()
+                        .expect("listed candidates have a confirmed inviter");
+                    let acknowledged = candidate_announcement
+                        .listed_maintainers()
+                        .into_iter()
+                        .filter(|member| confirmed.contains(member))
+                        .min()
+                        .expect("reciprocal acceptance has a confirmed acknowledgement");
+                    let mut proof = proofs[inviter].clone();
+                    proof.extend(proofs[&acknowledged].iter().copied());
+                    proof.insert(candidate_announcement.event.id);
+                    proofs.insert(candidate.clone(), proof);
+                }
+                confirmed.insert(candidate.clone());
+                progressed = true;
+            }
+        }
+
+        if !progressed {
+            let invited = listed
+                .into_iter()
+                .filter(|pubkey| !confirmed.contains(pubkey))
+                // A pubkey whose own announcement shows it left is not
+                // invited.
+                .filter(|pubkey| {
+                    find(pubkey).is_none_or(|a| a.announcement_author_is_active_maintainer())
+                })
+                .collect();
+            return Ok(RepoMembership {
+                state_maintainers: confirmed,
+                invited,
+            });
+        }
+    }
+}
+
+/// Compute membership while preserving the fail-closed public shape.
 ///
-/// ## Example
+/// Callers that only need authorization receive an empty membership when the
+/// selected coordinate cannot resolve. The internal resolver retains the
+/// precise failure reason for diagnostics and focused tests.
+pub fn compute_membership(
+    announcements: &[RepositoryAnnouncement],
+    selected_pubkey: &str,
+    identifier: &str,
+) -> RepoMembership {
+    match resolve_membership(announcements, selected_pubkey, identifier) {
+        Ok(membership) => membership,
+        Err(error) => {
+            debug!(
+                selected_pubkey,
+                identifier,
+                ?error,
+                "Membership resolution failed closed"
+            );
+            RepoMembership::default()
+        }
+    }
+}
+
+/// Collect authorized state publishers grouped by selected announcement
+/// coordinate.
 ///
-/// If Alice's announcement lists Bob as maintainer, and Bob's announcement (for the
-/// same identifier) lists Charlie as maintainer, then Alice's authorized set will
-/// be {Alice, Bob, Charlie}.
-pub fn collect_authorized_maintainers(
+/// For each announcement, returns a map from its author pubkey to the pubkeys
+/// whose repository state events are authoritative through that selected
+/// coordinate: the confirmed maintainer set computed by
+/// [`compute_membership`]. Invited pubkeys (listed but without a reciprocal
+/// announcement) are never included. Coordinates with invalid lead
+/// resolution remain present with an empty set so callers fail closed.
+pub fn collect_state_maintainers_by_coordinate(
     announcements: &[RepositoryAnnouncement],
 ) -> HashMap<String, Vec<String>> {
-    let mut by_owner: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_coordinate: HashMap<String, Vec<String>> = HashMap::new();
 
     for announcement in announcements {
-        let owner = announcement.event.pubkey.to_hex();
-        let identifier = &announcement.identifier;
-
-        // Use recursive helper to get all maintainers
-        let mut checked: HashSet<String> = HashSet::new();
-        get_maintainers_recursive(announcements, &owner, identifier, &mut checked);
-
-        by_owner.insert(owner, checked.into_iter().collect());
+        let selected_pubkey = announcement.event.pubkey.to_hex();
+        let maintainers =
+            match resolve_membership(announcements, &selected_pubkey, &announcement.identifier) {
+                Ok(membership) => membership.state_maintainers.into_iter().collect(),
+                Err(error) => {
+                    debug!(
+                        identifier = %announcement.identifier,
+                        selected_pubkey,
+                        ?error,
+                        "Selected repository coordinate has no state authority"
+                    );
+                    Vec::new()
+                }
+            };
+        by_coordinate.insert(selected_pubkey, maintainers);
     }
 
     debug!(
-        "Collected maintainers for {} owners from {} announcements (with recursive expansion)",
-        by_owner.len(),
+        "Collected confirmed state maintainers for {} coordinates from {} announcements",
+        by_coordinate.len(),
         announcements.len()
     );
 
-    by_owner
+    by_coordinate
 }
 
-/// Recursively find all maintainers starting from a pubkey
-///
-/// This follows the pattern from ngit-relay's GetMaintainers function:
-/// - If pubkey already checked, return early (cycle prevention)
-/// - Mark pubkey as checked
-/// - Find the announcement for this pubkey+identifier
-/// - Recursively call for each maintainer listed in that announcement
-/// - The `checked` set accumulates all visited pubkeys
-fn get_maintainers_recursive(
+/// Compatibility alias retaining the v3.0 public API.
+#[deprecated(since = "3.0.1", note = "use collect_state_maintainers_by_coordinate")]
+pub fn collect_authorized_maintainers(
     announcements: &[RepositoryAnnouncement],
-    pubkey: &str,
+) -> HashMap<String, Vec<String>> {
+    collect_state_maintainers_by_coordinate(announcements)
+}
+
+fn authorizing_announcement_ids(
+    announcements: &[RepositoryAnnouncement],
+    selected_pubkey: &str,
     identifier: &str,
-    checked: &mut HashSet<String>,
-) {
-    // Check if this pubkey has already been processed
-    if checked.contains(pubkey) {
-        return; // Already checked - avoid cycles
+    target: Option<&str>,
+) -> Result<HashSet<EventId>> {
+    let mut proofs = HashMap::new();
+    resolve_membership_tracking(
+        announcements,
+        selected_pubkey,
+        identifier,
+        Some(&mut proofs),
+    )
+    .map_err(|error| anyhow::anyhow!("Cannot resolve authorization witness: {error:?}"))?;
+    match target {
+        Some(target) => proofs.remove(target),
+        // A no-op still requires the selected coordinate's lead chain, but no
+        // particular state signer. The root has the smallest witness.
+        None => proofs.into_values().min_by_key(HashSet::len),
     }
-    checked.insert(pubkey.to_string()); // Mark as checked
-
-    // Find the announcement event for this pubkey+identifier
-    let announcement = announcements
-        .iter()
-        .find(|a| a.event.pubkey.to_hex() == pubkey && a.identifier == identifier);
-
-    let Some(announcement) = announcement else {
-        return; // No announcement found for this pubkey
-    };
-
-    // Recursively find maintainers for each listed maintainer
-    for maintainer_pubkey in &announcement.maintainers {
-        get_maintainers_recursive(announcements, maintainer_pubkey, identifier, checked);
-    }
+    .ok_or_else(|| anyhow::anyhow!("No confirmed authorization witness for selected coordinate"))
 }
 
-fn authorizing_announcement_path<'a>(
-    announcements: &'a [RepositoryAnnouncement],
-    current: &str,
-    target: &str,
-    identifier: &str,
-    checked: &mut HashSet<String>,
-) -> Option<Vec<&'a RepositoryAnnouncement>> {
-    if !checked.insert(current.to_string()) {
-        return None;
-    }
-    let announcement = announcements.iter().find(|announcement| {
-        announcement.event.pubkey.to_hex() == current && announcement.identifier == identifier
-    })?;
-
-    if current == target || announcement.maintainers.iter().any(|key| key == target) {
-        return Some(vec![announcement]);
-    }
-
-    for maintainer in &announcement.maintainers {
-        let mut branch_checked = checked.clone();
-        if let Some(mut path) = authorizing_announcement_path(
-            announcements,
-            maintainer,
-            target,
-            identifier,
-            &mut branch_checked,
-        ) {
-            path.insert(0, announcement);
-            return Some(path);
-        }
-    }
-
-    None
-}
-
-/// Find the latest state event authored by an authorized maintainer
-///
-/// Returns the state with the highest created_at timestamp among those
-/// authored by pubkeys in the authorized set.
-pub fn find_latest_authorized_state<'a>(
-    states: &'a [RepositoryState],
-    authorized_pubkeys: &HashSet<String>,
-) -> Option<&'a RepositoryState> {
-    states
-        .iter()
-        .filter(|s| {
-            let pubkey_hex = s.event.pubkey.to_hex();
-            authorized_pubkeys.contains(&pubkey_hex)
-        })
-        .max_by_key(|s| s.event.created_at)
-}
-
-/// Find the latest authorized state for a specific announcement context
-///
-/// This is similar to `find_latest_authorized_state` but considers only
-/// the maintainers authorized for a specific announcement (owner + maintainers),
-/// not the global set across all announcements.
-pub fn find_latest_state_for_announcement<'a>(
-    states: &'a [RepositoryState],
-    announcement: &RepositoryAnnouncement,
-) -> Option<&'a RepositoryState> {
-    // Build the authorized set for this specific announcement
-    let mut authorized = HashSet::new();
-    authorized.insert(announcement.event.pubkey.to_hex());
-    for maintainer in &announcement.maintainers {
-        authorized.insert(maintainer.clone());
-    }
-
-    find_latest_authorized_state(states, &authorized)
-}
-
-/// Check if a state event is the latest for its identifier among given authorized authors
-///
-/// A state is considered "latest" if no other state in the provided list
-/// from an authorized author has a newer timestamp.
-pub fn is_latest_state(
-    state: &RepositoryState,
-    all_states: &[RepositoryState],
-    authorized_pubkeys: &HashSet<String>,
-) -> bool {
-    for other in all_states {
-        // Skip self
-        if other.event.id == state.event.id {
-            continue;
-        }
-        // Only compare against authorized authors
-        if !authorized_pubkeys.contains(&other.event.pubkey.to_hex()) {
-            continue;
-        }
-        // If any authorized state is newer, this is not the latest
-        if other.event.created_at > state.event.created_at {
-            return false;
-        }
-    }
-    true
-}
-
-/// Get the authorization result for a repository scoped to a specific owner
+/// Get the authorization result for a selected repository coordinate.
 ///
 /// Push authorization checks ONLY purgatory for state events. The database represents
 /// the current git state, while purgatory holds the intended future state that pushes
 /// should be authorized against.
 ///
-/// A push to `alice/my-repo` should only consider authorization from alice's
-/// announcement, not bob's announcement for the same identifier.
+/// A push to `alice/my-repo` resolves authority from Alice's selected
+/// coordinate. That coordinate may validly lead to Bob's announcement, but an
+/// unrelated same-identifier component is not considered.
 ///
 /// It:
 /// 1. Fetches announcements for the identifier
-/// 2. Collects authorized maintainers from owner's announcement
+/// 2. Resolves authorized maintainers from the selected coordinate
 /// 3. Checks purgatory for matching state events from authorized maintainers
 ///
 /// Returns an `AuthorizationResult` that indicates whether a push is authorized.
-pub async fn get_state_authorization_for_specific_owner_repo(
+pub async fn get_state_authorization_for_selected_repo(
     database: &SharedDatabase,
     identifier: &str,
-    owner_pubkey: &str,
+    selected_pubkey: &str,
     purgatory: &std::sync::Arc<crate::purgatory::Purgatory>,
     pushed_refs: &[(String, String, String)],
     repo_path: &std::path::Path,
@@ -527,16 +668,16 @@ pub async fn get_state_authorization_for_specific_owner_repo(
         ));
     }
 
-    // Collect authorized maintainers grouped by owner from all announcements
-    let by_owner = collect_authorized_maintainers(&repo_data.announcements);
+    // Collect authorized maintainers grouped by selected coordinate.
+    let by_coordinate = collect_state_maintainers_by_coordinate(&repo_data.announcements);
 
-    // Look up the authorized set for this specific owner
-    let authorized: HashSet<String> = match by_owner.get(owner_pubkey) {
+    // Look up the authorized set resolved from this specific coordinate.
+    let authorized: HashSet<String> = match by_coordinate.get(selected_pubkey) {
         Some(maintainers) => maintainers.iter().cloned().collect(),
         None => {
             return Ok(AuthorizationResult::denied(format!(
-                "No repository announcement found for owner {}",
-                owner_pubkey
+                "No repository announcement found for selected coordinate {}",
+                selected_pubkey
             )));
         }
     };
@@ -548,10 +689,10 @@ pub async fn get_state_authorization_for_specific_owner_repo(
     }
 
     debug!(
-        "Found {} authorized maintainers for repository {} (owner: {})",
+        "Found {} authorized maintainers for repository {} (selected coordinate: {})",
         authorized.len(),
         identifier,
-        owner_pubkey
+        selected_pubkey
     );
 
     let purgatory_announcement_ids: HashSet<EventId> = purgatory
@@ -559,19 +700,22 @@ pub async fn get_state_authorization_for_specific_owner_repo(
         .into_iter()
         .map(|entry| entry.event.id)
         .collect();
-    let authorizing_purgatory_announcements = |target: &str| {
-        authorizing_announcement_path(
+    let authorizing_purgatory_announcements = |target: Option<&str>| -> Result<Vec<Event>> {
+        let required_ids = authorizing_announcement_ids(
             &repo_data.announcements,
-            owner_pubkey,
-            target,
+            selected_pubkey,
             identifier,
-            &mut HashSet::new(),
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|announcement| purgatory_announcement_ids.contains(&announcement.event.id))
-        .map(|announcement| announcement.event.clone())
-        .collect::<Vec<_>>()
+            target,
+        )?;
+        Ok(repo_data
+            .announcements
+            .iter()
+            .filter(|announcement| {
+                required_ids.contains(&announcement.event.id)
+                    && purgatory_announcement_ids.contains(&announcement.event.id)
+            })
+            .map(|announcement| announcement.event.clone())
+            .collect())
     };
 
     // Accept pushes where all refs are already at the desired state (old_oid == new_oid)
@@ -583,15 +727,15 @@ pub async fn get_state_authorization_for_specific_owner_repo(
 
         if all_refs_unchanged {
             debug!(
-                "All pushed refs unchanged (old_oid == new_oid) for {} owned by {}, accepting without purgatory check",
-                identifier, owner_pubkey
+                "All pushed refs unchanged (old_oid == new_oid) for {} through selected coordinate {}, accepting without purgatory check",
+                identifier, selected_pubkey
             );
             return Ok(AuthorizationResult {
                 authorized: true,
                 reason: "Push accepted: all refs already at desired state (no-op)".to_string(),
                 state: None,
                 maintainers: authorized.into_iter().collect(),
-                purgatory_events: authorizing_purgatory_announcements(owner_pubkey),
+                purgatory_events: authorizing_purgatory_announcements(None)?,
             });
         }
     }
@@ -654,7 +798,7 @@ pub async fn get_state_authorization_for_specific_owner_repo(
                 // also extends the announcement's expiry. The repo is actively receiving
                 // git data, so the announcement should not expire prematurely.
                 // This also revives soft-expired announcements (recreates bare repo).
-                if let Ok(owner_pk) = PublicKey::parse(owner_pubkey) {
+                if let Ok(owner_pk) = PublicKey::parse(selected_pubkey) {
                     if purgatory.has_purgatory_announcement(&owner_pk, identifier) {
                         purgatory.extend_announcement_expiry(
                             &owner_pk,
@@ -663,14 +807,14 @@ pub async fn get_state_authorization_for_specific_owner_repo(
                         );
                         debug!(
                             identifier = %identifier,
-                            owner = %owner_pubkey,
+                            selected_pubkey,
                             "Extended purgatory announcement expiry due to git push authorization"
                         );
                     }
                 }
 
                 let mut purgatory_events =
-                    authorizing_purgatory_announcements(&latest_authorized.pubkey.to_hex());
+                    authorizing_purgatory_announcements(Some(&latest_authorized.pubkey.to_hex()))?;
                 purgatory_events.push(latest_authorized.clone());
 
                 return Ok(AuthorizationResult {
@@ -775,6 +919,33 @@ pub async fn get_state_authorization_for_specific_owner_repo(
     ))
 }
 
+/// Compatibility alias retaining the v3.0 public API.
+///
+/// The legacy `owner_pubkey` argument is the selected announcement coordinate;
+/// it never grants implicit authority to that signer.
+#[deprecated(
+    since = "3.0.1",
+    note = "use get_state_authorization_for_selected_repo"
+)]
+pub async fn get_state_authorization_for_specific_owner_repo(
+    database: &SharedDatabase,
+    identifier: &str,
+    owner_pubkey: &str,
+    purgatory: &std::sync::Arc<crate::purgatory::Purgatory>,
+    pushed_refs: &[(String, String, String)],
+    repo_path: &std::path::Path,
+) -> Result<AuthorizationResult> {
+    get_state_authorization_for_selected_repo(
+        database,
+        identifier,
+        owner_pubkey,
+        purgatory,
+        pushed_refs,
+        repo_path,
+    )
+    .await
+}
+
 /// Result of authorization check
 #[derive(Debug)]
 pub struct AuthorizationResult {
@@ -791,17 +962,6 @@ pub struct AuthorizationResult {
 }
 
 impl AuthorizationResult {
-    /// Create a successful authorization result
-    pub fn authorized(state: RepositoryState, maintainers: Vec<String>) -> Self {
-        Self {
-            authorized: true,
-            reason: "Push matches latest authorized state".to_string(),
-            state: Some(state),
-            maintainers,
-            purgatory_events: vec![],
-        }
-    }
-
     /// Create a denied authorization result
     pub fn denied(reason: impl Into<String>) -> Self {
         Self {
@@ -811,169 +971,6 @@ impl AuthorizationResult {
             maintainers: vec![],
             purgatory_events: vec![],
         }
-    }
-}
-
-/// Authorization context for push operations
-pub struct AuthorizationContext {
-    /// Events fetched from the relay (announcements and states)
-    events: Vec<Event>,
-}
-
-impl AuthorizationContext {
-    /// Create a new authorization context from fetched events
-    pub fn new(events: Vec<Event>) -> Self {
-        Self { events }
-    }
-
-    /// Create a filter to fetch announcement and state events for a repository
-    ///
-    /// This matches the reference implementation's filter logic
-    pub fn create_filter(identifier: &str) -> Filter {
-        Filter::new()
-            .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
-            .custom_tag(
-                SingleLetterTag::lowercase(Alphabet::D),
-                identifier.to_string(),
-            )
-    }
-
-    /// Get the latest authorized state for a repository
-    ///
-    /// This implements the GRASP-01 requirement using an efficient single-query approach:
-    /// - Collect all authorized publishers from announcements
-    /// - Find the latest state event from any authorized publisher
-    ///
-    /// No owner_pubkey needed - authorization is determined by announcements themselves.
-    pub fn get_authorized_state(&self, identifier: &str) -> Result<AuthorizationResult> {
-        // Collect all authorized publishers (single pass through announcements)
-        let authorized_publishers = self.get_authorized_publishers(identifier);
-
-        if authorized_publishers.is_empty() {
-            return Ok(AuthorizationResult::denied(
-                "No repository announcement found",
-            ));
-        }
-
-        debug!(
-            "Found {} authorized publishers for repository {}: {:?}",
-            authorized_publishers.len(),
-            identifier,
-            authorized_publishers
-        );
-
-        // Find the latest state event from any authorized publisher
-        let mut latest_state: Option<RepositoryState> = None;
-        let mut latest_timestamp = Timestamp::from(0);
-
-        for event in &self.events {
-            // Check if it's a repository state event
-            if event.kind != Kind::RepoState {
-                continue;
-            }
-
-            // Check if from an authorized publisher
-            let pubkey_hex = event.pubkey.to_hex();
-            if !authorized_publishers.contains(&pubkey_hex) {
-                debug!(
-                    "Skipping state event from unauthorized publisher: {}",
-                    pubkey_hex
-                );
-                continue;
-            }
-
-            // Try to parse the state
-            if let Ok(state) = RepositoryState::from_event(event.clone()) {
-                // Check identifier matches
-                if state.identifier != identifier {
-                    continue;
-                }
-
-                // Check if this is the latest
-                if event.created_at > latest_timestamp {
-                    latest_timestamp = event.created_at;
-                    latest_state = Some(state);
-                }
-            }
-        }
-
-        match latest_state {
-            Some(state) => Ok(AuthorizationResult::authorized(
-                state,
-                authorized_publishers.into_iter().collect(),
-            )),
-            None => Ok(AuthorizationResult::denied(
-                "No state event found from authorized publishers",
-            )),
-        }
-    }
-
-    /// Get all pubkeys authorized to publish state for an identifier
-    ///
-    /// A pubkey is authorized if for ANY announcement with the same identifier:
-    /// - They are the author of that announcement, OR
-    /// - They are listed in the "maintainers" tag of that announcement
-    ///
-    /// This is a simple O(n) single pass - no recursion needed.
-    fn get_authorized_publishers(&self, identifier: &str) -> HashSet<String> {
-        let mut authorized = HashSet::new();
-
-        for event in &self.events {
-            // Only look at announcements
-            if event.kind != Kind::GitRepoAnnouncement {
-                continue;
-            }
-
-            // Try to parse and check identifier
-            if let Ok(announcement) = RepositoryAnnouncement::from_event(event.clone()) {
-                if announcement.identifier != identifier {
-                    continue;
-                }
-
-                // Announcement author is authorized
-                authorized.insert(event.pubkey.to_hex());
-
-                // All listed maintainers are also authorized
-                for maintainer in &announcement.maintainers {
-                    authorized.insert(maintainer.clone());
-                }
-            }
-        }
-
-        authorized
-    }
-
-    /// Check if a specific pubkey is authorized to publish state for an identifier
-    ///
-    /// A pubkey is authorized if for ANY announcement with the same identifier:
-    /// - They are the author of that announcement, OR
-    /// - They are listed in the "maintainers" tag of that announcement
-    #[allow(dead_code)]
-    pub fn is_state_authorized(&self, state_pubkey: &str, identifier: &str) -> bool {
-        for event in &self.events {
-            // Only look at announcements
-            if event.kind != Kind::GitRepoAnnouncement {
-                continue;
-            }
-
-            // Try to parse and check identifier
-            if let Ok(announcement) = RepositoryAnnouncement::from_event(event.clone()) {
-                if announcement.identifier != identifier {
-                    continue;
-                }
-
-                // Check 1: Is state author the announcement author?
-                if event.pubkey.to_hex() == state_pubkey {
-                    return true;
-                }
-
-                // Check 2: Is state author in this announcement's maintainers?
-                if announcement.maintainers.contains(&state_pubkey.to_string()) {
-                    return true;
-                }
-            }
-        }
-        false
     }
 }
 
@@ -1525,126 +1522,683 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn test_authorized_publishers_single_owner() {
-        let alice = create_test_keys();
-        let identifier = "test-repo";
+    fn parse(event: Event) -> RepositoryAnnouncement {
+        RepositoryAnnouncement::from_event(event).unwrap()
+    }
 
-        let announcement = create_announcement_event(&alice, identifier, &[]);
-        let events = vec![announcement];
-
-        let ctx = AuthorizationContext::new(events);
-
-        // Alice should be authorized
-        assert!(ctx.is_state_authorized(&alice.public_key().to_hex(), identifier));
+    fn hex(keys: &Keys) -> String {
+        keys.public_key().to_hex()
     }
 
     #[test]
-    fn test_authorized_publishers_with_listed_maintainer() {
+    fn promotion_witness_includes_both_sides_of_reciprocal_acceptance() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let unrelated = create_test_keys();
+        let identifier = "reciprocal-witness";
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, identifier, &[&alice])),
+            parse(create_announcement_event(&unrelated, identifier, &[])),
+        ];
+        let proof = authorizing_announcement_ids(
+            &announcements,
+            &hex(&alice),
+            identifier,
+            Some(&hex(&bob)),
+        )
+        .unwrap();
+        assert_eq!(
+            proof,
+            HashSet::from([announcements[0].event.id, announcements[1].event.id,])
+        );
+        assert_eq!(
+            authorizing_announcement_ids(&announcements, &hex(&alice), identifier, None).unwrap(),
+            HashSet::from([announcements[0].event.id]),
+            "no-op pushes need not wait for unrelated maintainer announcements",
+        );
+    }
+
+    #[test]
+    fn promotion_witness_retains_distinct_invitation_and_acknowledgement_paths() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let carol = create_test_keys();
+        let dave = create_test_keys();
+        let identifier = "branched-witness";
+        let announcements = vec![
+            parse(create_announcement_event(
+                &alice,
+                identifier,
+                &[&bob, &carol],
+            )),
+            parse(create_announcement_event(
+                &bob,
+                identifier,
+                &[&alice, &dave],
+            )),
+            parse(create_announcement_event(&carol, identifier, &[&alice])),
+            parse(create_announcement_event(&dave, identifier, &[&carol])),
+        ];
+        let proof = authorizing_announcement_ids(
+            &announcements,
+            &hex(&alice),
+            identifier,
+            Some(&hex(&dave)),
+        )
+        .unwrap();
+        assert_eq!(proof, announcements.iter().map(|a| a.event.id).collect());
+        // Every event in this witness is necessary to establish Dave's role.
+        for omitted in &proof {
+            let retained: Vec<_> = announcements
+                .iter()
+                .filter(|a| a.event.id != *omitted)
+                .cloned()
+                .collect();
+            assert!(authorizing_announcement_ids(
+                &retained,
+                &hex(&alice),
+                identifier,
+                Some(&hex(&dave)),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn promotion_witness_preserves_v3_selected_lead_authority() {
+        let lead = create_test_keys();
+        let intermediate = create_test_keys();
+        let former = create_test_keys();
+        let identifier = "selected-lead-witness";
+        let announcements = vec![
+            parse(create_role_announcement(
+                &lead,
+                identifier,
+                &[("M", vec![hex(&lead)])],
+            )),
+            parse(create_role_announcement(
+                &intermediate,
+                identifier,
+                &[("M", vec![hex(&lead)])],
+            )),
+            parse(create_role_announcement(
+                &former,
+                identifier,
+                &[("M", vec![hex(&intermediate)])],
+            )),
+        ];
+        let expected: HashSet<_> = announcements.iter().map(|a| a.event.id).collect();
+        assert_eq!(
+            authorizing_announcement_ids(
+                &announcements,
+                &hex(&former),
+                identifier,
+                Some(&hex(&lead)),
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            authorizing_announcement_ids(&announcements, &hex(&former), identifier, None,).unwrap(),
+            expected
+        );
+        assert!(
+            authorizing_announcement_ids(
+                &announcements,
+                &hex(&former),
+                identifier,
+                Some(&hex(&former)),
+            )
+            .is_err(),
+            "selecting a former maintainer must not restore its authority"
+        );
+    }
+
+    #[test]
+    fn promotion_witness_rejects_unaccepted_invitations_and_invalid_lead_paths() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "invalid-witness";
+        let invited = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, identifier, &[])),
+        ];
+        assert!(
+            authorizing_announcement_ids(&invited, &hex(&alice), identifier, Some(&hex(&bob)),)
+                .is_err()
+        );
+
+        let cycle = vec![
+            parse(create_role_announcement(
+                &alice,
+                identifier,
+                &[("M", vec![hex(&bob)])],
+            )),
+            parse(create_role_announcement(
+                &bob,
+                identifier,
+                &[("M", vec![hex(&alice)])],
+            )),
+        ];
+        assert!(authorizing_announcement_ids(&cycle, &hex(&alice), identifier, None).is_err());
+        assert!(authorizing_announcement_ids(&cycle[..1], &hex(&alice), identifier, None).is_err());
+    }
+
+    #[test]
+    fn test_selected_legacy_author_is_sole_state_maintainer() {
+        let alice = create_test_keys();
+        let identifier = "test-repo";
+        let announcements = vec![parse(create_announcement_event(&alice, identifier, &[]))];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert_eq!(membership.state_maintainers, HashSet::from([hex(&alice)]));
+        assert!(membership.invited.is_empty());
+    }
+
+    #[test]
+    fn test_missing_selected_announcement_means_no_membership() {
         let alice = create_test_keys();
         let bob = create_test_keys();
         let identifier = "test-repo";
 
-        // Alice lists Bob as maintainer
-        let alice_announcement = create_announcement_event(&alice, identifier, &[&bob]);
+        // Only Bob has announced; Alice's selected coordinate cannot resolve.
+        let announcements = vec![parse(create_announcement_event(&bob, identifier, &[]))];
 
-        let events = vec![alice_announcement];
-        let ctx = AuthorizationContext::new(events);
-
-        // Both Alice and Bob should be authorized
-        assert!(ctx.is_state_authorized(&alice.public_key().to_hex(), identifier));
-        assert!(ctx.is_state_authorized(&bob.public_key().to_hex(), identifier));
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.is_empty());
+        assert!(membership.invited.is_empty());
+        assert_eq!(
+            resolve_membership(&announcements, &hex(&alice), identifier).unwrap_err(),
+            MembershipResolutionError::SelectedAnnouncementMissing {
+                selected_pubkey: hex(&alice)
+            }
+        );
     }
 
     #[test]
-    fn test_authorized_publishers_multiple_announcements() {
+    fn test_listed_maintainer_without_announcement_is_invited() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice lists Bob, but Bob has published no announcement
+        let announcements = vec![parse(create_announcement_event(
+            &alice,
+            identifier,
+            &[&bob],
+        ))];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(!membership.state_maintainers.contains(&hex(&bob)));
+        assert!(membership.invited.contains(&hex(&bob)));
+
+        let by_coordinate = collect_state_maintainers_by_coordinate(&announcements);
+        assert!(!by_coordinate[&hex(&alice)].contains(&hex(&bob)));
+    }
+
+    #[test]
+    fn test_reciprocal_maintainer_is_confirmed() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, identifier, &[&alice])),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.contains(&hex(&alice)));
+        assert!(membership.state_maintainers.contains(&hex(&bob)));
+        assert!(membership.invited.is_empty());
+    }
+
+    #[test]
+    fn test_non_reciprocal_announcement_stays_invited() {
         let alice = create_test_keys();
         let bob = create_test_keys();
         let charlie = create_test_keys();
         let identifier = "test-repo";
 
-        // Alice lists Bob, Bob lists Charlie
-        let alice_announcement = create_announcement_event(&alice, identifier, &[&bob]);
-        let bob_announcement = create_announcement_event(&bob, identifier, &[&charlie]);
+        // Bob announced the same identifier but does not list Alice back
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, identifier, &[&charlie])),
+        ];
 
-        let events = vec![alice_announcement, bob_announcement];
-        let ctx = AuthorizationContext::new(events);
-
-        // All three should be authorized (Alice, Bob from announcements; Bob, Charlie from maintainers)
-        assert!(ctx.is_state_authorized(&alice.public_key().to_hex(), identifier));
-        assert!(ctx.is_state_authorized(&bob.public_key().to_hex(), identifier));
-        assert!(ctx.is_state_authorized(&charlie.public_key().to_hex(), identifier));
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(!membership.state_maintainers.contains(&hex(&bob)));
+        assert!(membership.invited.contains(&hex(&bob)));
     }
 
     #[test]
-    fn test_unauthorized_pubkey() {
-        let alice = create_test_keys();
-        let bob = create_test_keys();
-        let eve = create_test_keys(); // Not authorized
-        let identifier = "test-repo";
-
-        // Alice lists Bob as maintainer
-        let alice_announcement = create_announcement_event(&alice, identifier, &[&bob]);
-
-        let events = vec![alice_announcement];
-        let ctx = AuthorizationContext::new(events);
-
-        // Eve should NOT be authorized
-        assert!(!ctx.is_state_authorized(&eve.public_key().to_hex(), identifier));
-    }
-
-    #[test]
-    fn test_get_authorized_state_with_maintainer() {
+    fn test_reciprocal_announcement_for_other_identifier_stays_invited() {
         let alice = create_test_keys();
         let bob = create_test_keys();
         let identifier = "test-repo";
 
-        let announcement = create_announcement_event(&alice, identifier, &[&bob]);
+        // Bob lists Alice back, but under a different identifier
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, "other-repo", &[&alice])),
+        ];
 
-        // Bob publishes a state event
-        let state = create_state_event(&bob, identifier, &[("main", "abc123")]);
-
-        let events = vec![announcement, state];
-        let ctx = AuthorizationContext::new(events);
-
-        let result = ctx.get_authorized_state(identifier).unwrap();
-
-        assert!(result.authorized);
-        assert!(result.state.is_some());
-        let state = result.state.unwrap();
-        assert_eq!(state.get_branch_commit("main"), Some("abc123"));
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(!membership.state_maintainers.contains(&hex(&bob)));
+        assert!(membership.invited.contains(&hex(&bob)));
     }
 
     #[test]
-    fn test_get_authorized_state_no_announcement() {
-        let identifier = "test-repo";
-
-        let events = vec![];
-        let ctx = AuthorizationContext::new(events);
-
-        let result = ctx.get_authorized_state(identifier).unwrap();
-
-        assert!(!result.authorized);
-        assert_eq!(result.reason, "No repository announcement found");
-    }
-
-    #[test]
-    fn test_get_authorized_state_no_state_event() {
+    fn test_recursive_reciprocal_chain_confirmed() {
         let alice = create_test_keys();
+        let bob = create_test_keys();
+        let charlie = create_test_keys();
         let identifier = "test-repo";
 
-        let announcement = create_announcement_event(&alice, identifier, &[]);
+        // Alice <-> Bob, Bob -> Charlie, Charlie -> Bob
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(
+                &bob,
+                identifier,
+                &[&alice, &charlie],
+            )),
+            parse(create_announcement_event(&charlie, identifier, &[&bob])),
+        ];
 
-        let events = vec![announcement];
-        let ctx = AuthorizationContext::new(events);
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.contains(&hex(&alice)));
+        assert!(membership.state_maintainers.contains(&hex(&bob)));
+        assert!(membership.state_maintainers.contains(&hex(&charlie)));
+    }
 
-        let result = ctx.get_authorized_state(identifier).unwrap();
+    #[test]
+    fn test_mutual_listing_without_owner_link_stays_invited() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let charlie = create_test_keys();
+        let identifier = "test-repo";
 
-        assert!(!result.authorized);
+        // Bob and Charlie list each other but neither lists Alice: a mutual
+        // clique disconnected from the owner never becomes confirmed.
+        let announcements = vec![
+            parse(create_announcement_event(&alice, identifier, &[&bob])),
+            parse(create_announcement_event(&bob, identifier, &[&charlie])),
+            parse(create_announcement_event(&charlie, identifier, &[&bob])),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert_eq!(membership.state_maintainers, HashSet::from([hex(&alice)]));
+        assert!(membership.invited.contains(&hex(&bob)));
+    }
+
+    /// Build an announcement using NIP-34 indexed role tags.
+    /// Each entry is (tag name, values) where values start with the pubkey
+    /// followed by optional history timestamps.
+    fn create_role_announcement(
+        keys: &Keys,
+        identifier: &str,
+        roles: &[(&str, Vec<String>)],
+    ) -> Event {
+        let mut tags = vec![Tag::custom("d", vec![identifier.to_string()])];
+        for (name, values) in roles {
+            tags.push(Tag::custom(*name, values.clone()));
+        }
+        tags.push(Tag::custom(
+            "clone",
+            vec!["https://example.com/test.git".to_string()],
+        ));
+        tags.push(Tag::custom("relays", vec!["wss://example.com".to_string()]));
+
+        EventBuilder::new(Kind::GitRepoAnnouncement, "Test repo")
+            .tags(tags)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_role_tag_maintainer_confirmed_when_reciprocal() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        let announcements = vec![
+            parse(create_role_announcement(
+                &alice,
+                identifier,
+                &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+            )),
+            parse(create_role_announcement(
+                &bob,
+                identifier,
+                &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+            )),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.contains(&hex(&bob)));
+
+        let selected_from_bob = compute_membership(&announcements, &hex(&bob), identifier);
         assert_eq!(
-            result.reason,
-            "No state event found from authorized publishers"
+            selected_from_bob.state_maintainers,
+            membership.state_maintainers
         );
+    }
+
+    #[test]
+    fn test_ended_selected_author_has_no_state_authority() {
+        let alice = create_test_keys();
+        let identifier = "test-repo";
+
+        let announcements = vec![parse(create_role_announcement(
+            &alice,
+            identifier,
+            &[("m", vec![hex(&alice), "100".to_string(), "200".to_string()])],
+        ))];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.is_empty());
+        assert!(membership.invited.is_empty());
+        assert_eq!(
+            resolve_membership(&announcements, &hex(&alice), identifier).unwrap_err(),
+            MembershipResolutionError::SelectedAuthorInactive {
+                selected_pubkey: hex(&alice)
+            }
+        );
+    }
+
+    #[test]
+    fn test_removed_selected_maintainer_resolves_lead_without_regaining_authority() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice no longer assigns Bob. Bob's still-active acceptance and M
+        // redirect keep the coordinate attached to Alice, but do not seed Bob
+        // as a maintainer of a separate same-identifier repository.
+        let announcements = vec![
+            parse(create_role_announcement(
+                &alice,
+                identifier,
+                &[("M", vec![hex(&alice)])],
+            )),
+            parse(create_role_announcement(
+                &bob,
+                identifier,
+                &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+            )),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&bob), identifier);
+        assert_eq!(membership.state_maintainers, HashSet::from([hex(&alice)]));
+
+        let repo_data = RepositoryData {
+            announcements,
+            states: Vec::new(),
+        };
+        assert!(repository_coordinates_authorized_by(&bob.public_key(), &repo_data).is_empty());
+        assert_eq!(
+            repository_coordinates_authorized_by(&alice.public_key(), &repo_data)
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from([hex(&alice), hex(&bob)])
+        );
+    }
+
+    #[test]
+    fn test_incomplete_ambiguous_or_cyclic_lead_path_grants_no_state_authority() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        let bob_announcement = parse(create_role_announcement(
+            &bob,
+            identifier,
+            &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+        ));
+        let missing_lead = resolve_membership(
+            std::slice::from_ref(&bob_announcement),
+            &hex(&bob),
+            identifier,
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_lead,
+            MembershipResolutionError::LeadAnnouncementMissing {
+                lead_pubkey: hex(&alice)
+            }
+        );
+
+        let lead_without_active_m = parse(create_announcement_event(&alice, identifier, &[]));
+        let incomplete = resolve_membership(
+            &[bob_announcement.clone(), lead_without_active_m],
+            &hex(&bob),
+            identifier,
+        )
+        .unwrap_err();
+        assert_eq!(
+            incomplete,
+            MembershipResolutionError::LeadPathIncomplete {
+                at_pubkey: hex(&alice)
+            }
+        );
+
+        let ambiguous = parse(create_role_announcement(
+            &alice,
+            identifier,
+            &[("M", vec![hex(&alice)]), ("M", vec![hex(&bob)])],
+        ));
+        let ambiguous_lead =
+            resolve_membership(&[ambiguous], &hex(&alice), identifier).unwrap_err();
+        assert_eq!(
+            ambiguous_lead,
+            MembershipResolutionError::AmbiguousActiveLeads {
+                at_pubkey: hex(&alice),
+                leads: vec![hex(&alice), hex(&bob)],
+            }
+        );
+
+        let alice_announcement = parse(create_role_announcement(
+            &alice,
+            identifier,
+            &[("M", vec![hex(&bob)]), ("m", vec![hex(&alice)])],
+        ));
+        let cycle = resolve_membership(
+            &[alice_announcement, bob_announcement],
+            &hex(&alice),
+            identifier,
+        )
+        .unwrap_err();
+        assert_eq!(
+            cycle,
+            MembershipResolutionError::LeadCycle {
+                at_pubkey: hex(&alice)
+            }
+        );
+    }
+
+    #[test]
+    fn test_explicit_leadless_roles_still_root_selected_authority() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        let announcements = vec![
+            parse(create_role_announcement(
+                &alice,
+                identifier,
+                &[("m", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+            )),
+            parse(create_role_announcement(
+                &bob,
+                identifier,
+                &[("m", vec![hex(&bob)]), ("m", vec![hex(&alice)])],
+            )),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert_eq!(
+            membership.state_maintainers,
+            HashSet::from([hex(&alice), hex(&bob)])
+        );
+    }
+
+    #[test]
+    fn test_ended_role_is_no_longer_maintainer() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice's announcement records Bob's co-maintainer role as ended
+        let alice_announcement = create_role_announcement(
+            &alice,
+            identifier,
+            &[
+                ("M", vec![hex(&alice)]),
+                (
+                    "m",
+                    vec![hex(&bob), "0".to_string(), "1700000000".to_string()],
+                ),
+            ],
+        );
+        // Bob still lists himself and Alice as active
+        let bob_announcement = create_role_announcement(
+            &bob,
+            identifier,
+            &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+        );
+
+        let announcements = vec![parse(alice_announcement), parse(bob_announcement)];
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(!membership.state_maintainers.contains(&hex(&bob)));
+        assert!(
+            !membership.invited.contains(&hex(&bob)),
+            "an ended role must not be treated as an open invitation"
+        );
+    }
+
+    #[test]
+    fn test_returning_maintainer_history_is_active() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Odd element count: added, removed, then added again
+        let alice_announcement = create_role_announcement(
+            &alice,
+            identifier,
+            &[
+                ("M", vec![hex(&alice)]),
+                (
+                    "m",
+                    vec![
+                        hex(&bob),
+                        "100".to_string(),
+                        "200".to_string(),
+                        "300".to_string(),
+                    ],
+                ),
+            ],
+        );
+        let bob_announcement = create_role_announcement(
+            &bob,
+            identifier,
+            &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+        );
+
+        let announcements = vec![parse(alice_announcement), parse(bob_announcement)];
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.contains(&hex(&bob)));
+    }
+
+    #[test]
+    fn test_self_leave_takes_precedence() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice still lists Bob as active
+        let alice_announcement = create_role_announcement(
+            &alice,
+            identifier,
+            &[("M", vec![hex(&alice)]), ("m", vec![hex(&bob)])],
+        );
+        // Bob ended his own role: he has left
+        let bob_announcement = create_role_announcement(
+            &bob,
+            identifier,
+            &[
+                ("M", vec![hex(&alice)]),
+                (
+                    "m",
+                    vec![hex(&bob), "0".to_string(), "1700000000".to_string()],
+                ),
+            ],
+        );
+
+        let announcements = vec![parse(alice_announcement), parse(bob_announcement)];
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(!membership.state_maintainers.contains(&hex(&bob)));
+        assert!(!membership.invited.contains(&hex(&bob)));
+    }
+
+    #[test]
+    fn test_moderator_is_not_a_state_maintainer() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice lists Bob as moderator; Bob acknowledges with a matching
+        // self-`o` and lists the lead. Moderators are not maintainers: Bob
+        // is neither state-authorized nor treated as an open invitation.
+        let announcements = vec![
+            parse(create_role_announcement(
+                &alice,
+                identifier,
+                &[("M", vec![hex(&alice)]), ("o", vec![hex(&bob)])],
+            )),
+            parse(create_role_announcement(
+                &bob,
+                identifier,
+                &[("M", vec![hex(&alice)]), ("o", vec![hex(&bob)])],
+            )),
+        ];
+
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert_eq!(membership.state_maintainers, HashSet::from([hex(&alice)]));
+        assert!(membership.invited.is_empty());
+    }
+
+    #[test]
+    fn test_subordinate_fork_marker_does_not_block_acceptance() {
+        let alice = create_test_keys();
+        let bob = create_test_keys();
+        let identifier = "test-repo";
+
+        // Alice invites Bob; Bob's announcement carries a `u` (subordinate
+        // fork) tag. Per NIP-34 `u` has no effect on maintainership, so
+        // Bob's listing of Alice still acknowledges the invitation.
+        let alice_announcement = create_announcement_event(&alice, identifier, &[&bob]);
+        let mut tags = vec![
+            Tag::custom("d", vec![identifier.to_string()]),
+            Tag::custom("maintainers", vec![hex(&alice)]),
+            Tag::custom("u", vec![format!("30617:{}:{}", hex(&alice), identifier)]),
+        ];
+        tags.push(Tag::custom(
+            "clone",
+            vec!["https://example.com/test.git".to_string()],
+        ));
+        tags.push(Tag::custom("relays", vec!["wss://example.com".to_string()]));
+        let bob_announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "Test repo")
+            .tags(tags)
+            .finalize(&bob)
+            .unwrap();
+
+        let announcements = vec![parse(alice_announcement), parse(bob_announcement)];
+        let membership = compute_membership(&announcements, &hex(&alice), identifier);
+        assert!(membership.state_maintainers.contains(&hex(&bob)));
+        assert!(!membership.invited.contains(&hex(&bob)));
     }
 
     #[test]

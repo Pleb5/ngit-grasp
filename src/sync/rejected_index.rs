@@ -82,8 +82,8 @@
 //! );
 //!
 //! // Re-process `hot_events` immediately. For candidate IDs without a full
-//! // hot-cache event, request that exact event from the recursive maintainer
-//! // relay chain. Keep each entry indexed until policy processing succeeds,
+//! // hot-cache event, request that exact event from the maintainer-discovery
+//! // relay dependencies. Keep each entry indexed until processing succeeds,
 //! // then call `index.remove(&event_id)`.
 //! ```
 
@@ -93,6 +93,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Hard bounds for dependency-sensitive related events retained across restarts.
+///
+/// Full events are required for immediate re-processing, but relay-controlled
+/// payloads must not turn dependency recovery into an unbounded memory or
+/// checkpoint sink. Oversized events remain eligible for a later broad fetch.
+const RELATED_MAX_ENTRIES: usize = 1_024;
+const RELATED_MAX_SERIALIZED_BYTES: usize = 8 * 1024 * 1024;
+const RELATED_MAX_EVENT_BYTES: usize = 128 * 1024;
+pub(crate) const RELATED_RETRY_CLOSURE_LIMIT: usize = 512;
 
 /// Type of event stored in the rejected events index
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +215,208 @@ struct SerializableColdIndex {
     entries: HashMap<EventId, SerializableColdIndexEntry>,
 }
 
+/// Entry in the unrecoverable index (metadata only)
+///
+/// Note: event_id is stored as the HashMap key, not in this struct
+#[derive(Debug, Clone)]
+struct UnrecoverableEntry {
+    kind: u16,
+    rejected_at: Instant,
+}
+
+/// Serializable version of UnrecoverableEntry for persistence
+///
+/// Converts Instant to Duration offset from saved_at time
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializableUnrecoverableEntry {
+    kind: u16,
+    /// Duration since saved_at when this entry was rejected
+    rejected_at_offset_secs: u64,
+}
+
+/// Serializable state for the unrecoverable index
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SerializableUnrecoverableIndex {
+    expiry_duration_secs: u64,
+    entries: HashMap<EventId, SerializableUnrecoverableEntry>,
+}
+
+/// A related event whose policy rejection can become valid when another event
+/// or repository address is accepted.
+#[derive(Debug, Clone)]
+struct RelatedDependencyEntry {
+    event: Event,
+    event_refs: HashSet<EventId>,
+    addressable_refs: HashSet<String>,
+    relay_hints: HashSet<String>,
+    rejected_at: Instant,
+    serialized_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializableRelatedDependencyEntry {
+    event: Event,
+    event_refs: HashSet<EventId>,
+    addressable_refs: HashSet<String>,
+    #[serde(default)]
+    relay_hints: HashSet<String>,
+    rejected_at_offset_secs: u64,
+}
+
+/// Bounded, durable full-event index for dependency-sensitive related events.
+#[derive(Debug, Clone)]
+struct RelatedDependencyIndex {
+    entries: Arc<RwLock<HashMap<EventId, RelatedDependencyEntry>>>,
+    expiry_duration: Duration,
+}
+
+impl RelatedDependencyIndex {
+    fn new(expiry_duration: Duration) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            expiry_duration,
+        }
+    }
+
+    fn event_coordinate(event: &Event) -> Option<String> {
+        let kind = event.kind.as_u16();
+        if (10_000..20_000).contains(&kind) {
+            return Some(format!("{}:{}", kind, event.pubkey.to_hex()));
+        }
+        if !(30_000..40_000).contains(&kind) {
+            return None;
+        }
+        let identifier = event
+            .tags
+            .iter()
+            .find(|tag| tag.kind() == "d")
+            .and_then(|tag| tag.content())?;
+        Some(format!("{}:{}:{}", kind, event.pubkey.to_hex(), identifier))
+    }
+
+    fn serialized_event_bytes(event: &Event) -> Option<usize> {
+        serde_json::to_vec(event).ok().map(|bytes| bytes.len())
+    }
+
+    fn add(
+        &self,
+        event: Event,
+        event_refs: HashSet<EventId>,
+        addressable_refs: HashSet<String>,
+        relay_url: Option<String>,
+    ) -> bool {
+        let Some(serialized_bytes) = Self::serialized_event_bytes(&event) else {
+            return false;
+        };
+        if serialized_bytes > RELATED_MAX_EVENT_BYTES {
+            return false;
+        }
+
+        let mut entries = self.entries.write().unwrap();
+        if let Some(existing) = entries.get_mut(&event.id) {
+            existing.relay_hints.extend(relay_url);
+            return true;
+        }
+
+        entries.insert(
+            event.id,
+            RelatedDependencyEntry {
+                event,
+                event_refs,
+                addressable_refs,
+                relay_hints: relay_url.into_iter().collect(),
+                rejected_at: Instant::now(),
+                serialized_bytes,
+            },
+        );
+        Self::enforce_bounds(&mut entries);
+        true
+    }
+
+    fn insert_restored(&self, entry: RelatedDependencyEntry) {
+        if entry.serialized_bytes > RELATED_MAX_EVENT_BYTES {
+            return;
+        }
+        let mut entries = self.entries.write().unwrap();
+        entries.insert(entry.event.id, entry);
+        Self::enforce_bounds(&mut entries);
+    }
+
+    fn enforce_bounds(entries: &mut HashMap<EventId, RelatedDependencyEntry>) {
+        while entries.len() > RELATED_MAX_ENTRIES
+            || entries
+                .values()
+                .map(|entry| entry.serialized_bytes)
+                .sum::<usize>()
+                > RELATED_MAX_SERIALIZED_BYTES
+        {
+            let Some(oldest) = entries
+                .iter()
+                .min_by(|(left_id, left), (right_id, right)| {
+                    left.rejected_at
+                        .cmp(&right.rejected_at)
+                        .then_with(|| left_id.cmp(right_id))
+                })
+                .map(|(event_id, _)| *event_id)
+            else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, event_id: &EventId) -> bool {
+        self.entries
+            .read()
+            .unwrap()
+            .get(event_id)
+            .is_some_and(|entry| entry.rejected_at.elapsed() < self.expiry_duration)
+    }
+
+    fn candidates_resolved_by(&self, accepted: &Event) -> Vec<Event> {
+        let (accepted_addressable_refs, accepted_event_refs) =
+            crate::nostr::policy::RelatedEventPolicy::extract_reference_tags(accepted);
+        let accepted_addressable_refs: HashSet<_> = accepted_addressable_refs.into_iter().collect();
+        let accepted_event_refs: HashSet<_> = accepted_event_refs.into_iter().collect();
+        let accepted_coordinate = Self::event_coordinate(accepted);
+        let now = Instant::now();
+        let entries = self.entries.read().unwrap();
+        let mut candidates: Vec<_> = entries
+            .values()
+            .filter(|entry| {
+                now.duration_since(entry.rejected_at) < self.expiry_duration
+                    && (entry.event_refs.contains(&accepted.id)
+                        || accepted_event_refs.contains(&entry.event.id)
+                        || accepted_coordinate
+                            .as_ref()
+                            .is_some_and(|coordinate| entry.addressable_refs.contains(coordinate))
+                        || Self::event_coordinate(&entry.event).is_some_and(|coordinate| {
+                            accepted_addressable_refs.contains(&coordinate)
+                        }))
+            })
+            .map(|entry| (entry.rejected_at, entry.event.id, entry.event.clone()))
+            .collect();
+        candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        candidates.into_iter().map(|(_, _, event)| event).collect()
+    }
+
+    fn remove(&self, event_id: &EventId) {
+        self.entries.write().unwrap().remove(event_id);
+    }
+
+    fn cleanup_expired(&self) -> usize {
+        let mut entries = self.entries.write().unwrap();
+        let initial = entries.len();
+        let now = Instant::now();
+        entries.retain(|_, entry| now.duration_since(entry.rejected_at) < self.expiry_duration);
+        initial - entries.len()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.read().unwrap().len()
+    }
+}
+
 /// Complete rejected cache state for persistence
 ///
 /// Stores both hot cache and cold index with version and timestamp information.
@@ -219,6 +431,14 @@ struct RejectedCacheState {
     hot_cache: SerializableHotCache,
     /// Cold index entries with metadata only
     cold_index: SerializableColdIndex,
+    /// ID-keyed entries for structurally unrecoverable events
+    ///
+    /// Defaults to empty when restoring caches saved before this index existed.
+    #[serde(default)]
+    unrecoverable: SerializableUnrecoverableIndex,
+    /// Full related events awaiting an accepted reference dependency.
+    #[serde(default)]
+    related_dependencies: HashMap<EventId, SerializableRelatedDependencyEntry>,
 }
 
 /// Hot cache: Stores full events for immediate re-processing
@@ -531,14 +751,81 @@ impl ColdIndex {
     }
 }
 
+/// Unrecoverable index: ID-keyed store for structurally malformed events
+///
+/// Some rejected events (e.g. announcements without a 'd' tag) cannot be
+/// tracked in the pubkey+identifier tiers and can never become valid, so no
+/// dependency recovery applies to them. Remembering their exact IDs stops
+/// historic sync from re-downloading and revalidating them on every pass.
+/// Entries share the cold index expiry bound.
+#[derive(Debug, Clone)]
+struct UnrecoverableIndex {
+    /// Map of event_id -> metadata entry
+    entries: Arc<RwLock<HashMap<EventId, UnrecoverableEntry>>>,
+    /// Duration before entries expire
+    expiry_duration: Duration,
+}
+
+impl UnrecoverableIndex {
+    fn new(expiry_duration: Duration) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            expiry_duration,
+        }
+    }
+
+    /// Add an event ID, preserving the original rejection time on re-add
+    fn add(&self, event_id: EventId, kind: u16) {
+        self.entries
+            .write()
+            .unwrap()
+            .entry(event_id)
+            .or_insert_with(|| UnrecoverableEntry {
+                kind,
+                rejected_at: Instant::now(),
+            });
+    }
+
+    /// Check if event is in the unrecoverable index
+    fn contains(&self, event_id: &EventId) -> bool {
+        self.entries
+            .read()
+            .unwrap()
+            .get(event_id)
+            .is_some_and(|entry| {
+                Instant::now().duration_since(entry.rejected_at) < self.expiry_duration
+            })
+    }
+
+    /// Remove expired entries from the unrecoverable index
+    fn cleanup_expired(&self) -> usize {
+        let mut entries = self.entries.write().unwrap();
+        let now = Instant::now();
+        let initial_count = entries.len();
+
+        entries.retain(|_, entry| now.duration_since(entry.rejected_at) < self.expiry_duration);
+
+        initial_count - entries.len()
+    }
+
+    /// Get current number of entries in the unrecoverable index
+    fn len(&self) -> usize {
+        self.entries.read().unwrap().len()
+    }
+}
+
 /// Two-tier rejected events index
 ///
 /// Combines hot cache (full events, short duration) with cold index
 /// (metadata only, long duration) for efficient re-processing and deduplication.
+/// A third, ID-keyed unrecoverable store covers structurally malformed events
+/// that have no pubkey+identifier key.
 #[derive(Clone)]
 pub struct RejectedEventsIndex {
     hot_cache: HotCache,
     cold_index: ColdIndex,
+    unrecoverable: UnrecoverableIndex,
+    related_dependencies: RelatedDependencyIndex,
     metrics: Option<super::metrics::SyncMetrics>,
 }
 
@@ -548,6 +835,8 @@ impl std::fmt::Debug for RejectedEventsIndex {
         f.debug_struct("RejectedEventsIndex")
             .field("hot_cache", &self.hot_cache)
             .field("cold_index", &self.cold_index)
+            .field("unrecoverable", &self.unrecoverable)
+            .field("related_dependencies", &self.related_dependencies)
             .field("metrics", &self.metrics.is_some())
             .finish()
     }
@@ -564,6 +853,8 @@ impl RejectedEventsIndex {
         Self {
             hot_cache: HotCache::new(hot_cache_duration),
             cold_index: ColdIndex::new(cold_index_duration),
+            unrecoverable: UnrecoverableIndex::new(cold_index_duration),
+            related_dependencies: RelatedDependencyIndex::new(cold_index_duration),
             metrics: None,
         }
     }
@@ -583,6 +874,8 @@ impl RejectedEventsIndex {
         let index = Self {
             hot_cache: HotCache::new(hot_cache_duration),
             cold_index: ColdIndex::new(cold_index_duration),
+            unrecoverable: UnrecoverableIndex::new(cold_index_duration),
+            related_dependencies: RelatedDependencyIndex::new(cold_index_duration),
             metrics: Some(metrics),
         };
 
@@ -708,9 +1001,58 @@ impl RejectedEventsIndex {
         self.update_metrics_for_type("state");
     }
 
-    /// Check if event is already rejected (in either tier)
+    /// Check if event is already rejected (in any tier)
     pub fn contains(&self, event_id: &EventId) -> bool {
-        self.hot_cache.contains(event_id) || self.cold_index.contains(event_id)
+        self.hot_cache.contains(event_id)
+            || self.cold_index.contains(event_id)
+            || self.unrecoverable.contains(event_id)
+            || self.related_dependencies.contains(event_id)
+    }
+
+    /// Whether an indexed event is waiting on a dependency and must not be
+    /// treated as a terminally accounted hydration outcome.
+    pub fn is_dependency_pending(&self, event_id: &EventId) -> bool {
+        self.related_dependencies.contains(event_id)
+            || self
+                .cold_index
+                .entries
+                .read()
+                .unwrap()
+                .get(event_id)
+                .is_some_and(|entry| {
+                    entry.reason == RejectionReason::MaintainerNotYetValid
+                        && entry.rejected_at.elapsed() < self.cold_index.expiry_duration
+                })
+    }
+
+    /// Retain a policy-orphaned related event until either direction of its
+    /// reference relationship becomes accepted.
+    pub fn add_related_from_relay(
+        &self,
+        event: Event,
+        event_refs: HashSet<EventId>,
+        addressable_refs: HashSet<String>,
+        relay_url: Option<String>,
+    ) -> bool {
+        self.related_dependencies
+            .add(event, event_refs, addressable_refs, relay_url)
+    }
+
+    /// Return retained events whose backward or forward reference was made
+    /// valid by `accepted`.
+    pub fn related_candidates_resolved_by(&self, accepted: &Event) -> Vec<Event> {
+        self.related_dependencies.candidates_resolved_by(accepted)
+    }
+
+    /// Track a structurally unrecoverable event by ID alone.
+    ///
+    /// Used for rejected events that cannot be keyed by pubkey+identifier
+    /// (e.g. a repository announcement without a 'd' tag) and can therefore
+    /// never be resolved by dependency recovery. The ID is remembered for the
+    /// cold index expiry duration so the event is not re-downloaded and
+    /// revalidated on every historic pass.
+    pub fn add_unrecoverable(&self, event_id: EventId, kind: u16) {
+        self.unrecoverable.add(event_id, kind);
     }
 
     /// Invalidate events and get them for immediate re-processing (unified method)
@@ -807,6 +1149,7 @@ impl RejectedEventsIndex {
     pub fn remove(&self, event_id: &EventId) {
         self.hot_cache.remove(event_id);
         self.cold_index.remove(event_id);
+        self.related_dependencies.remove(event_id);
     }
 
     /// Clean up expired entries from both tiers
@@ -843,9 +1186,34 @@ impl RejectedEventsIndex {
         self.hot_cache.len()
     }
 
+    /// Clean up expired entries from the unrecoverable index
+    ///
+    /// # Returns
+    ///
+    /// Number of expired entries removed
+    pub fn cleanup_expired_unrecoverable(&self) -> usize {
+        self.unrecoverable.cleanup_expired()
+    }
+
+    /// Clean up related events whose dependency did not resolve within the
+    /// durable cold-index retention window.
+    pub fn cleanup_expired_related(&self) -> usize {
+        self.related_dependencies.cleanup_expired()
+    }
+
     /// Get current number of entries in cold index
     pub fn cold_index_len(&self) -> usize {
         self.cold_index.len()
+    }
+
+    /// Get current number of entries in the unrecoverable index
+    pub fn unrecoverable_len(&self) -> usize {
+        self.unrecoverable.len()
+    }
+
+    /// Get the number of retained dependency-sensitive related events.
+    pub fn related_len(&self) -> usize {
+        self.related_dependencies.len()
     }
 
     /// Get all rejected event IDs (from both hot cache and cold index)
@@ -862,6 +1230,13 @@ impl RejectedEventsIndex {
         // Add from cold index
         let cold_entries = self.cold_index.entries.read().unwrap();
         ids.extend(cold_entries.keys().cloned());
+
+        // Add from unrecoverable index
+        let unrecoverable_entries = self.unrecoverable.entries.read().unwrap();
+        ids.extend(unrecoverable_entries.keys().cloned());
+
+        let related_entries = self.related_dependencies.entries.read().unwrap();
+        ids.extend(related_entries.keys().cloned());
 
         ids
     }
@@ -883,9 +1258,11 @@ impl RejectedEventsIndex {
         let saved_at = SystemTime::now();
         let now = Instant::now();
 
-        // Lock both caches for consistent snapshot
+        // Lock all caches for consistent snapshot
         let hot_entries = self.hot_cache.entries.read().unwrap();
         let cold_entries = self.cold_index.entries.read().unwrap();
+        let unrecoverable_entries = self.unrecoverable.entries.read().unwrap();
+        let related_entries = self.related_dependencies.entries.read().unwrap();
 
         // Convert hot cache entries to serializable format
         let serializable_hot_entries: HashMap<EventId, SerializableHotCacheEntry> = hot_entries
@@ -926,6 +1303,41 @@ impl RejectedEventsIndex {
             })
             .collect();
 
+        // Convert unrecoverable entries to serializable format
+        let serializable_unrecoverable_entries: HashMap<EventId, SerializableUnrecoverableEntry> =
+            unrecoverable_entries
+                .iter()
+                .map(|(event_id, entry)| {
+                    let rejected_at_offset_secs = now.duration_since(entry.rejected_at).as_secs();
+
+                    let serializable_entry = SerializableUnrecoverableEntry {
+                        kind: entry.kind,
+                        rejected_at_offset_secs,
+                    };
+
+                    (*event_id, serializable_entry)
+                })
+                .collect();
+
+        let serializable_related_entries: HashMap<EventId, SerializableRelatedDependencyEntry> =
+            related_entries
+                .iter()
+                .map(|(event_id, entry)| {
+                    (
+                        *event_id,
+                        SerializableRelatedDependencyEntry {
+                            event: entry.event.clone(),
+                            event_refs: entry.event_refs.clone(),
+                            addressable_refs: entry.addressable_refs.clone(),
+                            relay_hints: entry.relay_hints.clone(),
+                            rejected_at_offset_secs: now
+                                .duration_since(entry.rejected_at)
+                                .as_secs(),
+                        },
+                    )
+                })
+                .collect();
+
         // Create complete state
         let state = RejectedCacheState {
             version: 1,
@@ -938,11 +1350,17 @@ impl RejectedEventsIndex {
                 expiry_duration_secs: self.cold_index.expiry_duration.as_secs(),
                 entries: serializable_cold_entries,
             },
+            unrecoverable: SerializableUnrecoverableIndex {
+                expiry_duration_secs: self.unrecoverable.expiry_duration.as_secs(),
+                entries: serializable_unrecoverable_entries,
+            },
+            related_dependencies: serializable_related_entries,
         };
 
-        // Serialize to JSON and write to file
+        // Replace the previous checkpoint only after the new snapshot is
+        // complete and durable. An abrupt stop must leave one valid version.
         let json = serde_json::to_string_pretty(&state)?;
-        std::fs::write(path, json)?;
+        crate::atomic_file::write(path, json.as_bytes())?;
 
         Ok(())
     }
@@ -951,7 +1369,9 @@ impl RejectedEventsIndex {
     ///
     /// Loads the serialized state from disk and populates both hot cache and cold index.
     /// Adjusts all timestamps by adding the downtime duration (time since save) to maintain
-    /// correct expiry behavior. Deletes the state file after successful restore.
+    /// correct expiry behavior. The checkpoint remains in place until a newer
+    /// periodic or shutdown snapshot atomically replaces it, so another crash
+    /// before graceful shutdown cannot erase all recovery history.
     ///
     /// # Arguments
     ///
@@ -973,9 +1393,10 @@ impl RejectedEventsIndex {
 
         let now_instant = Instant::now();
 
-        // Lock both caches for restoration
+        // Lock all caches for restoration
         let mut hot_entries = self.hot_cache.entries.write().unwrap();
         let mut cold_entries = self.cold_index.entries.write().unwrap();
+        let mut unrecoverable_entries = self.unrecoverable.entries.write().unwrap();
 
         // Restore hot cache entries
         for (event_id, serializable_entry) in state.hot_cache.entries {
@@ -1022,12 +1443,51 @@ impl RejectedEventsIndex {
             cold_entries.insert(event_id, entry);
         }
 
-        // Release locks before deleting file
+        // Restore unrecoverable index entries
+        for (event_id, serializable_entry) in state.unrecoverable.entries {
+            // Reconstruct rejected_at by extending the offset by downtime
+            let original_offset = Duration::from_secs(serializable_entry.rejected_at_offset_secs);
+            let total_offset = original_offset + downtime;
+
+            // rejected_at = now - total_offset
+            let rejected_at = now_instant - total_offset;
+
+            let entry = UnrecoverableEntry {
+                kind: serializable_entry.kind,
+                rejected_at,
+            };
+
+            unrecoverable_entries.insert(event_id, entry);
+        }
+
+        // Release locks after the complete snapshot has been restored. Keep the
+        // checkpoint: it is the last crash-safe state until the periodic writer
+        // replaces it.
         drop(hot_entries);
         drop(cold_entries);
+        drop(unrecoverable_entries);
 
-        // Delete the state file after successful restore
-        std::fs::remove_file(path)?;
+        for (_, serializable_entry) in state.related_dependencies {
+            let total_offset =
+                Duration::from_secs(serializable_entry.rejected_at_offset_secs) + downtime;
+            if total_offset >= self.related_dependencies.expiry_duration {
+                continue;
+            }
+            let Some(serialized_bytes) =
+                RelatedDependencyIndex::serialized_event_bytes(&serializable_entry.event)
+            else {
+                continue;
+            };
+            self.related_dependencies
+                .insert_restored(RelatedDependencyEntry {
+                    event: serializable_entry.event,
+                    event_refs: serializable_entry.event_refs,
+                    addressable_refs: serializable_entry.addressable_refs,
+                    relay_hints: serializable_entry.relay_hints,
+                    rejected_at: now_instant - total_offset,
+                    serialized_bytes,
+                });
+        }
 
         Ok(())
     }
@@ -1036,13 +1496,29 @@ impl RejectedEventsIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_sdk::prelude::{EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SignEvent};
+    use nostr_sdk::prelude::{
+        EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Keys, Kind, SignEvent,
+    };
 
     async fn create_test_event() -> Event {
         let keys = Keys::generate();
         let unsigned = nostr_sdk::prelude::EventBuilder::new(Kind::TextNote, "test")
             .finalize_unsigned(keys.public_key());
         keys.sign_event(unsigned).unwrap()
+    }
+
+    fn simulate_checkpoint_downtime(path: &Path, downtime: Duration) {
+        let json = std::fs::read_to_string(path).expect("read rejected-event checkpoint");
+        let mut state: RejectedCacheState =
+            serde_json::from_str(&json).expect("parse rejected-event checkpoint");
+        state.saved_at = SystemTime::now()
+            .checked_sub(downtime)
+            .expect("simulated downtime must fit in SystemTime");
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&state).expect("serialize rejected-event checkpoint"),
+        )
+        .expect("write rejected-event checkpoint");
     }
 
     #[tokio::test]
@@ -1201,6 +1677,91 @@ mod tests {
         assert!(index.contains(&event.id));
         assert_eq!(index.hot_cache_len(), 1);
         assert_eq!(index.cold_index_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_unrecoverable_id_tracked_without_identifier() {
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let event = create_test_event().await;
+
+        index.add_unrecoverable(event.id, 30617);
+
+        // Consulted by both skip paths: exact-ID contains and refetch exclusion
+        assert!(index.contains(&event.id));
+        assert!(index.get_all_event_ids().contains(&event.id));
+        assert_eq!(index.unrecoverable_len(), 1);
+
+        // No identifier was invented: the two-tier stores stay untouched
+        assert_eq!(index.hot_cache_len(), 0);
+        assert_eq!(index.cold_index_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unrecoverable_ids_expire_with_cold_bound() {
+        let index = RejectedEventsIndex::new(Duration::from_millis(10), Duration::from_millis(50));
+        let event = create_test_event().await;
+
+        index.add_unrecoverable(event.id, 30617);
+        assert!(index.contains(&event.id));
+
+        // Passage of time is the behaviour under test (bounded expiry)
+        std::thread::sleep(Duration::from_millis(60));
+
+        assert!(!index.contains(&event.id));
+        assert_eq!(index.cleanup_expired_unrecoverable(), 1);
+        assert_eq!(index.unrecoverable_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unrecoverable_ids_survive_save_restore_roundtrip() {
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let event = create_test_event().await;
+        index.add_unrecoverable(event.id, 30617);
+
+        let directory = tempfile::tempdir().expect("Failed to create cache directory");
+        let path = directory.path().join("rejected-events-cache.json");
+        index.save_to_disk(&path).expect("Failed to save cache");
+
+        let restored =
+            RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        restored
+            .restore_from_disk(&path)
+            .expect("Failed to restore cache");
+
+        assert!(restored.contains(&event.id));
+        assert!(restored.get_all_event_ids().contains(&event.id));
+        assert_eq!(restored.unrecoverable_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_restore_accepts_cache_without_unrecoverable_section() {
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let event = create_test_event().await;
+        index.add_announcement(
+            event.clone(),
+            event.pubkey,
+            "test-repo".to_string(),
+            RejectionReason::DoesNotListService,
+        );
+
+        let directory = tempfile::tempdir().expect("Failed to create cache directory");
+        let path = directory.path().join("rejected-events-cache.json");
+        index.save_to_disk(&path).expect("Failed to save cache");
+
+        // Simulate a cache file written before the unrecoverable index existed
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("unrecoverable");
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+
+        let restored =
+            RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        restored
+            .restore_from_disk(&path)
+            .expect("Failed to restore pre-unrecoverable cache");
+
+        assert!(restored.contains(&event.id));
+        assert_eq!(restored.unrecoverable_len(), 0);
     }
 
     #[tokio::test]
@@ -1518,12 +2079,18 @@ mod tests {
             RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
         index2.restore_from_disk(&state_path).unwrap();
 
-        // Verify state file was deleted after restore
-        assert!(!state_path.exists());
+        // The last durable checkpoint remains available after restore.
+        assert!(state_path.exists());
 
         // Verify hot cache restored
         assert_eq!(index2.hot_cache_len(), 1);
         assert!(index2.hot_cache.contains(&event.id));
+
+        // A second startup before the next checkpoint restores the same state.
+        let index3 =
+            RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        index3.restore_from_disk(&state_path).unwrap();
+        assert!(index3.hot_cache.contains(&event.id));
 
         // Verify cold index restored
         assert_eq!(index2.cold_index_len(), 1);
@@ -1707,8 +2274,8 @@ mod tests {
             RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
         index2.restore_from_disk(&state_path).unwrap();
 
-        // File should be deleted after successful restore
-        assert!(!state_path.exists());
+        // The checkpoint remains crash-safe after successful restore.
+        assert!(state_path.exists());
     }
 
     #[tokio::test]
@@ -1729,8 +2296,7 @@ mod tests {
         // Save to disk
         index.save_to_disk(&state_path).unwrap();
 
-        // Simulate downtime by sleeping
-        std::thread::sleep(Duration::from_millis(100));
+        simulate_checkpoint_downtime(&state_path, Duration::from_secs(1));
 
         // Restore
         let index2 =
@@ -1748,11 +2314,9 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let state_path = temp_dir.path().join("rejected_cache.json");
 
-        // Create index with very short expiry
-        let index = RejectedEventsIndex::new(
-            Duration::from_millis(100), // Hot cache: 100ms
-            Duration::from_millis(200), // Cold index: 200ms
-        );
+        // Keep a wide boundary around the simulated downtime so scheduler
+        // delays cannot also expire the cold entry under test.
+        let index = RejectedEventsIndex::new(Duration::from_secs(1), Duration::from_secs(60));
         let event = create_test_event().await;
 
         index.add_announcement(
@@ -1765,16 +2329,14 @@ mod tests {
         // Save to disk
         index.save_to_disk(&state_path).unwrap();
 
-        // Simulate downtime longer than hot cache expiry
-        std::thread::sleep(Duration::from_millis(150));
+        simulate_checkpoint_downtime(&state_path, Duration::from_secs(10));
 
         // Restore
-        let index2 =
-            RejectedEventsIndex::new(Duration::from_millis(100), Duration::from_millis(200));
+        let index2 = RejectedEventsIndex::new(Duration::from_secs(1), Duration::from_secs(60));
         index2.restore_from_disk(&state_path).unwrap();
 
         // Hot cache entry should have expired during downtime
-        // Cold index should still have it (200ms expiry)
+        // Cold index should still have it (60s expiry)
         assert_eq!(index2.hot_cache_len(), 1);
         assert_eq!(index2.cold_index_len(), 1);
 
@@ -1987,5 +2549,100 @@ mod tests {
             .hot_cache
             .get_maintainer_events(&event.pubkey, "test-repo", None);
         assert_eq!(events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn related_dependencies_resolve_in_both_reference_directions() {
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let keys = Keys::generate();
+        let accepted_parent = create_test_event().await;
+        let backward_child = EventBuilder::new(Kind::TextNote, "backward child")
+            .tags([nostr_sdk::prelude::Tag::event(accepted_parent.id)])
+            .finalize(&keys)
+            .expect("build backward child");
+        assert!(index.add_related_from_relay(
+            backward_child.clone(),
+            HashSet::from([accepted_parent.id]),
+            HashSet::new(),
+            Some("wss://source.example".to_string()),
+        ));
+
+        let backward = index.related_candidates_resolved_by(&accepted_parent);
+        assert_eq!(
+            backward.iter().map(|event| event.id).collect::<Vec<_>>(),
+            vec![backward_child.id]
+        );
+
+        let forward_orphan = EventBuilder::new(Kind::TextNote, "forward orphan")
+            .finalize(&keys)
+            .expect("build forward orphan");
+        assert!(index.add_related_from_relay(
+            forward_orphan.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            None,
+        ));
+        let accepted_forward_ref = EventBuilder::new(Kind::TextNote, "accepted forward ref")
+            .tags([nostr_sdk::prelude::Tag::event(forward_orphan.id)])
+            .finalize(&keys)
+            .expect("build accepted forward ref");
+
+        let forward = index.related_candidates_resolved_by(&accepted_forward_ref);
+        assert!(forward.iter().any(|event| event.id == forward_orphan.id));
+    }
+
+    #[tokio::test]
+    async fn related_dependencies_survive_checkpoint_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("rejected-events-cache.json");
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let parent = create_test_event().await;
+        let keys = Keys::generate();
+        let child = EventBuilder::new(Kind::TextNote, "durable child")
+            .tags([nostr_sdk::prelude::Tag::event(parent.id)])
+            .finalize(&keys)
+            .expect("build durable child");
+        assert!(index.add_related_from_relay(
+            child.clone(),
+            HashSet::from([parent.id]),
+            HashSet::new(),
+            Some("wss://source.example".to_string()),
+        ));
+        index.save_to_disk(&state_path).unwrap();
+
+        let restored =
+            RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        restored.restore_from_disk(&state_path).unwrap();
+
+        assert!(restored.is_dependency_pending(&child.id));
+        assert_eq!(restored.related_len(), 1);
+        assert_eq!(
+            restored
+                .related_candidates_resolved_by(&parent)
+                .into_iter()
+                .map(|event| event.id)
+                .collect::<Vec<_>>(),
+            vec![child.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn related_dependencies_evict_oldest_entry_at_the_count_bound() {
+        let index = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(604800));
+        let keys = Keys::generate();
+        let oldest = EventBuilder::new(Kind::TextNote, "oldest")
+            .finalize(&keys)
+            .expect("build oldest event");
+        assert!(index.add_related_from_relay(oldest.clone(), HashSet::new(), HashSet::new(), None,));
+
+        for sequence in 0..RELATED_MAX_ENTRIES {
+            let event = EventBuilder::new(Kind::TextNote, sequence.to_string())
+                .finalize(&keys)
+                .expect("build bounded event");
+            assert!(index.add_related_from_relay(event, HashSet::new(), HashSet::new(), None,));
+        }
+
+        assert_eq!(index.related_len(), RELATED_MAX_ENTRIES);
+        assert!(!index.contains(&oldest.id));
     }
 }

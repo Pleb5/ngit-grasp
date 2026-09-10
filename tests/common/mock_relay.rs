@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
+use hyper::header::{ACCEPT, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -66,25 +66,81 @@ pub struct MockRelay {
     relay: LocalRelay,
 }
 
+#[derive(Clone, Copy)]
+struct PaginationConfig {
+    page_size: usize,
+    advertised_default_limit: Option<usize>,
+    advertised_max_limit: Option<usize>,
+}
+
 impl MockRelay {
     /// Start a mock relay on a random free port.
     ///
     /// The relay accepts all events without validation and stores them
     /// in an in-memory database.
     pub async fn start() -> Self {
-        Self::start_with_rate_limit(RateLimit::default()).await
+        Self::start_with_options(RateLimit::default(), None, None).await
     }
 
     /// Start a mock relay with a custom per-connection active REQ limit.
     pub async fn start_with_max_reqs(max_reqs: usize) -> Self {
-        Self::start_with_rate_limit(RateLimit {
-            max_reqs,
-            ..RateLimit::default()
-        })
+        Self::start_with_options(
+            RateLimit {
+                max_reqs,
+                ..RateLimit::default()
+            },
+            None,
+            None,
+        )
         .await
     }
 
-    async fn start_with_rate_limit(rate_limit: RateLimit) -> Self {
+    /// Start a relay with a strict maximum number of filters in each REQ.
+    pub async fn start_with_max_filters(max_filters: usize) -> Self {
+        Self::start_with_options(RateLimit::default(), None, Some(max_filters)).await
+    }
+
+    /// Start a relay whose omitted-limit pages and NIP-11 hints can be varied independently.
+    pub async fn start_with_pagination(
+        page_size: usize,
+        advertised_default_limit: Option<usize>,
+        advertised_max_limit: Option<usize>,
+    ) -> Self {
+        Self::start_with_options(
+            RateLimit::default(),
+            Some(PaginationConfig {
+                page_size,
+                advertised_default_limit,
+                advertised_max_limit,
+            }),
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_options(
+        rate_limit: RateLimit,
+        pagination: Option<PaginationConfig>,
+        max_filters: Option<usize>,
+    ) -> Self {
+        Self::start_with_options_and_nip11(rate_limit, pagination, max_filters, None).await
+    }
+
+    /// Start a mock relay that serves a caller-provided NIP-11 document for
+    /// `Accept: application/nostr+json` requests.
+    ///
+    /// This lets tests control fields the default document never emits, such
+    /// as the GRASP `supported_grasps` extension array or the `pubkey` owner.
+    pub async fn start_with_nip11_document(document: serde_json::Value) -> Self {
+        Self::start_with_options_and_nip11(RateLimit::default(), None, None, Some(document)).await
+    }
+
+    async fn start_with_options_and_nip11(
+        rate_limit: RateLimit,
+        pagination: Option<PaginationConfig>,
+        max_filters: Option<usize>,
+        custom_nip11: Option<serde_json::Value>,
+    ) -> Self {
         // Create and bind listener (eliminates port race condition)
         let std_listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind to random port");
@@ -100,22 +156,74 @@ impl MockRelay {
         let listener =
             TcpListener::from_std(std_listener).expect("Failed to convert to tokio listener");
 
-        Self::start_with_listener(listener, port, rate_limit).await
+        Self::start_with_listener(
+            listener,
+            port,
+            rate_limit,
+            pagination,
+            max_filters,
+            Vec::new(),
+            custom_nip11,
+        )
+        .await
     }
 
     /// Start a mock relay on a specific port.
     pub async fn start_on_port(port: u16) -> Self {
+        Self::start_on_port_with_events(port, Vec::new()).await
+    }
+
+    /// Start a mock relay on a specific port with events already stored.
+    ///
+    /// The events are stored before the accept loop starts, so a client
+    /// reaching the freshly (re)bound port deterministically sees them —
+    /// modelling an index relay recovering with prior state.
+    pub async fn start_on_port_with_events(port: u16, events: Vec<Event>) -> Self {
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
         let listener = TcpListener::bind(addr)
             .await
             .expect("Failed to bind to address");
-        Self::start_with_listener(listener, port, RateLimit::default()).await
+        Self::start_with_listener(
+            listener,
+            port,
+            RateLimit::default(),
+            None,
+            None,
+            events,
+            None,
+        )
+        .await
     }
 
     /// Internal method to start the relay with an existing listener.
-    async fn start_with_listener(listener: TcpListener, port: u16, rate_limit: RateLimit) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_listener(
+        listener: TcpListener,
+        port: u16,
+        rate_limit: RateLimit,
+        pagination: Option<PaginationConfig>,
+        max_filters: Option<usize>,
+        initial_events: Vec<Event>,
+        custom_nip11: Option<serde_json::Value>,
+    ) -> Self {
         // Create a simple relay with no write policy (accepts all events)
-        let relay = LocalRelayBuilder::default().rate_limit(rate_limit).build();
+        let mut builder = LocalRelayBuilder::default().rate_limit(rate_limit);
+        if let Some(config) = pagination {
+            builder = builder
+                .default_filter_limit(config.page_size)
+                .max_filter_limit(config.page_size.max(1000))
+                .max_query_results(config.page_size.max(1000));
+        }
+        if let Some(max_filters) = max_filters {
+            builder = builder.max_filters_per_req(max_filters);
+        }
+        let relay = builder.build();
+        for event in initial_events {
+            relay
+                .add_event(event)
+                .await
+                .expect("Failed to seed initial mock relay event");
+        }
 
         // Create shutdown channel
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -130,12 +238,24 @@ impl MockRelay {
                         match accept_result {
                             Ok((stream, remote_addr)) => {
                                 let relay = server_relay.clone();
+                                let pagination = pagination;
+                                let custom_nip11 = custom_nip11.clone();
                                 let io = TokioIo::new(stream);
 
                                 tokio::spawn(async move {
                                     let service = service_fn(move |req| {
                                         let relay = relay.clone();
-                                        async move { handle_request(req, relay, remote_addr).await }
+                                        let custom_nip11 = custom_nip11.clone();
+                                        async move {
+                                            handle_request(
+                                                req,
+                                                relay,
+                                                remote_addr,
+                                                pagination,
+                                                custom_nip11,
+                                            )
+                                            .await
+                                        }
                                     });
 
                                     if let Err(e) = http1::Builder::new()
@@ -189,6 +309,11 @@ impl MockRelay {
 
     /// Stop the mock relay.
     pub async fn stop(mut self) {
+        // End active WebSocket sessions as well as refusing new accepts. Tests
+        // that exercise natural remote disconnects need the same lifecycle a
+        // real relay shutdown produces.
+        self.relay.shutdown();
+
         // Send shutdown signal
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -215,6 +340,8 @@ async fn handle_request(
     req: Request<hyper::body::Incoming>,
     relay: LocalRelay,
     addr: SocketAddr,
+    pagination: Option<PaginationConfig>,
+    custom_nip11: Option<serde_json::Value>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     // Check for WebSocket upgrade request
     let is_websocket = req
@@ -255,6 +382,37 @@ async fn handle_request(
                 .body(Full::new(Bytes::new()))
                 .unwrap());
         }
+    }
+
+    if req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/nostr+json"))
+    {
+        if let Some(document) = custom_nip11 {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/nostr+json")
+                .body(Full::new(Bytes::from(document.to_string())))
+                .unwrap());
+        }
+        let limitation = pagination.map(|config| {
+            serde_json::json!({
+                "default_limit": config.advertised_default_limit,
+                "max_limit": config.advertised_max_limit,
+            })
+        });
+        let document = serde_json::json!({
+            "name": "pagination test relay",
+            "supported_nips": [1, 11],
+            "limitation": limitation,
+        });
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/nostr+json")
+            .body(Full::new(Bytes::from(document.to_string())))
+            .unwrap());
     }
 
     // Non-WebSocket request - return simple response

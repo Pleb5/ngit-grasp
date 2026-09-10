@@ -18,7 +18,7 @@ use crate::git::sync::{PurgatoryPromotionHooks, PurgatorySaveContext};
 use crate::nostr::builder::Nip34WritePolicy;
 use crate::nostr::events::RepositoryAnnouncement;
 use crate::nostr::lifecycle::{DeletionService, LifecycleWriteGuard};
-use crate::nostr::persistence::SaveContext;
+use crate::nostr::persistence::{AcceptedEventSaveOutcome, SaveContext};
 use crate::sync::rejected_index::{EventType, RejectedEventsIndex};
 
 pub struct NostrPurgatoryPromotionHooks {
@@ -88,9 +88,18 @@ impl NostrPurgatoryPromotionHooks {
                         .save_accepted_event(&state, SaveContext::HotCacheReprocess)
                         .await
                     {
-                        Ok(_) => {
+                        Ok(
+                            AcceptedEventSaveOutcome::Saved | AcceptedEventSaveOutcome::Duplicate,
+                        ) => {
                             rejected_events_index.remove(&state.id);
                             relay.notify_event(state.clone());
+                        }
+                        Ok(AcceptedEventSaveOutcome::Replaced) => {
+                            rejected_events_index.remove(&state.id);
+                            debug!(
+                                event_id = %state.id,
+                                "Re-processed state event was superseded"
+                            );
                         }
                         Err(e) => {
                             warn!(
@@ -181,14 +190,17 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
             return;
         };
 
+        // Every currently-listed maintainer, including invited ones whose
+        // announcements we still need to notice acceptance.
+        let listed_maintainers = announcement.listed_maintainers();
         debug!(
             identifier = %announcement.identifier,
             event_id = %event.id,
-            maintainer_count = announcement.maintainers.len(),
+            maintainer_count = listed_maintainers.len(),
             "Owner announcement promoted from purgatory, checking hot cache for rejected maintainer announcements"
         );
 
-        for maintainer_hex in &announcement.maintainers {
+        for maintainer_hex in &listed_maintainers {
             match PublicKey::from_hex(maintainer_hex) {
                 Ok(maintainer_pubkey) => {
                     let (event_ids, hot_events) = rejected_events_index.dependency_candidates(
@@ -222,7 +234,10 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
                                     .save_accepted_event(&hot_event, SaveContext::HotCacheReprocess)
                                     .await
                                 {
-                                    Ok(_) => {
+                                    Ok(
+                                        AcceptedEventSaveOutcome::Saved
+                                        | AcceptedEventSaveOutcome::Duplicate,
+                                    ) => {
                                         rejected_events_index.remove(&hot_event.id);
                                         relay.notify_event(hot_event.clone());
                                         self.reprocess_state_dependencies(
@@ -236,6 +251,21 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
                                         info!(
                                             event_id = %hot_event.id,
                                             "Maintainer announcement accepted and saved on re-processing"
+                                        );
+                                    }
+                                    Ok(AcceptedEventSaveOutcome::Replaced) => {
+                                        rejected_events_index.remove(&hot_event.id);
+                                        self.reprocess_state_dependencies(
+                                            write_policy,
+                                            rejected_events_index,
+                                            relay,
+                                            &hot_event.pubkey,
+                                            &announcement.identifier,
+                                        )
+                                        .await;
+                                        debug!(
+                                            event_id = %hot_event.id,
+                                            "Re-processed maintainer announcement was superseded"
                                         );
                                     }
                                     Err(e) => {

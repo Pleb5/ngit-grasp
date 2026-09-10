@@ -18,6 +18,74 @@ use nostr_sdk::prelude::*;
 use super::port::{self, PortReservation};
 use super::relay::TestRelay;
 
+const DESCENDANT_LIVE_LOG: &str = "Installed priority-bounded auxiliary live coverage";
+
+pub fn descendant_live_generation(relay: &TestRelay) -> usize {
+    std::fs::read_to_string(relay.log_path())
+        .unwrap_or_default()
+        .matches(DESCENDANT_LIVE_LOG)
+        .count()
+}
+
+pub async fn wait_for_new_descendant_live_generation(
+    relay: &TestRelay,
+    previous: usize,
+    timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if descendant_live_generation(relay) > previous {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "descendant live coverage was not installed before the deadline"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+pub async fn wait_for_full_repo_live_coverage(relay: &TestRelay, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let log = std::fs::read_to_string(relay.log_path()).unwrap_or_default();
+        let installed = log
+            .rfind("new_full_repos=1")
+            .is_some_and(|offset| log[offset..].contains("Extended core live coverage"));
+        if installed {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "full-repository live coverage was not installed before the deadline"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Wait until some line of a relay subprocess log satisfies the predicate.
+pub async fn wait_for_log_line<F>(
+    log_path: &std::path::Path,
+    timeout: Duration,
+    predicate: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(content) = tokio::fs::read_to_string(log_path).await {
+            if content.lines().any(&predicate) {
+                return true;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 // NOTE: Using rust-nostr Kind variants:
 // - Kind::GitIssue.as_u16() -> Kind::GitIssue (1621)
 // - Kind::Comment.as_u16() -> Kind::Comment (1111)
@@ -90,52 +158,58 @@ impl TestClient {
         Err("Connection loop exited unexpectedly".to_string())
     }
 
-    /// Send an event with retry logic.
+    /// Send an event with bounded retry for transient transport failures.
     ///
-    /// Attempts to send up to 3 times with exponential backoff:
-    /// - Attempt 1: immediate
-    /// - Attempt 2: after 200ms
-    /// - Attempt 3: after 400ms
+    /// Attempts to send up to 3 times with short backoff (200ms, then 400ms),
+    /// reconnecting between attempts. Only errors that leave delivery in doubt
+    /// (disconnection, transport failure, OK timeout) are retried; a relay
+    /// `OK false` rejection is deterministic and fails immediately so tests
+    /// cannot mask write-policy regressions.
     ///
     /// # Arguments
     /// * `event` - The signed event to send
     ///
     /// # Returns
     /// * `Ok(EventId)` on successful send
-    /// * `Err(String)` if all attempts fail
+    /// * `Err(String)` on relay rejection or after all attempts fail
     pub async fn send_event(&self, event: &Event) -> Result<EventId, String> {
-        let delays = [0, 200, 400]; // Exponential backoff in ms
+        let delays = [0, 200, 400]; // Backoff in ms
+        let mut last_error = String::new();
 
         for (attempt, delay_ms) in delays.iter().enumerate() {
             if *delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
             }
 
-            match self.client.send_event(event).await {
-                Ok(output) => {
-                    if !output.success.is_empty() {
-                        return Ok(output.value);
-                    }
-                    // Log failures for debugging
-                    if !output.failed.is_empty() {
-                        eprintln!(
-                            "  Send attempt {} - failures: {:?}",
-                            attempt + 1,
-                            output.failed
-                        );
-                        // Try reconnecting if relay disconnected
-                        self.client.connect().await;
-                    }
+            // Send through the single tracked relay rather than the pool so
+            // the SDK error kind survives and OK-false can be told apart from
+            // transport failures.
+            let relay = self
+                .client
+                .relay(self.relay_url.as_str())
+                .await
+                .map_err(|e| format!("Failed to look up relay {}: {}", self.relay_url, e))?
+                .ok_or_else(|| format!("Relay {} missing from client pool", self.relay_url))?;
+
+            match relay.send_event(event).await {
+                Ok(output) => return Ok(*output.id()),
+                Err(e) if e.kind() == ErrorKind::Rejected => {
+                    return Err(format!("Relay rejected event {}: {}", event.id, e));
                 }
                 Err(e) => {
-                    eprintln!("  Send attempt {} - error: {}", attempt + 1, e);
+                    eprintln!("  Send attempt {} - transient error: {}", attempt + 1, e);
+                    last_error = e.to_string();
+                    // Re-establish the connection before the next attempt.
+                    let _ = self.connect().await;
                 }
             }
         }
 
         Err(format!(
-            "Failed to send event {} after 3 attempts",
-            event.id
+            "Failed to send event {} after {} attempts: {}",
+            event.id,
+            delays.len(),
+            last_error
         ))
     }
 
@@ -972,7 +1046,7 @@ mod tests {
     #[test]
     fn test_build_layer3_comment_kind_1111() {
         let keys = Keys::generate();
-        let parent_id = EventId::all_zeros();
+        let parent_id = EventId::from_byte_array([0; 32]);
 
         let event = build_layer3_comment_event(&keys, &parent_id, "Test comment", Kind::Comment)
             .expect("Should create event");
@@ -990,7 +1064,7 @@ mod tests {
     #[test]
     fn test_build_layer3_comment_kind_1() {
         let keys = Keys::generate();
-        let parent_id = EventId::all_zeros();
+        let parent_id = EventId::from_byte_array([0; 32]);
 
         let event = build_layer3_comment_event(&keys, &parent_id, "Test reply", Kind::Custom(1))
             .expect("Should create event");
@@ -1008,7 +1082,7 @@ mod tests {
     #[test]
     fn test_build_layer3_reply_with_e_tag() {
         let keys = Keys::generate();
-        let parent_id = EventId::all_zeros();
+        let parent_id = EventId::from_byte_array([0; 32]);
 
         let event = build_layer3_reply_with_e_tag(&keys, &parent_id, "Reply content")
             .expect("Should create event");
@@ -1025,7 +1099,7 @@ mod tests {
     #[test]
     fn test_build_layer3_comment_with_uppercase_e() {
         let keys = Keys::generate();
-        let parent_id = EventId::all_zeros();
+        let parent_id = EventId::from_byte_array([0; 32]);
 
         let event = build_layer3_comment_with_uppercase_e_tag(&keys, &parent_id, "Comment content")
             .expect("Should create event");
@@ -1042,7 +1116,7 @@ mod tests {
     #[test]
     fn test_build_layer3_quote_with_q() {
         let keys = Keys::generate();
-        let parent_id = EventId::all_zeros();
+        let parent_id = EventId::from_byte_array([0; 32]);
 
         let event = build_layer3_quote_with_q_tag(&keys, &parent_id, "Quote content")
             .expect("Should create event");
@@ -1578,7 +1652,7 @@ mod sync_helper_tests {
         let coord = repo_coord(&keys, "test");
         let historic =
             build_layer2_issue_event(&keys, &coord, "Historic").expect("Should create event");
-        let live = build_layer3_reply_with_e_tag(&keys, &EventId::all_zeros(), "Live")
+        let live = build_layer3_reply_with_e_tag(&keys, &EventId::from_byte_array([0; 32]), "Live")
             .expect("Should create event");
 
         // Should panic - both slices provided
