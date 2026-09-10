@@ -53,6 +53,13 @@ directory. On `SIGINT` or `SIGTERM`, `RelayServer` prevents new tracked
 operations, drains active writes and promotions, stops background mutation,
 and then writes the final checkpoint before exiting.
 
+An admitted operation carries its permit into receive-pack finalization and
+nested policy/promotion calls, even after shutdown closes top-level admission.
+The permit is task-local and specific to this purgatory instance; unrelated
+spawned tasks do not inherit it. Shutdown waits for these continuations before
+the final checkpoint rather than rejecting an already-admitted push halfway
+through persistence.
+
 **What is persisted:**
 
 | Store | Persisted? | Notes |
@@ -369,6 +376,30 @@ identifies the precise repository to retry when owners share an identifier, and
 is persisted across graceful restart. Promotion also holds lifecycle locks for
 the event author and every owner repository it can mutate, then re-runs the
 NIP-09/NIP-62 gate before touching Git or the main database.
+
+An existing provisional directory is **not** proof of Git-data arrival.
+Announcement promotion needs an existing view ref with a local object, an
+authorized nonempty state whose required objects are local, or a retry marker
+for that exact announcement and repository from an earlier eligible attempt.
+Ordinary pending-event scans cannot reuse another event's retry as evidence.
+Failed attempts retain their queue generation and advance the normal
+20 → 40 → 80 → 120-second backoff; only new event arrivals reset it.
+
+### Git-First PR Claims
+
+Claiming a placeholder reserves it without making the arriving event eligible
+for background promotion. The claimed event is stored separately from the
+validated pending event, so deletion discovery can inspect its author and
+repository tags while commit, signer, scope, and lifecycle validation awaits.
+Concurrent admission cannot overwrite the claim or bypass it through `add_pr`.
+Checkpointing a claim writes only the original placeholder, including its
+pushed commit and GRASP-06 scope. After restoration the event must be replayed
+and validated; an interrupted claim never becomes a promotion-ready PR.
+
+Successful git-first finalization persists the exact event before removing the
+claim. Synced admission then follows the normal accepted-event post-save path,
+including dependent-event reprocessing. A successful duplicate response is
+used only for direct client admission, where the event has already been saved.
 
 ### State Event Arrival for Purgatory Announcement
 

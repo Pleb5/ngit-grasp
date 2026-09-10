@@ -598,15 +598,22 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
 
         if let Ok(repo_data) = ctx.fetch_repository_data_with_purgatory(identifier).await {
             if let Some(target_repo) = ctx.find_target_repo(&repo_data) {
-                if let Err(e) = ctx
-                    .process_newly_available_git_data(&target_repo, &empty_oids)
-                    .await
-                {
-                    debug!(
-                        identifier = %identifier,
-                        error = %e,
-                        "Failed to retry pending promotion with local Git data"
-                    );
+                // collect_needed_oids describes pending events, including
+                // objects already local. Ordinary work needs evidence of
+                // local data; the promotion pipeline checks each event's full
+                // requirements and each announcement's own eligibility.
+                let needed = ctx.collect_needed_oids(identifier);
+                if needed.is_empty() || needed.iter().any(|oid| ctx.oid_exists(&target_repo, oid)) {
+                    if let Err(e) = ctx
+                        .process_newly_available_git_data(&target_repo, &empty_oids)
+                        .await
+                    {
+                        debug!(
+                            identifier = %identifier,
+                            error = %e,
+                            "Failed to retry pending promotion with local Git data"
+                        );
+                    }
                 }
             }
         }

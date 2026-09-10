@@ -126,8 +126,14 @@ pub struct StatePurgatoryEntry {
 /// module to convert to/from serializable wrapper types.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrPurgatoryEntry {
-    /// The nostr PR event, if received (None = git data arrived first)
+    /// A validated PR event awaiting Git data (None = git data arrived first).
     pub event: Option<Event>,
+
+    /// An admission attempt reserving this placeholder, NOT promotion-ready.
+    /// Checkpoints retain only the original placeholder; after restart the
+    /// signed event must be replayed and validated again.
+    #[serde(skip)]
+    pub(crate) claimed_event: Option<Event>,
 
     /// The expected commit SHA from 'c' tag (if event exists)
     /// or the actual commit pushed (if git arrived first)

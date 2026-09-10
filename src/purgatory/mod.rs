@@ -250,6 +250,20 @@ pub struct GitOperationGuard {
     finished: Arc<tokio::sync::Notify>,
 }
 
+tokio::task_local! {
+    /// Only continuations of this admitted operation may enter during drain.
+    static ADMITTED_GIT_OPERATION: GitOperationGuard;
+}
+
+impl GitOperationGuard {
+    /// Move the admission permit with its continuation, including when the
+    /// receive-pack request hands off to its streaming task. Only calls polled
+    /// inside this scope can acquire nested permits after shutdown begins.
+    pub(crate) async fn run<F: std::future::Future>(self, future: F) -> F::Output {
+        ADMITTED_GIT_OPERATION.scope(self, future).await
+    }
+}
+
 impl Drop for GitOperationGuard {
     fn drop(&mut self) {
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -274,7 +288,7 @@ impl PrPlaceholderClaim {
             .pr_events
             .remove_if(&self.event_id, |_, entry| {
                 entry
-                    .event
+                    .claimed_event
                     .as_ref()
                     .is_some_and(|event| event.id == self.claimed_event_id)
                     && entry.commit == self.commit
@@ -292,13 +306,13 @@ impl Drop for PrPlaceholderClaim {
         if !self.completed {
             if let Some(mut entry) = self.purgatory.pr_events.get_mut(&self.event_id) {
                 if entry
-                    .event
+                    .claimed_event
                     .as_ref()
                     .is_some_and(|event| event.id == self.claimed_event_id)
                     && entry.commit == self.commit
                     && entry.prs_scope == self.prs_scope
                 {
-                    entry.event = None;
+                    entry.claimed_event = None;
                 }
             }
             self.purgatory.pr_placeholder_claims.remove(&self.event_id);
@@ -327,11 +341,14 @@ impl Purgatory {
 
     /// Register a receive-pack operation that must finish before shutdown state is saved.
     pub fn track_git_operation(&self) -> Option<GitOperationGuard> {
-        if !self.accepting_git_operations.load(Ordering::Acquire) {
+        let continuation = ADMITTED_GIT_OPERATION
+            .try_with(|permit| Arc::ptr_eq(&permit.active, &self.active_git_operations))
+            .unwrap_or(false);
+        if !continuation && !self.accepting_git_operations.load(Ordering::Acquire) {
             return None;
         }
         self.active_git_operations.fetch_add(1, Ordering::AcqRel);
-        if !self.accepting_git_operations.load(Ordering::Acquire) {
+        if !continuation && !self.accepting_git_operations.load(Ordering::Acquire) {
             if self.active_git_operations.fetch_sub(1, Ordering::AcqRel) == 1 {
                 self.git_operations_finished.notify_waiters();
             }
@@ -460,8 +477,25 @@ impl Purgatory {
     /// but whose exact main-database persistence could not be confirmed.
     pub fn enqueue_promotion_retry(&self, event_id: EventId, identifier: &str, repo_path: &Path) {
         if self.mark_promotion_in_flight(event_id, identifier, repo_path) {
-            self.enqueue_sync_immediate(identifier);
+            // A failure is not a new event. Preserve the worker's generation
+            // and attempt count so completion applies the normal backoff.
+            self.sync_queue
+                .entry(identifier.to_string())
+                .and_modify(|entry| {
+                    if !entry.in_progress && entry.attempt_count == 0 {
+                        entry.next_attempt = entry
+                            .next_attempt
+                            .min(Instant::now() + IMMEDIATE_SYNC_DELAY);
+                    }
+                })
+                .or_insert_with(|| SyncQueueEntry::new(IMMEDIATE_SYNC_DELAY));
         }
+    }
+
+    pub(crate) fn has_exact_promotion_retry(&self, event_id: &EventId, repo_path: &Path) -> bool {
+        self.promotion_retries
+            .get(event_id)
+            .is_some_and(|retry| retry.repo_path == repo_path)
     }
 
     /// Protect an exact promotion from normal expiry while persistence awaits.
@@ -576,6 +610,7 @@ impl Purgatory {
                 entry
                     .event
                     .as_ref()
+                    .or(entry.claimed_event.as_ref())
                     .is_some_and(|event| event.id == *event_id)
             })
     }
@@ -742,6 +777,7 @@ impl Purgatory {
         let now = Instant::now();
         let entry = PrPurgatoryEntry {
             event: Some(event),
+            claimed_event: None,
             commit,
             created_at: now,
             expires_at: now + DEFAULT_EXPIRY,
@@ -752,7 +788,7 @@ impl Purgatory {
         self.pr_events
             .entry(event_id)
             .and_modify(|existing| {
-                if existing.event.is_none() {
+                if existing.event.is_none() && existing.claimed_event.is_none() {
                     *existing = entry.clone();
                 }
             })
@@ -777,6 +813,7 @@ impl Purgatory {
         let now = Instant::now();
         let entry = PrPurgatoryEntry {
             event: None, // Placeholder - no event yet
+            claimed_event: None,
             commit,
             created_at: now,
             expires_at: now + DEFAULT_EXPIRY,
@@ -787,7 +824,7 @@ impl Purgatory {
         self.pr_events
             .entry(event_id)
             .and_modify(|existing| {
-                if existing.event.is_none() {
+                if existing.event.is_none() && existing.claimed_event.is_none() {
                     *existing = entry.clone();
                 }
             })
@@ -821,6 +858,7 @@ impl Purgatory {
         let now = Instant::now();
         let entry = PrPurgatoryEntry {
             event: None,
+            claimed_event: None,
             commit,
             created_at: now,
             expires_at: now + DEFAULT_EXPIRY,
@@ -834,7 +872,7 @@ impl Purgatory {
         self.pr_events
             .entry(event_id)
             .and_modify(|existing| {
-                if existing.event.is_none() {
+                if existing.event.is_none() && existing.claimed_event.is_none() {
                     *existing = entry.clone();
                 }
             })
@@ -908,12 +946,11 @@ impl Purgatory {
         if event.id.to_hex() != event_id {
             return None;
         }
-        if self
-            .pr_placeholder_claims
-            .insert(event_id.to_string(), ())
-            .is_some()
-        {
-            return None;
+        match self.pr_placeholder_claims.entry(event_id.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => return None,
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(());
+            }
         }
         let Some(mut entry) = self.pr_events.get_mut(event_id) else {
             self.pr_placeholder_claims.remove(event_id);
@@ -925,7 +962,7 @@ impl Purgatory {
             self.pr_placeholder_claims.remove(event_id);
             return None;
         }
-        entry.event = Some(event.clone());
+        entry.claimed_event = Some(event.clone());
         drop(entry);
         Some(PrPlaceholderClaim {
             purgatory: self.clone(),
@@ -1438,7 +1475,7 @@ impl Purgatory {
         events.extend(
             self.pr_events
                 .iter()
-                .filter_map(|entry| entry.event.clone())
+                .filter_map(|entry| entry.event.clone().or_else(|| entry.claimed_event.clone()))
                 .filter(|event| event.pubkey == *author),
         );
         events
@@ -2289,6 +2326,7 @@ impl Purgatory {
 
             let entry = PrPurgatoryEntry {
                 event: e.event,
+                claimed_event: None,
                 commit: e.commit,
                 created_at,
                 expires_at,
@@ -2698,7 +2736,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_placeholder_claim_exposes_event_and_restores_on_drop() {
+    fn pr_placeholder_claim_is_visible_only_to_deletion_and_restores_on_drop() {
         let purgatory = Purgatory::new(PathBuf::new());
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::GitPullRequest, "claimed PR")
@@ -2713,7 +2751,7 @@ mod tests {
             .expect("claim exact placeholder");
         assert_eq!(
             purgatory.find_pr(&event_id).and_then(|entry| entry.event),
-            Some(event.clone())
+            None
         );
         assert_eq!(
             purgatory.events_for_author(&event.pubkey),
@@ -2731,6 +2769,48 @@ mod tests {
             .expect("reclaim exact placeholder");
         assert!(claim.complete());
         assert!(purgatory.find_pr(&event_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_allows_only_continuations_of_the_same_admitted_operation() {
+        let purgatory = Purgatory::new(PathBuf::new());
+        let admitted = purgatory.track_git_operation().unwrap();
+        let waiter = {
+            let purgatory = purgatory.clone();
+            tokio::spawn(async move { purgatory.finish_git_operations().await })
+        };
+        // Use the same flag read by admission, not a timing-based barrier.
+        while purgatory.accepting_git_operations.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert!(purgatory.track_git_operation().is_none());
+        admitted
+            .run(async {
+                assert!(!waiter.is_finished());
+                let continuation = purgatory
+                    .track_git_operation()
+                    .expect("admitted continuation");
+                continuation
+                    .run(async {
+                        assert!(purgatory.track_git_operation().is_some());
+                    })
+                    .await;
+                let other = Purgatory::new(PathBuf::new());
+                other.finish_git_operations().await;
+                assert!(
+                    other.track_git_operation().is_none(),
+                    "a permit is scoped to one server"
+                );
+                let purgatory = purgatory.clone();
+                assert!(
+                    tokio::spawn(async move { purgatory.track_git_operation().is_none() })
+                        .await
+                        .unwrap(),
+                    "unrelated spawned work must not inherit admission"
+                );
+            })
+            .await;
+        waiter.await.unwrap();
     }
 }
 

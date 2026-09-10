@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,9 @@ use clap::Parser;
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Frame};
 use ngit_grasp::config::Config;
-use ngit_grasp::git::handlers::handle_receive_pack;
+use ngit_grasp::git::handlers::{handle_info_refs, handle_receive_pack};
+use ngit_grasp::git::protocol::GitService;
+use ngit_grasp::git::storage::{FamilyKey, LocalGitStorage};
 use ngit_grasp::git::sync::{
     process_newly_available_git_data, PurgatoryPromotionHooks, PurgatorySaveContext,
 };
@@ -24,6 +26,7 @@ use ngit_grasp::nostr::lifecycle::{
     HoldingStore, ReplaceableHistoryStore, RepositoryLifecycle, Tombstones,
 };
 use ngit_grasp::nostr::SharedDatabase;
+use ngit_grasp::purgatory::promotion_hooks::NostrPurgatoryPromotionHooks;
 use ngit_grasp::purgatory::Purgatory;
 use ngit_grasp::sync::rejected_index::RejectedEventsIndex;
 use nostr_database::error::Error as DatabaseError;
@@ -36,14 +39,14 @@ static PATH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 
 #[derive(Debug)]
 struct FailingSaveDatabase {
-    inner: nostr_memory::MemoryDatabase,
+    inner: SharedDatabase,
     reported_status: Option<SaveEventStatus>,
 }
 
 impl FailingSaveDatabase {
     fn new() -> Self {
         Self {
-            inner: nostr_memory::MemoryDatabase::unbounded(),
+            inner: Arc::new(nostr_memory::MemoryDatabase::unbounded()),
             reported_status: None,
         }
     }
@@ -336,6 +339,9 @@ async fn receive_pack_terminal_flush_waits_for_purgatory_promotion() {
     );
 
     let entered = Arc::new(Semaphore::new(0));
+    // This isolated protocol test starts at the persistence-retry boundary.
+    // Real object-arrival eligibility is covered in promotion_durability.
+    assert!(purgatory.mark_promotion_in_flight(announcement.id, identifier, &repo_path));
     let release = Arc::new(Semaphore::new(0));
     let hooks = BlockingAnnouncementPromotion {
         entered: entered.clone(),
@@ -478,6 +484,7 @@ async fn announcement_save_error_retains_event_for_retry() {
         HashSet::new(),
     );
 
+    assert!(purgatory.mark_promotion_in_flight(announcement.id, identifier, &repo_path));
     let result = process_newly_available_git_data(
         &repo_path,
         &HashSet::new(),
@@ -573,7 +580,51 @@ fn pending_announcement_fixture() -> (tempfile::TempDir, std::path::PathBuf, Pur
         repo_path.clone(),
         HashSet::new(),
     );
+    assert!(purgatory.mark_promotion_in_flight(announcement.id, identifier, &repo_path));
     (git_data, repo_path, purgatory, announcement)
+}
+
+#[tokio::test]
+async fn repeated_database_failures_preserve_generation_and_increase_retry_backoff() {
+    let (git_data, repo_path, purgatory, announcement) = pending_announcement_fixture();
+    let database: SharedDatabase = Arc::new(FailingSaveDatabase::new());
+    let identifier = "exact-persistence";
+    purgatory.enqueue_sync_immediate(identifier);
+    for (attempt, seconds) in [20, 40, 80, 120, 120].into_iter().enumerate() {
+        let generation = {
+            let mut entry = purgatory.sync_queue().get_mut(identifier).unwrap();
+            entry.next_attempt = std::time::Instant::now();
+            entry.in_progress = true;
+            entry.generation
+        };
+        let result = process_newly_available_git_data(
+            &repo_path,
+            &HashSet::new(),
+            &database,
+            None,
+            &purgatory,
+            git_data.path(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!result.errors.is_empty());
+        assert!(purgatory.contains_event(&announcement.id));
+        let mut entry = purgatory.sync_queue().get_mut(identifier).unwrap();
+        assert_eq!(
+            entry.generation, generation,
+            "a retry failure is not new work"
+        );
+        entry.on_sync_complete();
+        assert_eq!(entry.attempt_count, attempt as u32 + 1);
+        assert_eq!(entry.backoff(), Duration::from_secs(seconds));
+        assert!(
+            entry
+                .next_attempt
+                .saturating_duration_since(std::time::Instant::now())
+                >= Duration::from_secs(seconds - 1)
+        );
+    }
 }
 
 #[tokio::test]
@@ -585,7 +636,7 @@ async fn reported_success_or_duplicate_cannot_release_an_absent_event() {
     ] {
         let (git_data, repo_path, purgatory, announcement) = pending_announcement_fixture();
         let database: SharedDatabase = Arc::new(FailingSaveDatabase {
-            inner: nostr_memory::MemoryDatabase::unbounded(),
+            inner: Arc::new(nostr_memory::MemoryDatabase::unbounded()),
             reported_status: Some(status),
         });
         let result = process_newly_available_git_data(
@@ -616,7 +667,7 @@ async fn reported_success_or_duplicate_cannot_release_an_absent_event() {
 #[tokio::test]
 async fn exact_duplicate_is_released_once_without_losing_idempotence() {
     let (git_data, repo_path, purgatory, announcement) = pending_announcement_fixture();
-    let inner = nostr_memory::MemoryDatabase::unbounded();
+    let inner: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
     inner.save_event(&announcement).await.unwrap();
     let database: SharedDatabase = Arc::new(FailingSaveDatabase {
         inner,
@@ -646,7 +697,7 @@ async fn replaced_event_is_not_a_successful_direct_finalization() {
     use ngit_grasp::nostr::persistence::{AcceptedEventSaveOutcome, EventPersistence, SaveContext};
     let (_git_data, _repo_path, _purgatory, announcement) = pending_announcement_fixture();
     let database: SharedDatabase = Arc::new(FailingSaveDatabase {
-        inner: nostr_memory::MemoryDatabase::unbounded(),
+        inner: Arc::new(nostr_memory::MemoryDatabase::unbounded()),
         reported_status: Some(SaveEventStatus::Rejected(RejectedReason::Replaced)),
     });
     let persistence = EventPersistence::new(&database);
@@ -706,6 +757,9 @@ async fn receive_pack_reports_failure_when_exact_announcement_is_rejected() {
         database: database.clone(),
         replacement: replacement.clone(),
     };
+    // The fake subprocess has no object database. Start at the exact
+    // persistence-retry boundary, as the other isolated promotion tests do.
+    assert!(purgatory.mark_promotion_in_flight(announcement.id, identifier, &repo_path));
     let response = handle_receive_pack(
         repo_path,
         receive_pack_request_body(),
@@ -911,6 +965,423 @@ async fn prs_receive_pack_streams_stdout_before_cleanup_removes_empty_repo() {
         !repo_path.exists(),
         "/prs/ cleanup should remove zero-ref repo after receive-pack exits"
     );
+}
+
+/// A loopback-only transport around the production receive-pack handlers.
+/// Unlike TestRelay, this fixture can inject main-database save failures without
+/// exposing a fault-injection switch in the deployed binary.
+struct ReceivePackServer {
+    url: String,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct ReceivePackContext {
+    repo: PathBuf,
+    root: PathBuf,
+    owner: PublicKey,
+    identifier: String,
+    prs: bool,
+    database: SharedDatabase,
+    purgatory: Arc<Purgatory>,
+}
+
+impl ReceivePackServer {
+    async fn start(ctx: ReceivePackContext) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/test.git", listener.local_addr().unwrap());
+        let locks = new_repo_init_locks();
+        let policy = Arc::new(test_write_policy(
+            ctx.database.clone(),
+            ctx.purgatory.clone(),
+            locks.clone(),
+            &ctx.root,
+        ));
+        let relay = LocalRelayBuilder::default().build();
+        let rejected = Arc::new(RejectedEventsIndex::new(
+            Duration::from_secs(120),
+            Duration::from_secs(604800),
+        ));
+        let hooks = Arc::new(NostrPurgatoryPromotionHooks::git_push(
+            policy.clone(),
+            rejected.clone(),
+            Some(relay.clone()),
+        ));
+        let ctx = Arc::new(ctx);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ctx = ctx.clone();
+                let policy = policy.clone();
+                let locks = locks.clone();
+                let relay = relay.clone();
+                let rejected = rejected.clone();
+                let hooks = hooks.clone();
+                connections.spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let ctx = ctx.clone();
+                            let policy = policy.clone();
+                            let locks = locks.clone();
+                            let relay = relay.clone();
+                            let rejected = rejected.clone();
+                            let hooks = hooks.clone();
+                            async move {
+                                let response = if request.method() == hyper::Method::GET {
+                                    handle_info_refs(
+                                        ctx.repo.clone(),
+                                        GitService::ReceivePack,
+                                        None,
+                                    )
+                                    .await
+                                    .unwrap()
+                                } else {
+                                    let body =
+                                        request.into_body().collect().await.unwrap().to_bytes();
+                                    if ctx.prs {
+                                        let prs = PrsUrl {
+                                            submitter: ctx.owner,
+                                            identifier: ctx.identifier.clone(),
+                                            subpath: "git-receive-pack".into(),
+                                        };
+                                        handle_prs_receive_pack(
+                                            &prs,
+                                            body,
+                                            ctx.database.clone(),
+                                            relay,
+                                            ctx.purgatory.clone(),
+                                            policy,
+                                            rejected,
+                                            ctx.root.to_str().unwrap(),
+                                            None,
+                                            locks,
+                                            "streaming-test.example",
+                                            None,
+                                        )
+                                        .await
+                                        .unwrap()
+                                    } else {
+                                        handle_receive_pack(
+                                            ctx.repo.clone(),
+                                            body,
+                                            ctx.database.clone(),
+                                            relay,
+                                            &ctx.identifier,
+                                            &ctx.owner.to_hex(),
+                                            ctx.purgatory.clone(),
+                                            ctx.root.to_str().unwrap(),
+                                            None,
+                                            None,
+                                            Some(hooks),
+                                            None,
+                                        )
+                                        .await
+                                        .unwrap()
+                                    }
+                                };
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        },
+                    );
+                    // Client disconnect is a valid outcome for the injected failure.
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+                while connections.try_join_next().is_some() {}
+            }
+        });
+        Self {
+            url,
+            task: Some(task),
+        }
+    }
+
+    async fn stop(mut self) {
+        let task = self.task.take().unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+impl Drop for ReceivePackServer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+fn real_git(repo: &Path, args: &[&str]) -> String {
+    let output = grasp_audit::git::git_command()
+        .current_dir(repo)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[tokio::test]
+async fn real_git_reports_late_persistence_failure_and_lmdb_restart_recovers() {
+    real_client_push(false, false).await;
+}
+
+#[tokio::test]
+async fn real_git_prs_reports_late_persistence_failure_and_lmdb_restart_recovers() {
+    real_client_push(true, false).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_real_git_push_through_persistence_before_checkpoint() {
+    real_client_push(false, true).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_real_git_prs_push_through_persistence_before_checkpoint() {
+    real_client_push(true, true).await;
+}
+
+async fn real_client_push(prs: bool, shutdown: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _env_lock = PATH_ENV_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("git");
+    let client_repo = directory.path().join("client");
+    std::fs::create_dir(&client_repo).unwrap();
+    real_git(&client_repo, &["init", "--bare", "--initial-branch=main"]);
+    let tree = real_git(&client_repo, &["mktree"]);
+    let commit = real_git(
+        &client_repo,
+        &["commit-tree", &tree, "-m", "real client push"],
+    );
+    real_git(&client_repo, &["update-ref", "refs/heads/main", &commit]);
+    let keys = Keys::generate();
+    let identifier = "real-client";
+    let owner = keys.public_key();
+    let repo = if prs {
+        prs_repo_path(&root, &owner.to_hex(), identifier)
+    } else {
+        root.join(owner.to_bech32().unwrap())
+            .join(format!("{identifier}.git"))
+    };
+    LocalGitStorage::new(&root)
+        .create_thin_view(&FamilyKey::sha1(identifier).unwrap(), &repo)
+        .unwrap();
+    // Override hostile global hooks for the server's actual Git subprocesses.
+    let hooks_dir = directory.path().join("hooks");
+    std::fs::create_dir(&hooks_dir).unwrap();
+    real_git(
+        &repo,
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    let purgatory = Arc::new(Purgatory::new(&root));
+    let (required, refspec) = if prs {
+        let event = EventBuilder::new(Kind::GitPullRequest, "PR before push")
+            .tags([
+                Tag::custom("a", [format!("30617:{}:{identifier}", owner.to_hex())]),
+                Tag::custom("c", [commit.clone()]),
+                Tag::custom(
+                    "clone",
+                    [format!(
+                        "https://streaming-test.example/prs/{}/{identifier}.git",
+                        owner.to_bech32().unwrap()
+                    )],
+                ),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        purgatory.add_pr(event.clone(), event.id.to_hex(), commit.clone(), false);
+        let refspec = format!("refs/heads/main:refs/nostr/{}", event.id);
+        (vec![event], refspec)
+    } else {
+        let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([Tag::identifier(identifier)])
+            .finalize(&keys)
+            .unwrap();
+        purgatory.add_announcement(
+            announcement.clone(),
+            identifier.into(),
+            owner,
+            repo.clone(),
+            HashSet::new(),
+        );
+        let state = EventBuilder::new(Kind::RepoState, "")
+            .tags([
+                Tag::identifier(identifier),
+                Tag::custom("refs/heads/main", [commit.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        purgatory.add_state(state.clone(), identifier.into(), owner, false);
+        (
+            vec![announcement, state],
+            "refs/heads/main:refs/heads/main".into(),
+        )
+    };
+    let db_path = directory.path().join("lmdb");
+    let inner: SharedDatabase = Arc::new(nostr_lmdb::NostrLmdb::open(&db_path).await.unwrap());
+    let database: SharedDatabase = if shutdown {
+        inner.clone()
+    } else {
+        Arc::new(FailingSaveDatabase {
+            inner: inner.clone(),
+            reported_status: None,
+        })
+    };
+    // The post-receive hook signals that refs are updated and blocks before
+    // subprocess exit, using a socket barrier rather than timing/sleeps.
+    let barrier = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    if shutdown {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = hooks_dir.join("post-receive");
+        std::fs::write(&hook, format!("#!/usr/bin/env bash\nset -euo pipefail\ncat >/dev/null\nexec 3<>/dev/tcp/127.0.0.1/{}\nprintf ready >&3\nIFS= read -r release <&3\n", barrier.local_addr().unwrap().port())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let server = ReceivePackServer::start(ReceivePackContext {
+        repo: repo.clone(),
+        root: root.clone(),
+        owner,
+        identifier: identifier.into(),
+        prs,
+        database: database.clone(),
+        purgatory: purgatory.clone(),
+    })
+    .await;
+    let mut command = tokio::process::Command::from(grasp_audit::git::git_command());
+    command
+        .current_dir(&client_repo)
+        .args(["push", "--porcelain", &server.url, &refspec])
+        .kill_on_drop(true);
+    let client = tokio::spawn(async move { command.output().await.unwrap() });
+    let checkpoint = directory.path().join("purgatory.json");
+    let mut drain = None;
+    if shutdown {
+        let (mut socket, _) = timeout(Duration::from_secs(15), barrier.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ready = [0; 5];
+        socket.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+        let p = purgatory.clone();
+        let path = checkpoint.clone();
+        drain = Some(tokio::spawn(async move {
+            p.finish_git_operations().await;
+            p.save_to_disk(&path).unwrap();
+        }));
+        timeout(Duration::from_secs(5), async {
+            while purgatory.track_git_operation().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown must close new admission");
+        assert!(
+            !drain.as_ref().unwrap().is_finished(),
+            "drain must wait for the admitted push"
+        );
+        assert!(
+            !checkpoint.exists(),
+            "final checkpoint cannot precede persistence"
+        );
+        socket.write_all(b"continue\n").await.unwrap();
+    }
+    let output = timeout(Duration::from_secs(30), client)
+        .await
+        .expect("real Git client must finish")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.success(),
+        shutdown,
+        "stdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if !shutdown {
+        assert!(
+            stderr.contains("GRASP finalization failed"),
+            "client must report late failure: {stderr}"
+        );
+    }
+    let remote_ref = refspec.split_once(':').unwrap().1;
+    assert_eq!(
+        real_git(&repo, &["rev-parse", remote_ref]),
+        commit,
+        "late failure is not a Git rollback"
+    );
+    for event in &required {
+        assert_eq!(
+            database.event_by_id(&event.id).await.unwrap().is_some(),
+            shutdown
+        );
+        assert_eq!(purgatory.contains_event(&event.id), !shutdown);
+    }
+    if let Some(drain) = drain {
+        timeout(Duration::from_secs(10), drain)
+            .await
+            .unwrap()
+            .unwrap();
+    } else {
+        purgatory.finish_git_operations().await;
+        purgatory.save_to_disk(&checkpoint).unwrap();
+    }
+    server.stop().await;
+    drop(database);
+    drop(inner);
+    drop(purgatory);
+    let restored = Arc::new(Purgatory::new(&root));
+    restored.restore_from_disk(&checkpoint).unwrap();
+    let database: SharedDatabase = Arc::new(nostr_lmdb::NostrLmdb::open(&db_path).await.unwrap());
+    if !shutdown {
+        assert!(restored.has_promotion_retry(identifier));
+        let naughty = Arc::new(ngit_grasp::sync::naughty_list::NaughtyListTracker::with_defaults());
+        let ctx = ngit_grasp::purgatory::sync::RealSyncContext::new(
+            restored.clone(),
+            database.clone(),
+            root.clone(),
+            None,
+            None,
+            None,
+            naughty.clone(),
+            ngit_grasp::outbound::OutboundTargetPolicy {
+                allow_non_global: false,
+            },
+            None,
+            None,
+        );
+        assert!(
+            ngit_grasp::purgatory::sync::sync_identifier(
+                &ctx,
+                identifier,
+                &Arc::new(ngit_grasp::purgatory::sync::ThrottleManager::new(5, 100)),
+                &naughty
+            )
+            .await,
+            "checkpointed promotions must recover with no new push or remote"
+        );
+    }
+    for event in &required {
+        assert_eq!(
+            database.event_by_id(&event.id).await.unwrap(),
+            Some(event.clone())
+        );
+        assert!(!restored.contains_event(&event.id));
+    }
+    assert!(!restored.has_promotion_retry(identifier));
+    drop(database);
+    let database = nostr_lmdb::NostrLmdb::open(&db_path).await.unwrap();
+    for event in &required {
+        assert_eq!(
+            database.event_by_id(&event.id).await.unwrap(),
+            Some(event.clone())
+        );
+    }
 }
 
 fn frame_data(frame: Frame<Bytes>) -> Bytes {

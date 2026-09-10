@@ -225,11 +225,9 @@ impl PrEventPolicy {
                 prs_scope.as_ref(),
                 event,
             ) else {
-                tracing::debug!(
-                    event_id = %event_id,
-                    "PR placeholder changed or expired during validation"
-                );
-                return Ok(PrGitDataStatus::Missing);
+                // Missing would let the caller's add_pr path bypass another
+                // admission attempt's claim and its still-pending validation.
+                bail!("PR placeholder changed or is already being validated; retry submission");
             };
             placeholder_claim = Some(claim);
             let (guards, snapshots) = self
@@ -248,7 +246,7 @@ impl PrEventPolicy {
                 .ctx
                 .purgatory
                 .find_pr(&event_id)
-                .and_then(|entry| entry.event)
+                .and_then(|entry| entry.claimed_event)
                 .is_none_or(|claimed| claimed.id != event.id)
             {
                 return Ok(PrGitDataStatus::Missing);

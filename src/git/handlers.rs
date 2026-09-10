@@ -791,32 +791,28 @@ pub async fn handle_receive_pack(
     let identifier = identifier.to_owned();
     let git_data_path = git_data_path.to_owned();
 
-    tokio::spawn(async move {
-        stream_receive_pack_output(
-            git,
-            stdout,
-            stderr,
-            tx,
-            repo_path,
-            new_oids,
-            required_events,
-            database,
-            relay,
-            identifier,
-            purgatory,
-            git_data_path,
-            request_body_for_errors,
-            repo_lifecycle_guard,
-            promotion_hooks,
-            metrics,
-            operation_guard,
-            storage,
-            family_key,
-            family_lease,
-            pushed_refs,
-        )
-        .await;
-    });
+    tokio::spawn(operation_guard.run(stream_receive_pack_output(
+        git,
+        stdout,
+        stderr,
+        tx,
+        repo_path,
+        new_oids,
+        required_events,
+        database,
+        relay,
+        identifier,
+        purgatory,
+        git_data_path,
+        request_body_for_errors,
+        repo_lifecycle_guard,
+        promotion_hooks,
+        metrics,
+        storage,
+        family_key,
+        family_lease,
+        pushed_refs,
+    )));
 
     Ok(streaming_response(GitService::ReceivePack, rx))
 }
@@ -839,7 +835,6 @@ async fn stream_receive_pack_output<S, E>(
     repo_lifecycle_guard: Option<LifecycleReadGuard>,
     promotion_hooks: Option<Arc<dyn PurgatoryPromotionHooks>>,
     metrics: Option<Arc<Metrics>>,
-    _operation_guard: crate::purgatory::GitOperationGuard,
     storage: LocalGitStorage,
     family_key: FamilyKey,
     family_lease: Option<FamilyWriteLease>,

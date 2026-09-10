@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gates; shutdown drains active operations before the final checkpoint.
 - Kept v3.0.1's selected-coordinate and reciprocal-maintainer authority rules
   when tracking the pending announcements required to authorize a push.
+- Prevented background retries from promoting empty provisional announcements,
+  and isolated unvalidated PR placeholder claims from promotion and checkpoints.
+- Preserved exponential backoff during persistent promotion failures, reprocessed
+  synced dependents after git-first PR finalization, and allowed admitted pushes
+  to finish persistence while shutdown drains their operation permits.
 
 ## [3.0.1] - 2026-08-29
 

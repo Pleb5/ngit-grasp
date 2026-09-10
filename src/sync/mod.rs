@@ -9246,6 +9246,15 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_dependency_reprocesses_a_synced_policy_orphan() {
+        assert_synced_dependency_reprocessed(false).await;
+    }
+
+    #[tokio::test]
+    async fn placeholder_backed_pr_reprocesses_a_synced_policy_orphan() {
+        assert_synced_dependency_reprocessed(true).await;
+    }
+
+    async fn assert_synced_dependency_reprocessed(placeholder_backed_pr: bool) {
         let directory = tempfile::tempdir().expect("create test directory");
         let git_data_path = directory.path().join("git");
         let mut config = Config::for_testing();
@@ -9255,10 +9264,10 @@ mod tests {
             .join("relay")
             .to_string_lossy()
             .into_owned();
-        let purgatory = Arc::new(crate::purgatory::Purgatory::new(git_data_path));
+        let purgatory = Arc::new(crate::purgatory::Purgatory::new(git_data_path.clone()));
         let runtime = crate::nostr::builder::create_relay(
             &config,
-            purgatory,
+            purgatory.clone(),
             crate::grasp06::receive::RepoInitLocks::default(),
             None,
         )
@@ -9269,9 +9278,59 @@ mod tests {
             Duration::from_secs(604800),
         ));
         let keys = Keys::generate();
-        let parent = EventBuilder::new(Kind::GitUserGraspList, "dependency")
-            .finalize(&keys)
-            .expect("build accepted dependency");
+        let parent = if placeholder_backed_pr {
+            let identifier = "dependency";
+            let repo = git_data_path
+                .join(keys.public_key().to_bech32().unwrap())
+                .join(format!("{identifier}.git"));
+            let family = crate::git::storage::FamilyKey::sha1(identifier).unwrap();
+            crate::git::storage::LocalGitStorage::new(&git_data_path)
+                .create_thin_view(&family, &repo)
+                .unwrap();
+            let git = |args: &[&str]| {
+                let output = grasp_audit::git::git_command()
+                    .current_dir(&repo)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_string()
+            };
+            let tree = git(&["mktree"]);
+            let commit = git(&["commit-tree", &tree, "-m", "dependency"]);
+            let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+                .tags([Tag::identifier(identifier)])
+                .finalize(&keys)
+                .unwrap();
+            runtime
+                .stores
+                .database
+                .save_event(&announcement)
+                .await
+                .unwrap();
+            let parent = EventBuilder::new(Kind::GitPullRequest, "placeholder parent")
+                .tags([
+                    Tag::custom(
+                        "a",
+                        [format!("30617:{}:{identifier}", keys.public_key().to_hex())],
+                    ),
+                    Tag::custom("c", [commit.clone()]),
+                ])
+                .finalize(&keys)
+                .unwrap();
+            git(&["update-ref", &format!("refs/nostr/{}", parent.id), &commit]);
+            purgatory.add_pr_placeholder(parent.id.to_hex(), commit);
+            parent
+        } else {
+            EventBuilder::new(Kind::GitUserGraspList, "dependency")
+                .finalize(&keys)
+                .expect("build accepted dependency")
+        };
         let child = EventBuilder::new(Kind::TextNote, "dependent comment")
             .tags([Tag::event(parent.id)])
             .finalize(&keys)

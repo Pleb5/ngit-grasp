@@ -377,7 +377,7 @@ pub async fn handle_prs_receive_pack(
     // `run_receive_pack` call must therefore move into this task: forwarding
     // stdout, classifying Git failures, decrementing `in_flight`, race-window
     // validation, empty-repo cleanup, purgatory promotion, and metrics.
-    tokio::spawn(stream_prs_receive_pack_output(
+    tokio::spawn(operation_guard.run(stream_prs_receive_pack_output(
         git,
         stdout,
         stderr,
@@ -397,11 +397,10 @@ pub async fn handle_prs_receive_pack(
         prs.identifier.clone(),
         domain.to_string(),
         metrics,
-        operation_guard,
         storage,
         family_key,
         use_family.then_some(family_lease),
-    ));
+    )));
 
     Ok(streaming_response(GitService::ReceivePack, rx))
 }
@@ -522,7 +521,6 @@ async fn stream_prs_receive_pack_output<S, E>(
     identifier: String,
     domain: String,
     metrics: Option<Arc<Metrics>>,
-    _operation_guard: crate::purgatory::GitOperationGuard,
     storage: LocalGitStorage,
     family_key: FamilyKey,
     family_lease: Option<FamilyWriteLease>,

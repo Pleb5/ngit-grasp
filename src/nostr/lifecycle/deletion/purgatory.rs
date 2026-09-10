@@ -164,7 +164,7 @@ impl DeletionPolicy {
         // Only remove if the entry has an actual event (not a placeholder) and the
         // event's author matches the deletion request author.
         if let Some(entry) = self.ctx.purgatory.find_pr(target_id_hex) {
-            if let Some(ref event) = entry.event {
+            if let Some(ref event) = entry.event.or(entry.claimed_event) {
                 if event.pubkey == *author {
                     tracing::info!(
                         event_id = %target_id_hex,

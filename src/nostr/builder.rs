@@ -678,7 +678,14 @@ impl Nip34WritePolicy {
                 WritePolicyResult::Accept
             }
             Ok(crate::nostr::policy::PrGitDataStatus::Persisted) => {
-                duplicate("saved while finalizing PR placeholder")
+                if is_synced {
+                    // Sync checked absence before admission. Its Accept path
+                    // handles duplicate saves after pre-persistence and must
+                    // still run the normal dependent-event closure.
+                    WritePolicyResult::Accept
+                } else {
+                    duplicate("saved while finalizing PR placeholder")
+                }
             }
             Err(e) => {
                 // Error checking git data - reject event
@@ -890,10 +897,10 @@ impl WritePolicy for Nip34WritePolicy {
         addr: &'a SocketAddr,
     ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
-            let Some(_operation_guard) = self.purgatory().track_git_operation() else {
+            let Some(operation_guard) = self.purgatory().track_git_operation() else {
                 return reject_error("server is shutting down");
             };
-
+            operation_guard.run(async {
             // The operator may reuse this service identity with trusted
             // automation such as ngit-ci, so owner-signed events skip the
             // blacklist — if the key is ever compromised, rotating it is the
@@ -989,6 +996,7 @@ impl WritePolicy for Nip34WritePolicy {
             };
 
             result
+            }).await
         })
     }
 }

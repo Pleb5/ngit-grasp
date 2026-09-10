@@ -156,7 +156,11 @@ impl DeletionPolicy {
                 }
             }
             if let Some(target) = self.ctx.purgatory.find_pr(&id.to_hex()) {
-                if let Some(target) = target.event.filter(|target| target.pubkey == event.pubkey) {
+                if let Some(target) = target
+                    .event
+                    .or(target.claimed_event)
+                    .filter(|target| target.pubkey == event.pubkey)
+                {
                     for identifier in repository_identifiers_from_event(&target) {
                         scopes.insert(RecoveryScope {
                             owner_pubkey_hex: target.pubkey.to_hex(),

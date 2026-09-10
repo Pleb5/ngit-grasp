@@ -105,6 +105,9 @@ runtime:
   promotions, stop background mutation, persist a final state snapshot
   (purgatory, exact promotion retries, and rejected-events cache), and clean up
   placeholder refs
+  - Admitted pushes retain a server-specific task-local permit through nested
+    promotion and policy calls; shutting down rejects new top-level work, not
+    continuations that the drain is waiting for
 
 **Key Dependencies:**
 
@@ -445,6 +448,13 @@ pub struct Purgatory {
      notification, release accounting, or the receive-pack terminal flush
    - Retain retryable persistence failures and their local repository paths in
      checkpoints; retry even when no remote Git objects are needed
+   - Require actual view data or authorized state objects before announcement
+     promotion; a provisional directory or another event's retry is insufficient
+   - Preserve queue generation and exponential backoff on repeated failures
+   - Keep unvalidated PR claims separate from promotion-ready events; checkpoints
+     retain the original placeholder and require event revalidation after restart
+   - Reprocess synced dependent events after git-first PR finalization, just as
+     after ordinary accepted-event persistence
    - Serialize promotion with deletion/vanish lifecycle locks and recheck gates
    - Preserve v3 selected-coordinate authority when tracking pending lead and
      reciprocal-acceptance announcements required by a push

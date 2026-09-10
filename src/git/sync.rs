@@ -35,7 +35,7 @@ use std::process::Command;
 use tracing::{debug, info, warn};
 
 use async_trait::async_trait;
-use nostr_sdk::prelude::{Event, RejectedReason, SaveEventStatus};
+use nostr_sdk::prelude::{Event, PublicKey, RejectedReason, SaveEventStatus};
 
 use crate::git::authorization::{
     collect_state_maintainers_by_coordinate, fetch_repository_data_excluding_purgatory,
@@ -1024,6 +1024,9 @@ async fn promote_purgatory_announcement(
     let Some(entry) = purgatory.find_announcement(owner, identifier) else {
         return result;
     };
+    if entry.soft_expired || !entry.repo_path.exists() {
+        return result;
+    }
     let event = entry.event;
     let retry_repo_path = entry.repo_path;
 
@@ -1055,6 +1058,14 @@ async fn promote_purgatory_announcement(
             ));
             return result;
         }
+    }
+    // A retry for another event (or merely an existing provisional directory)
+    // is not evidence that this exact announcement has received Git data.
+    if !purgatory.has_exact_promotion_retry(&event.id, &retry_repo_path)
+        && !announcement_git_data_ready(owner, identifier, &retry_repo_path, database, purgatory)
+            .await
+    {
+        return result;
     }
     if !purgatory.mark_promotion_in_flight(event.id, identifier, &retry_repo_path) {
         return result;
@@ -1130,6 +1141,46 @@ async fn promote_purgatory_announcement(
     result
 }
 
+async fn announcement_git_data_ready(
+    owner: &PublicKey,
+    identifier: &str,
+    repo_path: &Path,
+    database: &SharedDatabase,
+    purgatory: &Purgatory,
+) -> bool {
+    // Foreground pushes install view refs; remote object-only fetches may not.
+    if crate::git::list_refs(repo_path)
+        .is_ok_and(|refs| refs.iter().any(|(_, oid)| oid_exists(repo_path, oid)))
+    {
+        return true;
+    }
+    let Ok(data) = fetch_repository_data_with_purgatory(database, purgatory, identifier).await
+    else {
+        return false;
+    };
+    let membership = crate::git::authorization::compute_membership(
+        &data.announcements,
+        &owner.to_hex(),
+        identifier,
+    );
+    purgatory.find_state(identifier).iter().any(|pending| {
+        membership
+            .state_maintainers
+            .contains(&pending.event.pubkey.to_hex())
+            && RepositoryState::from_event(pending.event.clone()).is_ok_and(|state| {
+                (state
+                    .branches
+                    .iter()
+                    .any(|branch| !branch.commit.starts_with("ref: "))
+                    || state
+                        .tags
+                        .iter()
+                        .any(|tag| !tag.commit.starts_with("ref: ")))
+                    && can_apply_state(&state.event, repo_path)
+            })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn process_newly_available_git_data(
     source_repo_path: &Path,
@@ -1140,80 +1191,85 @@ pub async fn process_newly_available_git_data(
     git_data_path: &Path,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
 ) -> anyhow::Result<ProcessResult> {
-    let _operation_guard = purgatory
+    let operation_guard = purgatory
         .track_git_operation()
         .ok_or_else(|| anyhow::anyhow!("server is shutting down"))?;
-    let mut result = ProcessResult::default();
+    operation_guard
+        .run(async {
+            let mut result = ProcessResult::default();
 
-    // Extract identifier from repo path
-    let identifier = match extract_identifier_from_repo_path(source_repo_path, git_data_path) {
-        Some(id) => id,
-        None => {
+            // Extract identifier from repo path
+            let identifier =
+                match extract_identifier_from_repo_path(source_repo_path, git_data_path) {
+                    Some(id) => id,
+                    None => {
+                        debug!(
+                            repo_path = %source_repo_path.display(),
+                            "Could not extract identifier from repo path"
+                        );
+                        return Ok(result);
+                    }
+                };
+
             debug!(
-                repo_path = %source_repo_path.display(),
-                "Could not extract identifier from repo path"
+                identifier = %identifier,
+                new_oids_count = new_oids.len(),
+                "Processing newly available git data"
             );
-            return Ok(result);
-        }
-    };
 
-    debug!(
-        identifier = %identifier,
-        new_oids_count = new_oids.len(),
-        "Processing newly available git data"
-    );
+            // Process announcements from purgatory
+            let announcement_result = process_purgatory_announcements(
+                &identifier,
+                source_repo_path,
+                database,
+                local_relay,
+                purgatory,
+                git_data_path,
+                promotion_hooks,
+            )
+            .await;
+            result.merge(announcement_result);
 
-    // Process announcements from purgatory
-    let announcement_result = process_purgatory_announcements(
-        &identifier,
-        source_repo_path,
-        database,
-        local_relay,
-        purgatory,
-        git_data_path,
-        promotion_hooks,
-    )
-    .await;
-    result.merge(announcement_result);
+            // Process state events from purgatory
+            let state_result = process_purgatory_state_events(
+                &identifier,
+                source_repo_path,
+                database,
+                local_relay,
+                purgatory,
+                git_data_path,
+                promotion_hooks,
+            )
+            .await;
+            result.merge(state_result);
 
-    // Process state events from purgatory
-    let state_result = process_purgatory_state_events(
-        &identifier,
-        source_repo_path,
-        database,
-        local_relay,
-        purgatory,
-        git_data_path,
-        promotion_hooks,
-    )
-    .await;
-    result.merge(state_result);
+            // Process PR events from purgatory
+            let pr_result = process_purgatory_pr_events(
+                &identifier,
+                source_repo_path,
+                database,
+                local_relay,
+                purgatory,
+                git_data_path,
+                promotion_hooks,
+            )
+            .await;
+            result.merge(pr_result);
 
-    // Process PR events from purgatory
-    let pr_result = process_purgatory_pr_events(
-        &identifier,
-        source_repo_path,
-        database,
-        local_relay,
-        purgatory,
-        git_data_path,
-        promotion_hooks,
-    )
-    .await;
-    result.merge(pr_result);
+            if result.released_any() {
+                info!(
+                    identifier = %identifier,
+                    announcements_released = result.announcements_released,
+                    states_released = result.states_released,
+                    prs_released = result.prs_released,
+                    repos_synced = result.repos_synced,
+                    "Released events from purgatory after git data became available"
+                );
+            }
 
-    if result.released_any() {
-        info!(
-            identifier = %identifier,
-            announcements_released = result.announcements_released,
-            states_released = result.states_released,
-            prs_released = result.prs_released,
-            repos_synced = result.repos_synced,
-            "Released events from purgatory after git data became available"
-        );
-    }
-
-    Ok(result)
+            Ok(result)
+        })
+        .await
 }
 
 /// Process purgatory promotions for owner repos aligned by state processing.
@@ -1671,6 +1727,9 @@ async fn process_purgatory_state_events(
                     // keeps running and eventually deletes the bare repo even though the
                     // announcement was effectively satisfied.
                     for announcement in &db_repo_data.announcements {
+                        if !authorized_coordinates.contains(&announcement.event.pubkey.to_hex()) {
+                            continue;
+                        }
                         let target_repo_path = git_data_path.join(announcement.repo_path());
                         if target_repo_path == source_repo_path {
                             // This is the source repo — already handled by
