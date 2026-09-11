@@ -4,6 +4,10 @@ ngit-grasp supports several single-instance production layouts. Choose the
 guide matching the host you already operate; every guide implements the same
 [deployment contract](../reference/deployment-contract.md).
 
+For an existing relay, use the [maintenance checklist](maintain-relay.md) before
+an upgrade, incident intervention, or repository cleanup. Fresh-install examples
+are not instructions to replace existing configuration or identity.
+
 | Environment | Start here | Supplied artifact |
 | --- | --- | --- |
 | Docker or Podman host | [Docker and Compose](deploy-docker.md) | Published OCI image, `compose.yaml`, optional Caddy overlay |

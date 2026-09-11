@@ -108,9 +108,11 @@ checked-in environment file, or hosting template.
 ## Health and verification
 
 The HTTP listener starts only after configuration validation, storage
-initialization, migrations, and startup integrity work. Until a dedicated
-health route exists, platform health checks should request the configured base
-path and accept any `2xx` response.
+initialization, and the blocking storage migration. Storage and authorization
+integrity checks run in the background and may complete after the relay starts
+serving traffic. Until a dedicated health route exists, platform health checks
+should request the configured base path and accept any `2xx` response. This
+checks availability, not completion of the integrity audit.
 
 After deployment, run:
 
@@ -122,12 +124,20 @@ The verifier checks NIP-11, an HTTP/1.1 WebSocket upgrade, and Prometheus
 metrics with bounded network deadlines. Set `VERIFY_METRICS=false` only when
 metrics were deliberately disabled.
 
+Record the two terminal integrity summaries from the same launch separately
+from endpoint verification. Full storage health does not establish ref
+authorization, and a scoped pass does not clear unchecked identifiers. The
+verifier does not perform a Git push or prove event recovery. See the
+[maintenance checklist](../how-to/maintain-relay.md) for layered verification,
+bounded diagnostics, and handling outstanding findings.
+
 ## Upgrade and rollback
 
 Pin deployments to a reviewed tag or revision. Before changing versions:
 
 1. read `CHANGELOG.md` and any linked migration guide;
-2. take a restorable snapshot of the complete state directory;
+2. take a consistent, verified snapshot of the complete state directory and
+   preserve the matching executable, configuration, and identity;
 3. stop the old writer before starting the new one;
 4. wait for startup migrations and integrity summaries; and
 5. run the deployment verifier.
