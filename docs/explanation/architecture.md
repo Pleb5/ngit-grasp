@@ -442,6 +442,10 @@ pub struct Purgatory {
      spawning enough Git processes to starve this relay's HTTP and WebSocket
      service
     - Foreground Git requests do not draw from this background-only limit
+   - Each remote-selection wave must attempt a previously untried URL before
+     another wave can run. Missing local targets or failed preparation reads
+     return pending work to queue backoff instead of spinning outside the fetch
+     admission limits; unattempted sources are not marked failed or exhausted
 
 7. **Durable Promotion and Push Completion**:
    - Save and verify the exact event before conditional purgatory removal,

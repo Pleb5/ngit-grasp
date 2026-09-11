@@ -184,8 +184,86 @@ impl Purgatory {
 
 #[cfg(test)]
 mod tests {
-    // Note: The sync loop is tested via integration tests rather than unit tests
-    // because testing async loops with timing is fragile and prone to flakiness.
+    use super::*;
+    use crate::purgatory::sync::MockSyncContext;
+    use nostr_sdk::prelude::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_sync_target_reaches_backoff_and_keeps_checkpointed_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let purgatory = Arc::new(Purgatory::new(directory.path()));
+        let keys = Keys::generate();
+        let identifier = "test-repo";
+        let oid = "a".repeat(40);
+        let state = EventBuilder::new(Kind::RepoState, "")
+            .tags([
+                Tag::identifier(identifier),
+                Tag::custom("refs/heads/main", [oid.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        purgatory.add_state(state.clone(), identifier.into(), keys.public_key(), false);
+        let context = Arc::new(
+            MockSyncContext::new()
+                .with_urls(&["https://server1.com/repo.git"])
+                .with_needed_oids(&[&oid])
+                .without_target_repo()
+                // Four bounded passes; an old busy loop must fail rather than
+                // starving the runtime and preventing the test timeout.
+                .with_repository_data_read_budget(16),
+        );
+        let worker = purgatory.clone().start_sync_loop(
+            context.clone(),
+            Arc::new(ThrottleManager::new(5, 100)),
+            Arc::new(NaughtyListTracker::with_defaults()),
+        );
+        let generation = purgatory.sync_queue.get(identifier).unwrap().generation;
+
+        for (index, backoff) in [20, 40, 80, 120].into_iter().enumerate() {
+            // The queue uses std::time::Instant. Make only this entry ready;
+            // Tokio's paused clock drives the real scheduler without sleeps.
+            purgatory
+                .sync_queue
+                .get_mut(identifier)
+                .unwrap()
+                .next_attempt = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if purgatory
+                        .sync_queue
+                        .get(identifier)
+                        .is_some_and(|entry| entry.attempt_count == index as u32 + 1)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("missing-target sync must finish and return to queue backoff");
+
+            let entry = purgatory.sync_queue.get(identifier).unwrap();
+            assert!(!entry.in_progress);
+            assert!(!entry.is_ready());
+            assert_eq!(entry.generation, generation);
+            assert_eq!(entry.backoff(), Duration::from_secs(backoff));
+            assert!(purgatory.contains_event(&state.id));
+        }
+
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(context.fetch_log().is_empty());
+        assert_eq!(context.process_call_count(), 0);
+        let checkpoint = directory.path().join("purgatory.json");
+        purgatory.save_to_disk(&checkpoint).unwrap();
+        let restored = Purgatory::new(directory.path());
+        restored.restore_from_disk(&checkpoint).unwrap();
+        assert!(restored.contains_event(&state.id));
+        assert!(restored.has_pending_events(identifier));
+    }
+
+    // Other sync-loop behavior is tested through integration tests with real
+    // Git and relay I/O rather than wall-clock timing in unit tests.
     //
     // Integration tests in tests/purgatory_sync.rs verify:
     // - State events sync from remote

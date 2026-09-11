@@ -664,6 +664,7 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
                 }
                 let outcome =
                     sync_identifier_from_urls(ctx, identifier, wave_urls, throttle_manager).await;
+                let previous_tried_count = tried_urls.len();
                 tried_urls.extend(outcome.attempted_urls);
 
                 // Check if sync is now complete
@@ -684,7 +685,21 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
                     return false;
                 }
 
-                // Continue trying more URLs
+                // Missing local repositories or a failed preparation read can
+                // return without attempting any URL. Selecting the same wave
+                // again would spin without ever reaching the sync queue's
+                // backoff. Keep pending work and let a later pass retry; do not
+                // pretend that unattempted sources failed or were exhausted.
+                if tried_urls.len() == previous_tried_count {
+                    debug!(
+                        identifier = %identifier,
+                        "No new URL attempted - returning for backoff"
+                    );
+                    return false;
+                }
+
+                // Continue only after consuming at least one previously
+                // untried URL, even when that actual fetch supplied no objects.
             }
             None => {
                 // No more non-throttled URLs available
@@ -1335,6 +1350,100 @@ mod tests {
     // =========================================================================
     // Phase 6: sync_identifier tests
     // =========================================================================
+
+    #[tokio::test]
+    async fn sync_identifier_no_progress_without_target_returns_for_backoff() {
+        let mock = MockSyncContext::new()
+            .with_urls(&[
+                "https://server1.com/repo.git",
+                "https://server2.com/repo.git",
+            ])
+            .with_needed_oids(&["abc123"])
+            .without_target_repo()
+            // Local scan, three URL-selection reads, then fetch preparation.
+            // A synchronous read budget catches the old non-yielding loop.
+            .with_repository_data_read_budget(5);
+        let manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty = NaughtyListTracker::with_defaults();
+
+        assert!(!sync_identifier(&mock, "test-repo", &manager, &naughty).await);
+        assert!(mock.has_pending_events("test-repo"));
+        assert_eq!(mock.current_needed_oids(), HashSet::from(["abc123".into()]));
+        assert!(mock.fetch_log().is_empty());
+        assert_eq!(mock.process_call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_identifier_no_progress_after_repository_read_failure_returns_for_backoff() {
+        let mock = MockSyncContext::new()
+            .with_urls(&["https://server1.com/repo.git"])
+            .with_needed_oids(&["abc123"])
+            // URL discovery succeeds, but the fetch helper's data read fails.
+            .with_failed_repository_data_reads(&[4])
+            .with_repository_data_read_budget(4);
+        let manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty = NaughtyListTracker::with_defaults();
+
+        assert!(!sync_identifier(&mock, "test-repo", &manager, &naughty).await);
+        assert!(mock.has_pending_events("test-repo"));
+        assert_eq!(mock.current_needed_oids(), HashSet::from(["abc123".into()]));
+        assert!(mock.fetch_log().is_empty());
+        assert_eq!(mock.process_call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_identifier_no_progress_can_recover_on_a_later_pass_without_a_new_event() {
+        let url = "https://server1.com/repo.git";
+        let mock = MockSyncContext::new()
+            .with_urls(&[url])
+            .with_needed_oids(&["abc123"])
+            .url_provides(url, &["abc123"])
+            .without_target_repo()
+            .with_repository_data_read_budget(4);
+        let manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty = NaughtyListTracker::with_defaults();
+
+        assert!(!sync_identifier(&mock, "test-repo", &manager, &naughty).await);
+        assert!(mock.has_pending_events("test-repo"));
+        assert!(mock.fetch_log().is_empty());
+
+        // Only the missing target becomes available. Pending work is unchanged,
+        // and no URL was falsely marked as exhausted by the unsuccessful pass.
+        let mock = mock
+            .with_target_repo("/tmp/test-repo")
+            .with_repository_data_read_budget(4);
+        assert!(sync_identifier(&mock, "test-repo", &manager, &naughty).await);
+        assert!(!mock.has_pending_events("test-repo"));
+        assert!(mock.current_needed_oids().is_empty());
+        assert_eq!(mock.fetch_log(), vec![url.to_string()]);
+        assert_eq!(mock.process_call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_identifier_failed_remote_attempts_still_try_remaining_urls() {
+        let urls = [
+            "https://server1.com/repo.git",
+            "https://server2.com/repo.git",
+        ];
+        let mock = MockSyncContext::new()
+            .with_urls(&urls)
+            .with_needed_oids(&["abc123"])
+            .url_should_fail(urls[0])
+            .url_should_fail(urls[1])
+            .with_repository_data_read_budget(12);
+        let manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty = NaughtyListTracker::with_defaults();
+
+        assert!(!sync_identifier(&mock, "test-repo", &manager, &naughty).await);
+        let fetched = mock.fetch_log();
+        assert_eq!(fetched.len(), 2);
+        for url in urls {
+            assert!(fetched.iter().any(|attempt| attempt == url));
+        }
+        assert!(mock.has_pending_events("test-repo"));
+        assert_eq!(mock.current_needed_oids(), HashSet::from(["abc123".into()]));
+        assert_eq!(mock.process_call_count(), 0);
+    }
 
     #[tokio::test]
     async fn sync_identifier_retries_promotion_when_all_git_data_is_local() {

@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserved exponential backoff during persistent promotion failures, reprocessed
   synced dependents after git-first PR finalization, and allowed admitted pushes
   to finish persistence while shutdown drains their operation permits.
+- Stopped a background sync busy loop when announcements have no local target
+  repository or fetch preparation cannot read repository data. A wave that
+  attempts no new URL now returns to queue backoff without discarding pending
+  events or falsely exhausting unattempted sources.
 
 ## [3.0.1] - 2026-08-29
 

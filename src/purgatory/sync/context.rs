@@ -1940,6 +1940,12 @@ pub mod mock {
         /// Repository data to return from fetch_repository_data_with_purgatory
         repo_data: RwLock<Option<RepositoryData>>,
 
+        /// Bound read-only sync work so busy-loop regressions fail without
+        /// depending on a Tokio timeout being polled by the looping task.
+        repo_data_reads: AtomicUsize,
+        repo_data_read_budget: Option<usize>,
+        repo_data_failed_reads: HashSet<usize>,
+
         /// Clone URLs available for the repository (from announcements)
         clone_urls: Vec<String>,
 
@@ -1992,6 +1998,9 @@ pub mod mock {
         pub fn new() -> Self {
             Self {
                 repo_data: RwLock::new(None),
+                repo_data_reads: AtomicUsize::new(0),
+                repo_data_read_budget: None,
+                repo_data_failed_reads: HashSet::new(),
                 clone_urls: Vec::new(),
                 pr_clone_urls: HashSet::new(),
                 needed_oids: RwLock::new(HashSet::new()),
@@ -2047,6 +2056,25 @@ pub mod mock {
         /// Configure the target repo path.
         pub fn with_target_repo(mut self, path: &str) -> Self {
             self.target_repo_path = Some(PathBuf::from(path));
+            self
+        }
+
+        /// Model announcements whose owner repositories do not exist locally.
+        pub fn without_target_repo(mut self) -> Self {
+            self.target_repo_path = None;
+            self
+        }
+
+        /// Start a fresh, bounded repository-data read window for a sync pass.
+        pub fn with_repository_data_read_budget(mut self, budget: usize) -> Self {
+            self.repo_data_reads.store(0, Ordering::SeqCst);
+            self.repo_data_read_budget = Some(budget);
+            self
+        }
+
+        /// Fail selected one-based reads, e.g. after successful URL discovery.
+        pub fn with_failed_repository_data_reads(mut self, reads: &[usize]) -> Self {
+            self.repo_data_failed_reads = reads.iter().copied().collect();
             self
         }
 
@@ -2151,6 +2179,17 @@ pub mod mock {
             &self,
             _identifier: &str,
         ) -> Result<RepositoryData> {
+            let read = self.repo_data_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(budget) = self.repo_data_read_budget {
+                assert!(
+                    read <= budget,
+                    "sync exceeded its repository-data read budget instead of returning for backoff"
+                );
+            }
+            if self.repo_data_failed_reads.contains(&read) {
+                return Err(anyhow::anyhow!("Simulated repository-data read failure"));
+            }
+
             // Return stored repo_data or create a minimal one with clone URLs
             if let Some(data) = self.repo_data.read().unwrap().as_ref() {
                 // Clone the data - this is a test mock so efficiency isn't critical

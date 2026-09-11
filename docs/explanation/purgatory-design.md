@@ -742,6 +742,15 @@ pub struct SyncQueueEntry {
 - Second attempt: 40 seconds
 - Subsequent attempts: capped at 2 minutes
 
+**No-progress boundary:** A remote-selection wave may continue to another wave
+only if it attempted a previously untried URL. If fetch preparation finds no
+local target repository or cannot read repository data, sync returns incomplete
+to the queue's backoff instead of immediately selecting the same sources again.
+Pending events and their object requirements remain intact, and no unattempted
+URL is marked failed or exhausted. A later pass can resume when the prerequisite
+is available, without requiring a new event. A real fetch that fails or supplies
+no objects still counts as an attempt, so the pass can try its remaining sources.
+
 ### Sync Delays
 
 | Scenario | Delay | Reason |
