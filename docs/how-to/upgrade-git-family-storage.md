@@ -22,10 +22,17 @@ snapshot, not only installing the older binary.
 
 ## Before upgrading
 
+Use the [maintenance checklist](maintain-relay.md) to inventory the existing
+installation, protect a coherent rollback point, and plan verification. Keep
+the actual configuration and relay identity rather than replacing them with
+fresh-install examples.
+
 1. Schedule and announce a maintenance window during which the relay will not
    accept HTTP or WebSocket traffic.
-2. Stop writes to the relay and take a filesystem snapshot of both the Git and
-   relay data directories. Keep it for the rollback window.
+2. Stop writes to the relay and take a consistent, verified filesystem snapshot
+   of both the Git and relay data directories. Preserve the matching old binary,
+   configuration, and relay identity too. Keep this recovery point for the
+   rollback window, even if later hotfixes or cleanup need additional backups.
 3. Check free space on `NGIT_GIT_DATA_PATH`. Plan for the current footprint
    plus roughly one extra copy of the largest identifier family: every owner
    and `/prs/` repository sharing one identifier. The migration retires each
@@ -95,6 +102,14 @@ target, and reason. The server has already attempted safe automatic repair.
 It deliberately preserves unexplained `refs/nostr/*` and unknown-namespace
 refs as evidence instead of guessing that deletion is safe.
 
+`manual_inspection` counts views, not individual refs, and detailed findings
+may be capped. Read each view's reasons and any suppression notices. A finding
+does not by itself prove corruption or a regression: a ref that matches the
+pre-upgrade backup may still lack current authorization. Likewise, finding a
+signed event is not enough if it authorizes a different owner coordinate. See
+[interpreting findings](maintain-relay.md#treat-integrity-findings-as-evidence-not-deletion-instructions)
+before attempting repair or cleanup.
+
 The authorization pass treats the accepted event database as authoritative:
 
 - the latest State event from the confirmed maintainer component resolved for
@@ -112,16 +127,19 @@ The authorization pass treats the accepted event database as authoritative:
   prove which owner and identifier originally received the push.
 
 To repeat both checks for one family without restarting the relay, queue a
-check-only request first and inspect the two manual completion summaries:
+check-only request first and inspect the two manual completion summaries. Run
+as the service account, substituting the actual Git data path:
 
-```console
-ngit-grasp integrity-check --identifier repo-one
-ngit-grasp integrity-check --identifier repo-one --repair
+```bash
+sudo -u ngit-grasp ngit-grasp integrity-check \
+  --git-data-path /var/lib/ngit-grasp/git --identifier repo-one
 ```
 
-Only the second command applies safe fixes. Re-run the check-only command after
-repair; `repair_needed`, `manual_inspection`, and `failed` must all be zero for
-that identifier to be considered clean.
+Add `--repair` only after reviewing the findings and deciding that the safe
+automatic fixes are appropriate; it does not supply missing authorization
+evidence. Re-run the check-only command after repair; `repair_needed`,
+`manual_inspection`, and `failed` must all be zero for that identifier to be
+considered clean.
 
 A retained backup protects an unhealthy family's legacy data. A non-zero
 `shallow_views` count identifies the marked depth-one fallback used only by a
@@ -144,10 +162,10 @@ git fsck --full
 git cat-file -e '<missing-oid>^{commit}'
 git cat-file -e '<child-oid>^{commit}'
 git cat-file -p '<child-oid>'
-git update-ref refs/integrity-repair/<child-short-id> '<child-oid>'
+git update-ref 'refs/integrity-repair/<child-short-id>' '<child-oid>'
 git bundle create repository-integrity-repair.bundle \
-  refs/integrity-repair/<child-short-id>
-git update-ref -d refs/integrity-repair/<child-short-id>
+  'refs/integrity-repair/<child-short-id>'
+git update-ref -d 'refs/integrity-repair/<child-short-id>'
 git bundle verify repository-integrity-repair.bundle
 sha256sum repository-integrity-repair.bundle
 ```

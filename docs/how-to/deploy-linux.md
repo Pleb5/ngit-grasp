@@ -4,6 +4,12 @@ Use this path for a conventional Debian, Ubuntu, Fedora, or other systemd Linux
 server when containers are unnecessary. Build the portable binary on a Nix
 build machine, then copy only the binary and service files to the server.
 
+**Upgrading an existing installation?** First follow the
+[maintenance checklist](maintain-relay.md). Keep its actual service account,
+data paths, environment file, drop-ins, and relay identity. The installation
+commands below are for a new service; do not overwrite a working deployment
+with the examples.
+
 ## Build a pinned binary
 
 From a clean checkout of the reviewed tag or revision:
@@ -11,14 +17,19 @@ From a clean checkout of the reviewed tag or revision:
 ```bash
 nix build .#static
 file result/bin/ngit-grasp
+sha256sum result/bin/ngit-grasp
 ```
+
+Record the full source revision as well as the artifact checksum, and verify
+the checksum again after installation. `--version` alone does not distinguish
+custom builds of the same release.
 
 Copy `result/bin/ngit-grasp`, `deploy/systemd/ngit-grasp.service`, and
 `deploy/systemd/ngit-grasp.env.example` to the server through your normal
 authenticated deployment channel.
 
-The deployment host does not need Nix or Rust. It does need Git and trusted CA
-certificates:
+For the static artifact, the deployment host does not need Nix or Rust. It does
+need Git and trusted CA certificates:
 
 ```bash
 sudo apt-get update
@@ -26,6 +37,21 @@ sudo apt-get install -y ca-certificates git
 ```
 
 Use the equivalent packages on non-Debian distributions.
+
+### Existing native build hosts
+
+If an existing host already has a suitable native Cargo/Rust and system-library
+toolchain, building the pinned checkout there is another option:
+
+```bash
+cargo build --locked --release --jobs 1 --package ngit-grasp --bin ngit-grasp
+```
+
+Use `target/release/ngit-grasp` (or the configured Cargo target directory) instead
+of `result/bin/ngit-grasp`, and record and verify its checksum too. Build before
+stopping the relay when capacity permits. A native build is not a verified
+static or portable artifact and may require shared libraries at runtime; test
+it on the target host rather than assuming it has the static package's properties.
 
 ## Install
 
@@ -87,16 +113,21 @@ temporary directory, empty capability set, and bounded five-minute shutdown.
 
 ## Upgrade and rollback
 
-Build the new pinned binary before touching the server. Read `CHANGELOG.md`,
-stop the service, snapshot `/var/lib/ngit-grasp`, install the new binary, and
-start the service:
+Build the new pinned binary before the outage where possible. Read
+`CHANGELOG.md` and the linked migration guidance, then use the
+[backup and verification checklist](maintain-relay.md) with the installation's
+actual paths:
 
-```bash
-sudo systemctl stop ngit-grasp
-sudo install -Dm755 ngit-grasp /usr/local/bin/ngit-grasp
-sudo systemctl start ngit-grasp
-```
+1. Stop the service gracefully and confirm that it exited successfully.
+2. Take and verify a consistent snapshot of the full state, configuration, and
+   relay identity; preserve the actual old executable as well.
+3. Install the new binary, verify its checksum, and start the existing service
+   without replacing its configuration with the sample unit or environment file.
+4. Verify public endpoints, wait for both full integrity summaries from this
+   invocation, and monitor restarts, CPU, disk headroom, and log growth.
 
-Run the verifier and inspect startup integrity summaries. If the release
-changed storage, restoring the old binary also requires restoring its matching
-state snapshot.
+An active process or passing endpoint verifier does not clear integrity
+exceptions. If the release changed storage, restoring the old binary also
+requires restoring its matching state snapshot, not overlaying old files onto
+the migrated layout. Retain that pre-upgrade recovery point through later
+hotfixes or cleanup.

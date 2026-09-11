@@ -37,6 +37,7 @@ WORKING       │  How-To        │    Reference     │
 **Style:** Practical recipes and solutions
 
 - **[Deploy ngit-grasp](how-to/deploy.md)** - Choose Docker, NixOS, Linux, Proxmox, or managed hosting
+- **[Maintain an existing relay](how-to/maintain-relay.md)** - Safe upgrades, bounded diagnostics, integrity review, and scoped retirement
 - **[Deployment contract](reference/deployment-contract.md)** - Shared runtime and persistence requirements
 - **[Configure Nix Flakes](how-to/nix-flakes.md)** - Nix development environment
 - **[Run Compliance Tests](how-to/test-compliance.md)** - GRASP compliance testing

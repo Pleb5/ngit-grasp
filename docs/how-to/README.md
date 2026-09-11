@@ -61,6 +61,20 @@ How-to guides are **recipes** that show you how to solve specific problems or ac
 
 ---
 
+### [Maintain an existing relay safely](maintain-relay.md)
+
+**Problem:** Upgrade or clean up a running installation without losing identity,
+data, or the evidence needed to verify the result
+
+**You'll learn:**
+
+- Preserve existing configuration and verified recovery points
+- Separate service availability from storage and authorization clearance
+- Bound diagnostics and log growth during incidents
+- Retire exact repository scopes while preserving unrelated data
+
+---
+
 ### [Configure Nix Flakes](nix-flakes.md)
 **Problem:** Set up reproducible development environment  
 **Difficulty:** Intermediate
