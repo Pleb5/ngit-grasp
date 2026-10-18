@@ -16,6 +16,7 @@ jobs:
     requirements:
       resources:
         memory-mib: {gte: 4096}
+        scratch-mib: {gte: 16384}
         vcpus: {gte: 4}
     steps:
       - release-scripts: {build: checks.x86_64-linux.release-scripts}
