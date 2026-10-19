@@ -7,6 +7,20 @@ let
       runtimeInputs = tools ++ inputs;
       text = context + text;
   };
+  cratesCommand = name: text: pkgs.writeShellApplication {
+    inherit name text;
+    runtimeInputs = tools ++ [ rustToolchain pkgs.stdenv.cc pkgs.pkg-config pkgs.openssl ];
+    runtimeEnv.PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
+  };
+  cratesToolchainCheck = cratesCommand "check-crates-toolchain" ''
+    printf 'fn main() {}\n' > main.rs
+    rustc main.rs -o rust-check
+    ./rust-check
+    printf '#include <openssl/crypto.h>\nint main(void) { return OpenSSL_version_num() == 0; }\n' > main.c
+    read -r -a openssl_flags <<< "$(pkg-config --cflags --libs openssl)"
+    cc main.c "''${openssl_flags[@]}" -o native-check
+    ./native-check
+  '';
   provenance = ''
     python3 - <<'PYTHON'
 import json, os
@@ -46,10 +60,8 @@ in {
     '';
     publish-container = command "ngit-grasp-publish-container" [] (builtins.readFile ./publish-container.sh);
     publish-release = command "ngit-grasp-publish-release" [] (builtins.readFile ./publish-release.sh);
-    publish-crates = command "ngit-grasp-publish-crates" [ rustToolchain pkgs.pkg-config pkgs.openssl ] ''
-      export PKG_CONFIG_PATH="${pkgs.openssl.dev}/lib/pkgconfig"
-      ${builtins.readFile ./publish-crates.sh}
-    '';
+    publish-crates = cratesCommand "ngit-grasp-publish-crates"
+      (context + builtins.readFile ./publish-crates.sh);
   };
   checks.release-cli = pkgs.runCommand "ngit-grasp-release-cli-check" {
     nativeBuildInputs = [ ngit ];
@@ -69,6 +81,11 @@ in {
     nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.git pkgs.coreutils ];
   } ''
     python3 ${./release-tests.py} ${./.}
+    touch "$out"
+  '';
+  checks.crates-toolchain = pkgs.runCommand "ngit-grasp-crates-toolchain-check" {} ''
+    env -i HOME="$TMPDIR" TMPDIR="$TMPDIR" \
+      ${cratesToolchainCheck}/bin/check-crates-toolchain
     touch "$out"
   '';
 }
