@@ -87,11 +87,13 @@ particular Blossom client.
 
 The first implementation is a thin client owned by ngit-grasp, built on
 `nostr` types and `reqwest`. It is not built on `nostr-blossom` from
-rust-nostr. That crate is alpha. Its released versions predate the BUD-11
-authorization, `201 Created`, `X-SHA-256`, mirror, and list fixes. Those fixes
-are merged upstream but held back as breaking changes until the next minor
-release, and the upload hardening is still under review. A git dependency is
-not an option because ngit-grasp publishes to crates.io. The client lifts
+rust-nostr. That crate has stable releases, but they are buggy and lag the
+Blossom specification: the current 0.45 releases predate the BUD-11
+authorization, `201 Created`, `X-SHA-256`, mirror, and list fixes. Those
+fixes are merged upstream but held back as breaking changes until the next
+minor release, and the upload hardening is still under review. ngit
+maintains its own client for the same reason. A git dependency is not an
+option because ngit-grasp publishes to crates.io. The client lifts
 the hardened request code from ngit's `src/lib/blossom.rs`: scoped BUD-11
 tokens with the legacy-encoding fallback, refusing redirects on
 authenticated requests, checking that response descriptors commit to the
