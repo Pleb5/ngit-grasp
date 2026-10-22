@@ -290,8 +290,9 @@ configures them.
 ### Release operation
 
 When a blob's last reason ends, `DELETE /<sha256>` with a keeper token
-carrying the `x` tag. Mark it released in the index. Do not try to remove other owners' ownership; the engine's
-unkept-expiry rule handles that where it exists.
+carrying the `x` tag. Mark it released in the index. Do not try to remove
+other owners' ownership; the engine's unkept-expiry rule handles that where
+it exists.
 
 ### Index
 
@@ -299,9 +300,9 @@ ngit-grasp needs a persistent index: blob to references, each with its state,
 class, acceptance time, size, accounting scopes, and whether it is retained or
 refused; blob to engine ownership state; the derived deadline view; usage per
 accounting scope; and a sweep cursor. Usage is updated in the same
-transaction as the reference that changes it. Put it in LMDB under the relay data path next to the tombstone store,
-following that module's conventions, with an in-memory variant for the
-memory backend and tests. Sweeps run in bounded batches with a persisted
+transaction as the reference that changes it. Put it in LMDB under the relay
+data path next to the tombstone store, following that module's conventions,
+with an in-memory variant for the memory backend and tests. Sweeps run in bounded batches with a persisted
 cursor so cost is set by configuration, not by index size. Checkpoint with
 the existing periodic checkpoint.
 
