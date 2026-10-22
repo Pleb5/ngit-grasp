@@ -217,10 +217,10 @@ engine removes bytes only when its last owner leaves.
 A served reference maps to a retention class from a function of repository
 coordinate, event kind, mime, size, and author role (maintainer, member,
 other). Its reason ends when its plan's duration for that class, measured
-from acceptance, passes. Provisional, held, and history references end when their store says
-so, as listed under lifecycle hooks. The class is remembered across state
-changes, so a restored reference resumes its class from the original
-acceptance time rather than starting afresh.
+from acceptance, passes. Provisional, held, and history references end when
+their store says so, as listed under lifecycle hooks. The class is
+remembered across state changes, so a restored reference resumes its class
+from the original acceptance time rather than starting afresh.
 
 Classes are configuration. Starting defaults for the implementers to refine:
 
@@ -339,11 +339,11 @@ refused; blob to engine ownership state; the derived deadline view; usage per
 accounting scope; and a sweep cursor. The references are the source of
 truth; per-scope usage is a cache under the current charging rule, updated
 in the same transaction as the reference that changes it, and rebuildable
-from the references. Put it in LMDB under the relay
-data path next to the tombstone store, following that module's conventions,
-with an in-memory variant for the memory backend and tests. Sweeps run in bounded batches with a persisted
-cursor so cost is set by configuration, not by index size. Checkpoint with
-the existing periodic checkpoint.
+from the references. Put it in LMDB under the relay data path next to the
+tombstone store, following that module's conventions, with an in-memory
+variant for the memory backend and tests. Sweeps run in bounded batches with
+a persisted cursor so cost is set by configuration, not by index size.
+Checkpoint with the existing periodic checkpoint.
 
 ### Reconciliation
 
@@ -362,10 +362,10 @@ New options must land in all four places: `src/config.rs`,
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions, the
 default plan's class durations, size caps, and repository, author, and total
-allowances, history retention, fetch concurrency, reconcile interval. The keeper defaults to
-the relay owner identity; a dedicated key is recommended because its
-compromise lets an attacker release everything retained, and a separate
-key limits the blast radius.
+allowances, history retention, fetch concurrency, reconcile interval. The
+keeper defaults to the relay owner identity; a dedicated key is recommended
+because its compromise lets an attacker release everything retained, and a
+separate key limits the blast radius.
 
 ### Metrics
 
