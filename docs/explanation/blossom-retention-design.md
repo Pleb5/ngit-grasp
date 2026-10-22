@@ -130,7 +130,7 @@ change either way.
 | Engine | Keeper rule today | Notes |
 | --- | --- | --- |
 | hzrd149/blossom-server (Deno) | Yes, unmodified. Rules are pubkey-scoped and first-match on owners. Rule one: `type "*"`, keeper pubkey, very long expiration. Rule two: `type "*"`, grace period. | Expiry is last-access based, so a hot unreferenced blob can linger. Acceptable. Nix flake and NixOS module exist. S3 backend. |
-| soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream addition: a `[retention]` section with a keeper pubkey list and an upload-relative expiry for unkept blobs, plus a per-pubkey exemption from the upload rate limit, which is currently per client address. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
+| soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream, as issue `cca63c83` on the ditto-blossom repository: a keeper pubkey list with an upload-relative expiry for unkept blobs, and a keeper exemption from the upload rate limit, which is currently per client address. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
 | v0l/route96 (Rust, MySQL) | Global age and inactivity limits only, not per pubkey. Keeper lifecycle works; the global limits must be set long enough not to pre-empt the keeper. | Has Lightning payments and quotas, so it is the natural engine if a paid tier is ever hosted locally. |
 | External paid provider | Operator's account pubkey is the keeper. No keeper rule, but none is needed: users upload to their own servers, and the keeper only ever owns what it chose to retain. | Features that may be missing: list (reconciliation degrades to index-only), mirror (use the re-upload fallback), rate-limit exemption, large size caps. The benefit is that storage and serving of large blobs are outsourced entirely. |
 
@@ -556,9 +556,11 @@ documentation.
 4. **Configuration and documentation.** All four configuration sources, a
    how-to for self-hosting each engine and for using a paid provider,
    architecture document updates, and an entry in the explanation index.
-5. **Upstream proposals.** ditto-blossom retention section and rate-limit
-   exemption; a revived GRASP Blossom document stating the advertisement and
-   retention expectations.
+5. **Upstream proposals.** The ditto-blossom keeper expiry and rate-limit
+   exemption are filed as issue `cca63c83` on its repository
+   (`nostr://soapbox.pub/ditto-blossom`); follow it up with a PR if the
+   maintainers are open to one. Still to do: a revived GRASP Blossom
+   document stating the advertisement and retention expectations.
 6. **ngit-ci adoption.** Default ngit-ci uploads to a generic public Blossom
    server, add an opt-in for uploading to a relay's engine as a fast store,
    and document the separate fast-store pattern for distant runners. The
