@@ -41,6 +41,9 @@ as an optional ngit-grasp extra.
   engine and its operator.
 - Paid tiers. The first version has one plan; the plan resolver and
   accounting scopes described under policy are where tiers attach later.
+- Per-repository and per-author allowances. The design is described under
+  plans and allowances; the first version records the data they need and
+  enforces only the relay total.
 - Private instances (GRASP-08). Blossom `GET` is unauthenticated on every
   engine, so a private relay's attachments would leak. Public instances only.
 - Proxying user uploads through ngit-grasp. See the speculative section.
@@ -163,7 +166,9 @@ three save contexts, and on events entering purgatory. Extract:
 Record per reference: sha256, source URLs, author pubkey (for BUD-03 server
 list fallback and author accounting), every repository coordinate the event
 relates to, event id and kind, first-seen time, and mime and size when the
-event states them. Key everything by sha256.
+event states them. Key everything by sha256. Events can carry `a` tags for
+repositories this relay does not host; those coordinates are recorded but
+never charged.
 
 A blob is therefore not attributed to one repository or user. Its record
 starts with the first referencing event and gains a reference, with that
@@ -252,6 +257,21 @@ The first version ships one plan for everyone. The design must let a free and
 a paid tier, and per-user and per-repository allowances, be added later
 without changing the mechanism. Four decisions keep that open.
 
+This section is the intended design, not the first version's scope. The
+first version implements only what is needed to keep the later work a
+matter of adding code rather than migrating data:
+
+- the relay total allowance and per-class blob size caps;
+- recording every reference's accounting scopes, size, and first-seen time;
+- the plan resolver seam, returning the single configured plan.
+
+Per-scope usage, refusal over allowance and its retries, the non-member
+pool and rate allowance, re-evaluation on plan change, charging rules, and
+any billing-account scope are deferred to a later work package. It should
+land when the first per-repository or per-author allowance is actually
+needed. Until then nothing reads the recorded scopes, which costs only
+index space.
+
 **A plan supplies the numbers.** Classes say what a blob is; a plan says how
 long each class is kept, its size cap, and the allowances that apply. A plan
 resolver maps a reference's repository coordinate and author to a plan. The
@@ -272,7 +292,7 @@ an allowance in bytes taken from the plan:
 
 | Scope | Charged for | Prevents |
 | --- | --- | --- |
-| Repository coordinate | Every reference from events related to that repository | One repository filling the relay |
+| Repository coordinate, for repositories this relay hosts | Every reference from events related to that repository | One repository filling the relay |
 | Author pubkey | Every reference from events they authored, across repositories | One user filling one or many repositories, including repositories they do not maintain |
 | Relay total | Each retained blob once | Exceeding the operator's storage |
 
@@ -363,7 +383,9 @@ refused; blob to engine ownership state; the derived deadline view; usage per
 accounting scope; and a sweep cursor. The references are the source of
 truth; per-scope usage is a cache under the current charging rule, updated
 in the same transaction as the reference that changes it, and rebuildable
-from the references. Put it in LMDB under the relay data path next to the
+from the references. The first version stores references with their scopes
+and a relay total; the usage cache arrives with the allowances work
+package. Put it in LMDB under the relay data path next to the
 tombstone store, following that module's conventions, with an in-memory
 variant for the memory backend and tests. Sweeps run in bounded batches with
 a persisted cursor so cost is set by configuration, not by index size.
@@ -385,17 +407,19 @@ New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions, the
-default plan's class durations, size caps, and repository (main and
-non-member), author, non-member rate, and total allowances, history retention, fetch concurrency, reconcile interval. The
-keeper defaults to the relay owner identity; a dedicated key is recommended
-because its compromise lets an attacker release everything retained, and a
-separate key limits the blast radius.
+default plan's class durations and size caps, the total allowance, history
+retention, fetch concurrency, reconcile interval. The repository (main and
+non-member), author, and non-member rate allowances are added with the
+allowances work package. The keeper defaults to the relay owner identity; a
+dedicated key is recommended because its compromise lets an attacker release
+everything retained, and a separate key limits the blast radius.
 
 ### Metrics
 
 Retained blobs and bytes by class, pending and failed retains, releases,
 reconciliation drift found and repaired, references refused for allowance by
-scope type, and engine request outcomes, through the existing metrics module.
+scope type once per-scope allowances exist, and engine request outcomes,
+through the existing metrics module.
 Usage per repository or author is not a metric label, to keep cardinality
 bounded; expose it through an operator command instead.
 
@@ -487,9 +511,9 @@ documentation.
    config-driven class implementation; plan resolver trait with a
    single-plan implementation; reference extraction; index trait with LMDB
    and memory implementations, tracking per-reference reasons and state
-   transitions with release on the last reason, and per-scope usage under a
-   charging rule with refusal over allowance; bounded sweep. Unit tests
-   against `nak serve --blossom`, as ngit-ci already uses for its fixtures.
+   transitions with release on the last reason, and recording accounting
+   scopes; the relay total allowance; bounded sweep. Unit tests against
+   `nak serve --blossom`, as ngit-ci already uses for its fixtures.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
@@ -505,6 +529,11 @@ documentation.
 6. **ngit-ci adoption.** Point ngit-ci uploads at the relay's engine, add
    provider pubkeys to its rate-limit exemption list, and document the
    separate fast-store pattern for distant runners.
+7. **Allowances, deferred.** Land when the first per-repository or
+   per-author allowance is needed: per-scope usage under a charging rule,
+   the non-member pool and rate allowance, refusal over allowance with
+   retries, re-evaluation on plan change, their configuration, and their
+   metrics.
 
 ## Related documentation
 
