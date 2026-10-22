@@ -31,8 +31,9 @@ as an optional ngit-grasp extra.
   operator can self-host any engine or pay an external provider.
 - Keep the lifecycle authority in ngit-grasp, which already knows when an
   event starts and stops being served.
-- Make the policy and engine-client code reusable by ngit-ci coordinators
-  and compute providers, who have the same problem with artifacts and logs.
+- Give ngit-ci coordinators and compute providers a fast place to upload
+  logs and artifacts, with retention decided by the relays that accept their
+  result events, and no retention code of their own.
 
 ## Non-goals for the first version
 
@@ -76,7 +77,7 @@ in which a user may upload first and publish the referencing event later.
 | Event restored from holding | user, keeper | Kept under its class again. |
 | Last reason ends: holding expires or is ejected, the class expires, a superseded version leaves rollback history, or purgatory expires | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
 | Abuse or illegal content | any | Not ngit-grasp's job. The engine operator bans it with the engine's own tooling. |
-| Two keepers on one engine (a relay and a CI coordinator) | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
+| Two keepers on one engine, such as two relays sharing it | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
 
 ### Engine operations used
 
@@ -399,29 +400,30 @@ or taught anything about repositories.
 
 ## ngit-ci
 
-Coordinators and compute providers have the same shape of problem with job
-logs, artifacts, allocations, and results, and should use the same model
-with their own keeper pubkey. They do not need reference extraction: the
-coordinator knows exactly which blob belongs to which job and can call the
-policy crate directly with the class and accounting scopes, such as the
-repository and the pubkey that requested the job. Its own plan resolver gives
-paying repositories longer log and artifact retention.
+Coordinators and compute providers need somewhere close and not rate
+limited to upload job logs and artifacts. They do not need retention logic.
+How long a log or artifact is kept is decided by the relays that accept the
+result event referencing it, through the CI log and CI artifact classes and,
+later, the repository's plan. ngit-ci runs no keeper, index, or policy code.
 
-Two deployment patterns, which compose:
+The relay's own engine already fits. Its unkept-expiry rule is the grace
+window; set to 24 hours, it is a short-lived fast store. CI uploads are
+ordinary unkept blobs. When the relay accepts a result event, the keeper
+claims the referenced blobs on the same engine, without transferring bytes
+where the engine short-circuits hash-only uploads. Blobs no accepted event
+references expire after 24 hours. CI provider pubkeys go on the engine's
+upload rate-limit exemption list where it has one; the ditto-blossom
+proposal includes it.
 
-- **Co-located fast store.** A Blossom engine beside the runners, whitelisted
-  to the provider's pubkey only, with a short retention such as 24 hours.
-  Jobs upload and download at local speed. Nothing outlives the window
-  unless another keeper claims it.
-- **Long-term keeper.** A grasp relay that accepts the CI result events
-  retains the referenced logs and artifacts under its own classes, mirroring
-  them from the fast store before the window closes. The coordinator never
-  has to know which relays care.
+Uploads can stay open to anyone at first. The exposure is unkept storage
+filled within one grace window, bounded by the engine's size limits. If that
+is abused, the exemption list becomes an upload allowlist. Claimed blobs
+stay bounded by the relay's allowances either way.
 
-The policy trait, class configuration, engine client, and index should live
-in a shared MIT crate so ngit-grasp and ngit-ci run the same code with
-different inputs and different keepers. ngit-ci already runs `nak serve
---blossom` as a test fixture; the crate's tests can do the same.
+When runners are far from the relay, a separate engine beside them with the
+same 24-hour expiry and no keeper serves the same purpose. The relay's keeper
+mirrors referenced blobs from it like any other source. Either pattern
+assumes the result event reaches the relay well inside the grace window.
 
 ## Speculative: proxying uploads to an external provider
 
@@ -465,8 +467,9 @@ documentation.
 5. **Upstream proposals.** ditto-blossom retention section and rate-limit
    exemption; a revived GRASP Blossom document stating the advertisement and
    retention expectations.
-6. **ngit-ci adoption.** Coordinator and provider keepers using the shared
-   crate, with the co-located fast-store pattern documented.
+6. **ngit-ci adoption.** Point ngit-ci uploads at the relay's engine, add
+   provider pubkeys to its rate-limit exemption list, and document the
+   separate fast-store pattern for distant runners.
 
 ## Related documentation
 
