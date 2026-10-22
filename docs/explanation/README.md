@@ -273,6 +273,21 @@ runtime settings, or quota features
 
 ---
 
+### [Blossom Blob Retention: Module Design](blossom-retention-module.md)
+**Detailed design for the `src/blossom/` retention module (work package 1)**
+
+**Topics:**
+- `BlobEngine` trait, error taxonomy, BUD-11 tokens, and per-engine fallbacks
+- Fake engine ownership rules for lifecycle tests
+- Reference extraction rule table and the `Reference` record
+- Class table, plans, resolver, and the member and non-member pools
+- LMDB index tables, key encodings, state machine, and invariants
+- Retain, release, verify, reconciliation, backfill, metrics, and test plan
+
+**Read when:** You are implementing or reviewing the retention module, or wiring it into the relay
+
+---
+
 ## Planned Explanation Documentation
 
 ### GRASP Protocol Design
