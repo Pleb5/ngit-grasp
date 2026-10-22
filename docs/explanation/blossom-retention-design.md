@@ -238,9 +238,9 @@ coordinate, event kind, mime, size, and author role (maintainer, member,
 other). Its reason ends when its plan's duration for that class, measured
 from acceptance, passes. Provisional and history references end when their
 store says so, and held references are never reasons, as listed under
-lifecycle hooks. The class is
-remembered across state changes, so a restored reference resumes its class
-from the original acceptance time rather than starting afresh.
+lifecycle hooks. The class is remembered across state changes, so a
+restored reference resumes its class from the original acceptance time
+rather than starting afresh.
 
 Classes are configuration. Starting defaults for the implementers to refine:
 
@@ -423,18 +423,19 @@ nsec loaded the same way as the relay owner key, class definitions, the
 default plan's class durations and size caps, the total allowance as a
 member pool and a non-member pool, history retention, fetch concurrency,
 reconcile interval. The repository (main and non-member), author, and
-non-member rate allowances are added with the allowances work package. The keeper defaults to the relay owner identity; a
-dedicated key is recommended because its compromise lets an attacker release
-everything retained, and a separate key limits the blast radius.
+non-member rate allowances are added with the allowances work package. The
+keeper defaults to the relay owner identity; a dedicated key is recommended
+because its compromise lets an attacker release everything retained, and a
+separate key limits the blast radius.
 
 ### Metrics
 
 Retained blobs and bytes by class, pending and failed retains, releases,
 reconciliation drift found and repaired, references refused for allowance by
 scope type once per-scope allowances exist, and engine request outcomes,
-through the existing metrics module.
-Usage per repository or author is not a metric label, to keep cardinality
-bounded; expose it through an operator command instead.
+through the existing metrics module. Usage per repository or author is not
+a metric label, to keep cardinality bounded; expose it through an operator
+command instead.
 
 ## Known weakness
 
