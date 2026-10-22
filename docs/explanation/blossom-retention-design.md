@@ -545,8 +545,14 @@ documentation.
    and memory implementations, tracking per-reference reasons and state
    transitions with release on the last reason, and recording accounting
    scopes; the relay total allowance split into member and non-member pools
-   by author role; bounded sweep. Unit tests against
-   `nak serve --blossom`, as ngit-ci already uses for its fixtures.
+   by author role; bounded sweep. Ownership semantics need a fake engine
+   inside the module: an in-memory `BlobEngine` that tracks owners per
+   blob, drops bytes with the last owner, and can be configured to lack
+   the hash short-circuit, mirror, or list, so the lifecycle table and the
+   fallbacks are unit-tested without a server. `nak serve --blossom`, which
+   ngit-ci uses for its fixtures, is an in-memory map whose delete removes
+   the blob outright and which has no list or mirror; use it only for
+   request-shape and auth-header tests. Real engines are work package 2.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
