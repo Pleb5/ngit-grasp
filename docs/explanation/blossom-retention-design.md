@@ -130,7 +130,7 @@ change either way.
 | Engine | Keeper rule today | Notes |
 | --- | --- | --- |
 | hzrd149/blossom-server (Deno) | Yes, unmodified. Rules are pubkey-scoped and first-match on owners. Rule one: `type "*"`, keeper pubkey, very long expiration. Rule two: `type "*"`, grace period. | Expiry is last-access based, so a hot unreferenced blob can linger. Acceptable. Nix flake and NixOS module exist. S3 backend. |
-| soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream addition: a `[retention]` section with a keeper pubkey list and an upload-relative expiry for unkept blobs, plus a per-pubkey exemption from the upload rate limit. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
+| soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream addition: a `[retention]` section with a keeper pubkey list and an upload-relative expiry for unkept blobs, plus a per-pubkey exemption from the upload rate limit, which is currently per client address. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
 | v0l/route96 (Rust, MySQL) | Global age and inactivity limits only, not per pubkey. Keeper lifecycle works; the global limits must be set long enough not to pre-empt the keeper. | Has Lightning payments and quotas, so it is the natural engine if a paid tier is ever hosted locally. |
 | External paid provider | Operator's account pubkey is the keeper. No keeper rule, but none is needed: users upload to their own servers, and the keeper only ever owns what it chose to retain. | Features that may be missing: list (reconciliation degrades to index-only), mirror (use the re-upload fallback), rate-limit exemption, large size caps. The benefit is that storage and serving of large blobs are outsourced entirely. |
 
@@ -464,14 +464,30 @@ How long a log or artifact is kept is decided by the relays that accept the
 result event referencing it, through the CI log and CI artifact classes and,
 later, the repository's plan. ngit-ci runs no keeper, index, or policy code.
 
-The relay's own engine already fits. Its unkept-expiry rule is the grace
-window; set to 24 hours, it is a short-lived fast store. CI uploads are
+By default ngit-ci uploads to a generic public Blossom server such as
+`blossom.ditto.pub`, and publishes result events to the repository's relays.
+Grasp relays among them that run this feature mirror the referenced blobs
+and retain them under their classes. This needs no setup from the CI
+operator and works today, but uploads are subject to the public server's
+rate limits and retention.
+
+Retention only happens where a result event reaches a relay running this
+feature. A coordinator whose results reach only ordinary relays gets
+whatever the upload server keeps, and with a short-lived fast store that is
+24 hours and then nothing. Repository-related result events normally go to
+the repository's grasp relays, so this is usually satisfied, but it is an
+assumption, not a guarantee.
+
+CI operators who want faster, unthrottled uploads opt into a fast store.
+The relay's own engine already fits: its unkept-expiry rule is the grace
+window, and set to 24 hours it is a short-lived fast store. CI uploads are
 ordinary unkept blobs. When the relay accepts a result event, the keeper
 claims the referenced blobs on the same engine, without transferring bytes
 where the engine short-circuits hash-only uploads. Blobs no accepted event
-references expire after 24 hours. CI provider pubkeys go on the engine's
-upload rate-limit exemption list where it has one; the ditto-blossom
-proposal includes it.
+references expire after 24 hours. CI provider pubkeys should be exempt from
+the engine's upload rate limit. No engine offers that per pubkey today:
+ditto-blossom limits uploads per client address, and a per-pubkey
+exemption is part of the upstream proposal, not an existing setting.
 
 Uploads can stay open to anyone at first. The exposure is unkept storage
 filled within one grace window, bounded by the engine's size limits. If that
@@ -480,8 +496,9 @@ stay bounded by the relay's allowances either way.
 
 When runners are far from the relay, a separate engine beside them with the
 same 24-hour expiry and no keeper serves the same purpose. The relay's keeper
-mirrors referenced blobs from it like any other source. Either pattern
-assumes the result event reaches the relay well inside the grace window.
+mirrors referenced blobs from it like any other source. Either fast-store
+pattern assumes the result event reaches the relay well inside the grace
+window.
 
 ## Speculative: proxying uploads to an external provider
 
@@ -526,9 +543,10 @@ documentation.
 5. **Upstream proposals.** ditto-blossom retention section and rate-limit
    exemption; a revived GRASP Blossom document stating the advertisement and
    retention expectations.
-6. **ngit-ci adoption.** Point ngit-ci uploads at the relay's engine, add
-   provider pubkeys to its rate-limit exemption list, and document the
-   separate fast-store pattern for distant runners.
+6. **ngit-ci adoption.** Default ngit-ci uploads to a generic public Blossom
+   server, add an opt-in for uploading to a relay's engine as a fast store,
+   and document the separate fast-store pattern for distant runners. The
+   rate-limit exemption follows the upstream proposal.
 7. **Allowances, deferred.** Land when the first per-repository or
    per-author allowance is needed: per-scope usage under a charging rule,
    the non-member pool and rate allowance, refusal over allowance with
