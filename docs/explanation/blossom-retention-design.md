@@ -162,7 +162,7 @@ and with it the reason the blob is kept and the clock that reason follows:
 | Served from the main database | served | Its retention class expires |
 | In purgatory waiting for Git data | provisional | Purgatory expires without promotion |
 | In holding after NIP-09 deletion, NIP-62 vanish, or blacklist or whitelist removal | held | Holding cleanup removes the entry, at expiry or by `holding-eject` |
-| A superseded version kept in replaceable history for rollback | history | The history store drops the version |
+| A superseded version kept in replaceable history for rollback | history | 24 hours after it was superseded |
 
 The hooks:
 
@@ -179,9 +179,13 @@ The hooks:
   one, so the two cannot drift.
 - Replaceable and addressable event replacement: the new version's references
   are served. The old version's become history when the replaceable-history
-  store keeps it, and end otherwise. That store currently captures only
-  repository announcements and state, and has no expiry of its own; the
-  implementation must settle when history references end.
+  store keeps it, and end otherwise. History references end 24 hours after
+  the version was superseded, configurable. This is the one state with its
+  own clock: the history store captures only repository announcements and
+  state, and keeps them without expiry, so following it would retain their
+  blobs forever. Rollback after deleting the active version normally follows
+  the replacement closely, and a later rollback can still re-fetch from the
+  original sources.
 - Disrespector archive mode, where deletions are not honoured: references stay
   served.
 
@@ -273,7 +277,7 @@ New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions and caps,
-byte budgets, fetch concurrency, reconcile interval. The keeper defaults to
+byte budgets, history retention, fetch concurrency, reconcile interval. The keeper defaults to
 the relay owner identity; a dedicated key is recommended because its
 compromise lets an attacker release everything retained, and a separate
 key limits the blast radius.
