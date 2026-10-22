@@ -70,7 +70,9 @@ in which a user may upload first and publish the referencing event later.
 | Accepted event references a blob the engine already has | user, keeper | Kept. ngit-grasp adds ownership without transferring bytes. |
 | Accepted event references a blob on another server | keeper | ngit-grasp asks the engine to mirror it. Kept. |
 | User deletes their own upload while it is still referenced | keeper | Kept until the event goes. |
-| Event deleted, replaced, or its class expires | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
+| Event deleted, vanished, or blacklisted | user, keeper | Kept while the event is in holding, so a restored event finds its blobs. |
+| Event restored from holding | user, keeper | Kept under its class again. |
+| Last reason ends: holding expires or is ejected, the class expires, a superseded version leaves rollback history, or purgatory expires | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
 | Abuse or illegal content | any | Not ngit-grasp's job. The engine operator bans it with the engine's own tooling. |
 | Two keepers on one engine (a relay and a CI coordinator) | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
 
@@ -151,30 +153,52 @@ when the event states them. Key everything by sha256.
 
 ### Lifecycle hooks
 
-These are the places where ngit-grasp already knows an event's served status
-changes. Each becomes a retain or release call:
+These are the places where ngit-grasp already knows an event moves between
+its stores. A move does not end a reference; it changes the reference's state,
+and with it the reason the blob is kept and the clock that reason follows:
 
-- Accepted-event persistence: retain.
-- Purgatory entry for announcements, state, and PR events: provisional
-  retain, so attachments do not expire while the event waits for Git data.
-  Purgatory expiry without promotion: release.
-- NIP-09 deletion and NIP-62 vanish, as processed by the deletion service:
-  release the deleted events' references. Vanish releases every reference
-  from that author.
-- Replaceable and addressable event replacement: release the old version's
-  references, retain the new one's.
-- Empty-repository cleanup, operator blacklist, and holding-period expiry:
-  release.
-- Disrespector archive mode, where deletions are not honoured: retention is
-  not released on deletion requests either.
+| Event is | Reference state | Reason ends when |
+| --- | --- | --- |
+| Served from the main database | served | Its retention class expires |
+| In purgatory waiting for Git data | provisional | Purgatory expires without promotion |
+| In holding after NIP-09 deletion, NIP-62 vanish, or blacklist or whitelist removal | held | Holding cleanup removes the entry, at expiry or by `holding-eject` |
+| A superseded version kept in replaceable history for rollback | history | The history store drops the version |
+
+The hooks:
+
+- Accepted-event persistence and promotion out of purgatory: served.
+- Purgatory entry for announcements, state, and PR events: provisional, so
+  attachments do not expire while the event waits for Git data. Purgatory
+  expiry without promotion ends the reference.
+- Moves into holding by the deletion service, vanish processing, and blacklist
+  or whitelist parity: held. Vanish moves every reference from that author.
+- Restoration from holding, by re-publication, rollback, or blacklist or
+  whitelist restore: served again.
+- Holding cleanup and manual ejection: end the held reference. The blob
+  lifecycle follows the holding store's clock rather than keeping a second
+  one, so the two cannot drift.
+- Replaceable and addressable event replacement: the new version's references
+  are served. The old version's become history when the replaceable-history
+  store keeps it, and end otherwise. That store currently captures only
+  repository announcements and state, and has no expiry of its own; the
+  implementation must settle when history references end.
+- Disrespector archive mode, where deletions are not honoured: references stay
+  served.
 
 ### Policy
 
-Each reference maps to a retention class from a function of repository
+Retention mirrors Blossom ownership one level down. The engine records one
+owner per keeper; the index records every reason this keeper has, one per live
+reference. A blob is released only when its last reason ends, just as the
+engine removes bytes only when its last owner leaves.
+
+A served reference maps to a retention class from a function of repository
 coordinate, event kind, mime, size, and author role (maintainer, member,
-other). A blob's retain-until is the maximum over its live references. A
-blob with no live references is released once its last retain-until passes
-or immediately if it was only ever provisional.
+other). Its reason ends when the class duration, measured from acceptance,
+passes. Provisional, held, and history references end when their store says
+so, as listed under lifecycle hooks. The class is remembered across state
+changes, so a restored reference resumes its class from the original
+acceptance time rather than starting afresh.
 
 Classes are configuration. Starting defaults for the implementers to refine:
 
@@ -191,7 +215,10 @@ Every class has a per-blob size cap. There should also be a per-repository
 byte budget and a total byte budget so that the storage a relay can be made
 to retain is bounded by configuration, not by how many events an attacker
 can get accepted. The write policy already limits accepted events to those
-related to hosted repositories, which is the first line of that bound.
+related to hosted repositories, which is the first line of that bound. Held
+and history bytes count towards both budgets. Only an event's author can
+move it into holding, so this adds no amplification, and an operator can free
+the space early with `holding-eject`.
 
 A later paid tier is a different class function keyed on repository, not a
 different mechanism.
@@ -216,16 +243,15 @@ different mechanism.
 
 ### Release operation
 
-When a blob has no live references and its last retain-until has passed,
-`DELETE /<sha256>` with a keeper token carrying the `x` tag. Mark it released
-in the index. Do not try to remove other owners' ownership; the engine's
+When a blob's last reason ends, `DELETE /<sha256>` with a keeper token
+carrying the `x` tag. Mark it released in the index. Do not try to remove other owners' ownership; the engine's
 unkept-expiry rule handles that where it exists.
 
 ### Index
 
-ngit-grasp needs a persistent index: blob to references, blob to
-retain-until and class, blob to engine ownership state, and a sweep cursor.
-Put it in LMDB under the relay data path next to the tombstone store,
+ngit-grasp needs a persistent index: blob to references, each with its state,
+class, and acceptance time; blob to engine ownership state; and a sweep
+cursor. Put it in LMDB under the relay data path next to the tombstone store,
 following that module's conventions, with an in-memory variant for the
 memory backend and tests. Sweeps run in bounded batches with a persisted
 cursor so cost is set by configuration, not by index size. Checkpoint with
@@ -281,6 +307,11 @@ or taught anything about repositories.
   cannot delete a user's blob from a shared engine.
 - Public `GET` means private repositories must not enable this feature until
   the engine side supports authenticated reads.
+- Holding stops the relay serving an event, but a held blob stays fetchable by
+  hash from the engine, and the hash was already published. This applies to
+  vanish too. It is accepted: the blob was public before the request, and the
+  window is bounded by holding retention. An operator who needs it gone sooner
+  uses `holding-eject`, or bans the blob on the engine.
 
 ## ngit-ci
 
@@ -332,7 +363,8 @@ documentation.
    implementing the operations table above and the fallbacks, with the
    hardened request handling lifted from ngit; policy trait with the config-driven class
    implementation; reference extraction; index trait with LMDB and memory
-   implementations; bounded sweep. Unit tests against `nak serve --blossom`.
+   implementations, tracking per-reference reasons and state transitions
+   with release on the last reason; bounded sweep. Unit tests against `nak serve --blossom`.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
