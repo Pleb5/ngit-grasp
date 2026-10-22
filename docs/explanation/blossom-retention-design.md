@@ -73,9 +73,9 @@ in which a user may upload first and publish the referencing event later.
 | Accepted event references a blob the engine already has | user, keeper | Kept. ngit-grasp adds ownership without transferring bytes. |
 | Accepted event references a blob on another server | keeper | ngit-grasp asks the engine to mirror it. Kept. |
 | User deletes their own upload while it is still referenced | keeper | Kept until the event goes. |
-| Event deleted, vanished, or blacklisted | user, keeper | Kept while the event is in holding, so a restored event finds its blobs. |
-| Event restored from holding | user, keeper | Kept under its class again. |
-| Last reason ends: holding expires or is ejected, the class expires, a superseded version leaves rollback history, or purgatory expires | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
+| Event deleted, vanished, or blacklisted, and no other reason keeps the blob | user or nobody | Released, like any blob whose last reason ends. The index keeps the reference while the event is in holding. |
+| Event restored from holding | user, keeper | Retained again by the normal retain path: claimed in place if the engine still has it, otherwise mirrored from the recorded sources. Lost if no source still has it. |
+| Last reason ends: the class expires, a superseded version leaves rollback history, purgatory expires, or the event moves to holding | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
 | Abuse or illegal content | any | Not ngit-grasp's job. The engine operator bans it with the engine's own tooling. |
 | Two keepers on one engine, such as two relays sharing it | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
 
@@ -174,15 +174,16 @@ does not disclose other owners.
 ### Lifecycle hooks
 
 These are the places where ngit-grasp already knows an event moves between
-its stores. A move does not end a reference; it changes the reference's state,
-and with it the reason the blob is kept and the clock that reason follows:
+its stores. A move does not delete a reference; it changes the reference's
+state, and with it whether the reference is a reason to keep the blob and
+the clock that reason follows:
 
-| Event is | Reference state | Reason ends when |
+| Event is | Reference state | Keeps the blob until |
 | --- | --- | --- |
 | Served from the main database | served | Its retention class expires |
 | In purgatory waiting for Git data | provisional | Purgatory expires without promotion |
-| In holding after NIP-09 deletion, NIP-62 vanish, or blacklist or whitelist removal | held | Holding cleanup removes the entry, at expiry or by `holding-eject` |
 | A superseded version kept in replaceable history for rollback | history | 24 hours after it was superseded |
+| In holding after NIP-09 deletion, NIP-62 vanish, or blacklist or whitelist removal | held | Never; a held reference is not a reason. It is kept in the index until holding cleanup removes the entry, so restoration knows what to retain. |
 
 The hooks:
 
@@ -192,11 +193,18 @@ The hooks:
   expiry without promotion ends the reference.
 - Moves into holding by the deletion service, vanish processing, and blacklist
   or whitelist parity: held. Vanish moves every reference from that author.
+  The relay stops serving the event, so it stops keeping its blobs too; a
+  blob with no other reason is released at once.
 - Restoration from holding, by re-publication, rollback, or blacklist or
-  whitelist restore: served again.
-- Holding cleanup and manual ejection: end the held reference. The blob
-  lifecycle follows the holding store's clock rather than keeping a second
-  one, so the two cannot drift.
+  whitelist restore: served again, through the normal retain operation. If
+  the uploader still owns the blob on the engine it is claimed without
+  transfer; otherwise it is mirrored from the recorded sources. If no source
+  still has it, the restored event's blob is lost. Exact restoration would
+  need the relay to keep a private copy outside the public engine, which
+  this design does not do.
+- Holding cleanup and manual ejection: delete the held reference. The index
+  follows the holding store's clock rather than keeping a second one, so the
+  two cannot drift.
 - Replaceable and addressable event replacement: the new version's references
   are served. The old version's become history when the replaceable-history
   store keeps it, and end otherwise. History references end 24 hours after
@@ -219,8 +227,9 @@ engine removes bytes only when its last owner leaves.
 A served reference maps to a retention class from a function of repository
 coordinate, event kind, mime, size, and author role (maintainer, member,
 other). Its reason ends when its plan's duration for that class, measured
-from acceptance, passes. Provisional, held, and history references end when
-their store says so, as listed under lifecycle hooks. The class is
+from acceptance, passes. Provisional and history references end when their
+store says so, and held references are never reasons, as listed under
+lifecycle hooks. The class is
 remembered across state changes, so a restored reference resumes its class
 from the original acceptance time rather than starting afresh.
 
@@ -291,9 +300,8 @@ repositories to their account, the charging rule would charge each account
 once per blob, and existing references already hold the repository
 coordinates needed to rebuild its usage.
 
-Held and history references are charged like served ones; only an event's
-author can move it into holding, so this adds no amplification, and an
-operator can free the space early with `holding-eject`. The write policy,
+Provisional and history references are charged like served ones. Held
+references are not charged, because they retain nothing. The write policy,
 which accepts only events related to hosted repositories, remains the first
 line of the bound.
 
@@ -398,15 +406,16 @@ or taught anything about repositories.
   the repository allowance does.
 - The keeper key can release every retained blob. Prefer a dedicated key.
   Releases are recoverable while sources still exist; retain will re-fetch.
+  The same holds for blobs released when their event moved to holding and
+  was later restored.
 - The keeper never removes another pubkey's ownership, so a hostile relay
   cannot delete a user's blob from a shared engine.
 - Public `GET` means private repositories must not enable this feature until
   the engine side supports authenticated reads.
-- Holding stops the relay serving an event, but a held blob stays fetchable by
-  hash from the engine, and the hash was already published. This applies to
-  vanish too. It is accepted: the blob was public before the request, and the
-  window is bounded by holding retention. An operator who needs it gone sooner
-  uses `holding-eject`, or bans the blob on the engine.
+- When an event moves to holding, through deletion, vanish, or operator
+  blacklist, the keeper releases its blobs, so the relay does not keep
+  serving bytes for words it has stopped serving. Copies owned by other
+  pubkeys, including the uploader, are outside the relay's control.
 
 ## ngit-ci
 
