@@ -300,6 +300,20 @@ repositories to their account, the charging rule would charge each account
 once per blob, and existing references already hold the repository
 coordinates needed to rebuild its usage.
 
+**Non-members cannot spend the maintainers' allowance.** Because over
+allowance refuses and never evicts, a single repository allowance would let
+anyone with an accepted comment fill it with large attachments and lock the
+maintainers out of retaining their next release. The plan therefore splits
+a repository's allowance by author role. References authored by maintainers
+and members draw on the main pool; references from everyone else draw on a
+separate, smaller non-member pool, which they can exhaust without touching
+the main one. A plan can also give non-members a rate allowance, bytes per
+author per period, so one author cannot drain the non-member pool at once.
+Because references expire with their class, a rate allowance also bounds
+what one author can hold at steady state: roughly the rate multiplied by
+the class duration. The pool is what bounds many keys acting together. Both
+are fields on the plan, not a new mechanism.
+
 Provisional and history references are charged like served ones. Held
 references are not charged, because they retain nothing. The write policy,
 which accepts only events related to hosted repositories, remains the first
@@ -371,8 +385,8 @@ New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions, the
-default plan's class durations, size caps, and repository, author, and total
-allowances, history retention, fetch concurrency, reconcile interval. The
+default plan's class durations, size caps, and repository (main and
+non-member), author, non-member rate, and total allowances, history retention, fetch concurrency, reconcile interval. The
 keeper defaults to the relay owner identity; a dedicated key is recommended
 because its compromise lets an attacker release everything retained, and a
 separate key limits the blast radius.
@@ -403,7 +417,8 @@ or taught anything about repositories.
 - Anyone who can get an event accepted can make the relay retain bytes. The
   write policy, class size caps, and repository, author, and total allowances
   bound this. An author allowance does not stop one person using many keys;
-  the repository allowance does.
+  the repository's non-member pool does, without letting those keys exhaust
+  what maintainers and members need.
 - The keeper key can release every retained blob. Prefer a dedicated key.
   Releases are recoverable while sources still exist; retain will re-fetch.
   The same holds for blobs released when their event moved to holding and
