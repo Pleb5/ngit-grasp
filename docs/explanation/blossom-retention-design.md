@@ -271,15 +271,15 @@ scope. The first rule charges the full size to every distinct scope, so a
 blob referenced twice from one repository is charged to it once, and a user
 who references the same blob from two repositories is charged once against
 their author allowance while each repository is charged once against its
-own. Splitting
-the cost would make one scope's usage change when an unrelated user deletes
-their event, and would let a user shrink their own charge by getting others
-to reference the same blob. Later rules can be more nuanced, for example
-charging only the first referencing repository, splitting between
-repositories but charging authors in full, or exempting a repository's
-maintainers when they reference their own release artifacts. Because every
-reference keeps its scopes and first-seen time, a new rule needs no new
-data: per-scope usage is rebuilt from the references by a bounded sweep.
+own. Splitting the cost would make one scope's usage change when an
+unrelated user deletes their event, and would let a user shrink their own
+charge by getting others to reference the same blob. Later rules can be more
+nuanced, for example charging only the first referencing repository,
+splitting between repositories but charging authors in full, or exempting a
+repository's maintainers when they reference their own release artifacts.
+Because every reference keeps its scopes and first-seen time, a new rule
+needs no new data: per-scope usage is rebuilt from the references by a
+bounded sweep.
 
 New scopes can be added the same way. A paid tier that bills a person or
 organisation across several repositories needs a billing-account scope that
@@ -289,11 +289,11 @@ repositories to their account, the charging rule would charge each account
 once per blob, and existing references already hold the repository
 coordinates needed to rebuild its usage.
 
-Held and history references are charged like
-served ones; only an event's author can move it into holding, so this adds
-no amplification, and an operator can free the space early with
-`holding-eject`. The write policy, which accepts only events related to
-hosted repositories, remains the first line of the bound.
+Held and history references are charged like served ones; only an event's
+author can move it into holding, so this adds no amplification, and an
+operator can free the space early with `holding-eject`. The write policy,
+which accepts only events related to hosted repositories, remains the first
+line of the bound.
 
 **Over allowance refuses new retention and never evicts.** When retaining a
 reference would push any of its scopes over allowance, the event is still
