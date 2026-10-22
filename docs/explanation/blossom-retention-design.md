@@ -150,8 +150,15 @@ three save contexts, and on events entering purgatory. Extract:
   extension, is 64 hex characters.
 
 Record per reference: sha256, source URLs, author pubkey (for BUD-03 server
-list fallback), repository coordinate, event id and kind, and mime and size
-when the event states them. Key everything by sha256.
+list fallback and author accounting), every repository coordinate the event
+relates to, event id and kind, first-seen time, and mime and size when the
+event states them. Key everything by sha256.
+
+A blob is therefore not attributed to one repository or user. Its record
+starts with the first referencing event and gains a reference, with that
+event's author and repositories, each time another event references it. The
+original uploader is not known to the relay and is not recorded; Blossom
+does not disclose other owners.
 
 ### Lifecycle hooks
 
@@ -245,14 +252,24 @@ an allowance in bytes taken from the plan:
 
 | Scope | Charged for | Prevents |
 | --- | --- | --- |
-| Repository coordinate | Every reference from events in that repository | One repository filling the relay |
+| Repository coordinate | Every reference from events related to that repository | One repository filling the relay |
 | Author pubkey | Every reference from events they authored, across repositories | One user filling one or many repositories, including repositories they do not maintain |
 | Relay total | Each retained blob once | Exceeding the operator's storage |
 
-A blob referenced from two scopes is charged in full to each. Splitting the
-cost would make one scope's usage change when an unrelated user deletes
+How a blob's size is divided among the scopes that reference it is a
+charging rule: a function from a blob's live references to a charge per
+scope. The first rule charges the full size to every distinct scope, so a
+blob referenced twice from one repository is charged to it once. Splitting
+the cost would make one scope's usage change when an unrelated user deletes
 their event, and would let a user shrink their own charge by getting others
-to reference the same blob. Held and history references are charged like
+to reference the same blob. Later rules can be more nuanced, for example
+charging only the first referencing repository, splitting between
+repositories but charging authors in full, or exempting a repository's
+maintainers when they reference their own release artifacts. Because every
+reference keeps its scopes and first-seen time, a new rule needs no new
+data: per-scope usage is rebuilt from the references by a bounded sweep.
+
+Held and history references are charged like
 served ones; only an event's author can move it into holding, so this adds
 no amplification, and an operator can free the space early with
 `holding-eject`. The write policy, which accepts only events related to
@@ -299,8 +316,10 @@ it exists.
 ngit-grasp needs a persistent index: blob to references, each with its state,
 class, acceptance time, size, accounting scopes, and whether it is retained or
 refused; blob to engine ownership state; the derived deadline view; usage per
-accounting scope; and a sweep cursor. Usage is updated in the same
-transaction as the reference that changes it. Put it in LMDB under the relay
+accounting scope; and a sweep cursor. The references are the source of
+truth; per-scope usage is a cache under the current charging rule, updated
+in the same transaction as the reference that changes it, and rebuildable
+from the references. Put it in LMDB under the relay
 data path next to the tombstone store, following that module's conventions,
 with an in-memory variant for the memory backend and tests. Sweeps run in bounded batches with a persisted
 cursor so cost is set by configuration, not by index size. Checkpoint with
@@ -417,12 +436,12 @@ documentation.
 
 1. **Shared crate.** `BlobEngine` trait and an owned engine client
    implementing the operations table above and the fallbacks, with the
-   hardened request handling lifted from ngit; policy trait with the config-driven class
-   implementation; plan resolver trait with a single-plan implementation;
-   reference extraction; index trait with LMDB and memory implementations,
-   tracking per-reference reasons and state transitions with release on the
-   last reason, and per-scope usage with refusal over allowance; bounded
-   sweep. Unit tests against `nak serve --blossom`.
+   hardened request handling lifted from ngit; policy trait with the
+   config-driven class implementation; plan resolver trait with a
+   single-plan implementation; reference extraction; index trait with LMDB
+   and memory implementations, tracking per-reference reasons and state
+   transitions with release on the last reason, and per-scope usage under a
+   charging rule with refusal over allowance; bounded sweep. Unit tests against `nak serve --blossom`.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
