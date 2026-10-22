@@ -258,6 +258,21 @@ runtime settings, or quota features
 
 ---
 
+### [Blossom Blob Retention: Design](blossom-retention-design.md)
+**Proposal: keep the Blossom blobs that served events reference, on any standard Blossom engine**
+
+**Topics:**
+- Keeper-pubkey ownership as the only retention primitive
+- Lifecycle hooks from accepted events, purgatory, deletion, and cleanup
+- Retention classes, size caps, and byte budgets
+- Engine compatibility (hzrd149, ditto-blossom, route96, paid providers)
+- Reuse by ngit-ci coordinators and providers
+- Work packages for implementation
+
+**Read when:** You are building or reviewing blob retention, or choosing a Blossom engine for a relay
+
+---
+
 ## Planned Explanation Documentation
 
 ### GRASP Protocol Design
