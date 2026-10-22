@@ -31,9 +31,9 @@ as an optional ngit-grasp extra.
   operator can self-host any engine or pay an external provider.
 - Keep the lifecycle authority in ngit-grasp, which already knows when an
   event starts and stops being served.
-- Give ngit-ci coordinators and compute providers a fast place to upload
-  logs and artifacts, with retention decided by the relays that accept their
-  result events, and no retention code of their own.
+- Give ngit-ci coordinators and compute providers an optional fast place to
+  upload logs and artifacts, with retention decided by the relays that
+  accept their result events, and no retention code of their own.
 
 ## Non-goals for the first version
 
@@ -355,9 +355,9 @@ keeps the blob, it lives only as long as its source server keeps it. Already
 retained blobs are never released to make room, so publishing new events
 cannot push out older ones. Refused references are retried when their
 scopes' usage drops or their plan grows, and the backfill path covers them
-the same way. A plan can set any allowance to unlimited, which is how the
-first version behaves for repository and author scopes unless the operator
-configures them.
+the same way. A plan can set any allowance to unlimited. The first version
+enforces only the relay total, split by author role; its repository and
+author scopes are recorded but not read.
 
 ### Retain operation
 
@@ -501,8 +501,8 @@ exemption is part of the upstream proposal, not an existing setting.
 
 Uploads can stay open to anyone at first. The exposure is unkept storage
 filled within one grace window, bounded by the engine's size limits. If that
-is abused, the exemption list becomes an upload allowlist. Claimed blobs
-stay bounded by the relay's allowances either way.
+is abused, the engine is given an upload allowlist of provider pubkeys.
+Claimed blobs stay bounded by the relay's allowances either way.
 
 When runners are far from the relay, a separate engine beside them with the
 same 24-hour expiry and no keeper serves the same purpose. The relay's keeper
