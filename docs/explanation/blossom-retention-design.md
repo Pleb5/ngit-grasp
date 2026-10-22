@@ -76,8 +76,27 @@ in which a user may upload first and publish the referencing event later.
 
 ### Engine operations used
 
-All standard. The implementation should sit on the `nostr-blossom` crate
-from rust-nostr so types match the rest of ngit-grasp.
+All standard. The implementation sits behind a small `BlobEngine` trait
+covering exactly these operations, so nothing above it depends on a
+particular Blossom client.
+
+The first implementation is a thin client owned by the shared crate, built
+on `nostr` types and `reqwest`. It is not built on `nostr-blossom` from
+rust-nostr. That crate is alpha. Its released versions predate the BUD-11
+authorization, `201 Created`, `X-SHA-256`, mirror, and list fixes. Those fixes
+are merged upstream but held back as breaking changes until the next minor
+release, and the upload hardening is still under review. A git dependency is
+not an option because ngit-grasp publishes to crates.io. The client lifts
+the hardened request code from ngit's `src/lib/blossom.rs`: scoped BUD-11
+tokens with the legacy-encoding fallback, refusing redirects on
+authenticated requests, checking that response descriptors commit to the
+requested hash, and capping buffered descriptors. It leaves out ngit's
+CLI-specific snapshot, progress, and multi-server batching code.
+
+Once a `nostr-blossom` release contains these fixes, it can become an
+alternative `BlobEngine` implementation behind a feature flag. It can also
+replace the owned client if it covers the same behaviour. Callers do not
+change either way.
 
 | Operation | BUD | Purpose |
 | --- | --- | --- |
@@ -309,8 +328,9 @@ engine. The keeper-only retention above does not depend on any of this.
 Each is independently reviewable and should land with its tests and
 documentation.
 
-1. **Shared crate.** Engine client over `nostr-blossom` with the operations
-   table above and the fallbacks; policy trait with the config-driven class
+1. **Shared crate.** `BlobEngine` trait and an owned engine client
+   implementing the operations table above and the fallbacks, with the
+   hardened request handling lifted from ngit; policy trait with the config-driven class
    implementation; reference extraction; index trait with LMDB and memory
    implementations; bounded sweep. Unit tests against `nak serve --blossom`.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
