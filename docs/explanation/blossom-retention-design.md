@@ -204,9 +204,13 @@ The hooks:
   whitelist restore: served again, through the normal retain operation. If
   the uploader still owns the blob on the engine it is claimed without
   transfer; otherwise it is mirrored from the recorded sources. If no source
-  still has it, the restored event's blob is lost. Exact restoration would
-  need the relay to keep a private copy outside the public engine, which
-  this design does not do.
+  still has it, the restored event's blob is lost. For a blob uploaded
+  straight to the relay's engine this is the normal case: once the keeper
+  releases it, the uploader's copy is already past the upload-relative
+  grace and goes on the next sweep, and the recorded source is that same
+  engine. Restoration fidelity is therefore real only for blobs that also
+  live on other servers. Exact restoration would need the relay to keep a
+  private copy outside the public engine, which this design does not do.
 - Holding cleanup and manual ejection: delete the held reference. The index
   follows the holding store's clock rather than keeping a second one, so the
   two cannot drift.
