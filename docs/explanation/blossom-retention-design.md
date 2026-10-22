@@ -85,8 +85,8 @@ All standard. The implementation sits behind a small `BlobEngine` trait
 covering exactly these operations, so nothing above it depends on a
 particular Blossom client.
 
-The first implementation is a thin client owned by the shared crate, built
-on `nostr` types and `reqwest`. It is not built on `nostr-blossom` from
+The first implementation is a thin client owned by ngit-grasp, built on
+`nostr` types and `reqwest`. It is not built on `nostr-blossom` from
 rust-nostr. That crate is alpha. Its released versions predate the BUD-11
 authorization, `201 Created`, `X-SHA-256`, mirror, and list fixes. Those fixes
 are merged upstream but held back as breaking changes until the next minor
@@ -97,6 +97,14 @@ tokens with the legacy-encoding fallback, refusing redirects on
 authenticated requests, checking that response descriptors commit to the
 requested hash, and capping buffered descriptors. It leaves out ngit's
 CLI-specific snapshot, progress, and multi-server batching code.
+
+The retention code lives in a module inside ngit-grasp, not a separate
+crate. With ngit-ci needing only an engine, there is no second consumer, and
+a workspace crate that ngit-grasp depends on would itself have to be
+published to crates.io. The module keeps its seams (`BlobEngine`, the plan
+resolver, the charging rule, and the index trait) free of relay types where
+practical, so it can be extracted into a crate if another consumer
+appears.
 
 Once a `nostr-blossom` release contains these fixes, it can become an
 alternative `BlobEngine` implementation behind a feature flag. It can also
@@ -447,14 +455,15 @@ engine. The keeper-only retention above does not depend on any of this.
 Each is independently reviewable and should land with its tests and
 documentation.
 
-1. **Shared crate.** `BlobEngine` trait and an owned engine client
+1. **Retention module.** `BlobEngine` trait and an owned engine client
    implementing the operations table above and the fallbacks, with the
    hardened request handling lifted from ngit; policy trait with the
    config-driven class implementation; plan resolver trait with a
    single-plan implementation; reference extraction; index trait with LMDB
    and memory implementations, tracking per-reference reasons and state
    transitions with release on the last reason, and per-scope usage under a
-   charging rule with refusal over allowance; bounded sweep. Unit tests against `nak serve --blossom`.
+   charging rule with refusal over allowance; bounded sweep. Unit tests
+   against `nak serve --blossom`, as ngit-ci already uses for its fixtures.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
