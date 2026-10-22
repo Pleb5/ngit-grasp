@@ -38,6 +38,8 @@ as an optional ngit-grasp extra.
 
 - Media optimisation, payments, or content moderation. These belong to the
   engine and its operator.
+- Paid tiers. The first version has one plan; the plan resolver and
+  accounting scopes described under policy are where tiers attach later.
 - Private instances (GRASP-08). Blossom `GET` is unauthenticated on every
   engine, so a private relay's attachments would leak. Public instances only.
 - Proxying user uploads through ngit-grasp. See the speculative section.
@@ -198,8 +200,8 @@ engine removes bytes only when its last owner leaves.
 
 A served reference maps to a retention class from a function of repository
 coordinate, event kind, mime, size, and author role (maintainer, member,
-other). Its reason ends when the class duration, measured from acceptance,
-passes. Provisional, held, and history references end when their store says
+other). Its reason ends when its plan's duration for that class, measured
+from acceptance, passes. Provisional, held, and history references end when their store says
 so, as listed under lifecycle hooks. The class is remembered across state
 changes, so a restored reference resumes its class from the original
 acceptance time rather than starting afresh.
@@ -215,17 +217,57 @@ Classes are configuration. Starting defaults for the implementers to refine:
 | Video or large file on issue, PR, or comment | `video/*` or over the image cap | Shorter, and size-capped |
 | Anything else referenced | fallthrough | Medium |
 
-Every class has a per-blob size cap. There should also be a per-repository
-byte budget and a total byte budget so that the storage a relay can be made
-to retain is bounded by configuration, not by how many events an attacker
-can get accepted. The write policy already limits accepted events to those
-related to hosted repositories, which is the first line of that bound. Held
-and history bytes count towards both budgets. Only an event's author can
-move it into holding, so this adds no amplification, and an operator can free
-the space early with `holding-eject`.
+Every class has a per-blob size cap.
 
-A later paid tier is a different class function keyed on repository, not a
-different mechanism.
+### Plans and allowances
+
+The first version ships one plan for everyone. The design must let a free and
+a paid tier, and per-user and per-repository allowances, be added later
+without changing the mechanism. Four decisions keep that open.
+
+**A plan supplies the numbers.** Classes say what a blob is; a plan says how
+long each class is kept, its size cap, and the allowances that apply. A plan
+resolver maps a reference's repository coordinate and author to a plan. The
+first implementation returns the configured default plan for every input. A
+paid tier is a second plan, such as CI logs kept for 90 days instead of 14,
+and a resolver that knows which repositories pay. How payment is taken and
+recorded is out of scope; the resolver is the only seam it needs.
+
+**Store inputs, not deadlines.** Each reference records its class, acceptance
+time, size, and accounting scopes. Its deadline is computed from the current
+plan, so an upgrade lengthens retention and a downgrade shortens it without
+rewriting references. Sweeps still need deadline order, so the index keeps a
+derived deadline view. When a scope's plan changes, its references are
+re-evaluated in bounded batches, like any other sweep.
+
+**Every reference is charged to accounting scopes.** Three scopes, each with
+an allowance in bytes taken from the plan:
+
+| Scope | Charged for | Prevents |
+| --- | --- | --- |
+| Repository coordinate | Every reference from events in that repository | One repository filling the relay |
+| Author pubkey | Every reference from events they authored, across repositories | One user filling one or many repositories, including repositories they do not maintain |
+| Relay total | Each retained blob once | Exceeding the operator's storage |
+
+A blob referenced from two scopes is charged in full to each. Splitting the
+cost would make one scope's usage change when an unrelated user deletes
+their event, and would let a user shrink their own charge by getting others
+to reference the same blob. Held and history references are charged like
+served ones; only an event's author can move it into holding, so this adds
+no amplification, and an operator can free the space early with
+`holding-eject`. The write policy, which accepts only events related to
+hosted repositories, remains the first line of the bound.
+
+**Over allowance refuses new retention and never evicts.** When retaining a
+reference would push any of its scopes over allowance, the event is still
+accepted but the reference is recorded as not retained. If no other reason
+keeps the blob, it lives only as long as its source server keeps it. Already
+retained blobs are never released to make room, so publishing new events
+cannot push out older ones. Refused references are retried when their
+scopes' usage drops or their plan grows, and the backfill path covers them
+the same way. A plan can set any allowance to unlimited, which is how the
+first version behaves for repository and author scopes unless the operator
+configures them.
 
 ### Retain operation
 
@@ -254,8 +296,10 @@ unkept-expiry rule handles that where it exists.
 ### Index
 
 ngit-grasp needs a persistent index: blob to references, each with its state,
-class, and acceptance time; blob to engine ownership state; and a sweep
-cursor. Put it in LMDB under the relay data path next to the tombstone store,
+class, acceptance time, size, accounting scopes, and whether it is retained or
+refused; blob to engine ownership state; the derived deadline view; usage per
+accounting scope; and a sweep cursor. Usage is updated in the same
+transaction as the reference that changes it. Put it in LMDB under the relay data path next to the tombstone store,
 following that module's conventions, with an in-memory variant for the
 memory backend and tests. Sweeps run in bounded batches with a persisted
 cursor so cost is set by configuration, not by index size. Checkpoint with
@@ -276,8 +320,9 @@ relay, run a resumable backfill over the stored events.
 New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
-nsec loaded the same way as the relay owner key, class definitions and caps,
-byte budgets, history retention, fetch concurrency, reconcile interval. The keeper defaults to
+nsec loaded the same way as the relay owner key, class definitions, the
+default plan's class durations, size caps, and repository, author, and total
+allowances, history retention, fetch concurrency, reconcile interval. The keeper defaults to
 the relay owner identity; a dedicated key is recommended because its
 compromise lets an attacker release everything retained, and a separate
 key limits the blast radius.
@@ -285,8 +330,10 @@ key limits the blast radius.
 ### Metrics
 
 Retained blobs and bytes by class, pending and failed retains, releases,
-reconciliation drift found and repaired, and engine request outcomes, through
-the existing metrics module.
+reconciliation drift found and repaired, references refused for allowance by
+scope type, and engine request outcomes, through the existing metrics module.
+Usage per repository or author is not a metric label, to keep cardinality
+bounded; expose it through an operator command instead.
 
 ## Known weakness
 
@@ -304,7 +351,9 @@ or taught anything about repositories.
 - Source URLs come from untrusted events. The outbound target policy is
   mandatory before mirror or fetch.
 - Anyone who can get an event accepted can make the relay retain bytes. The
-  write policy, class size caps, and byte budgets bound this.
+  write policy, class size caps, and repository, author, and total allowances
+  bound this. An author allowance does not stop one person using many keys;
+  the repository allowance does.
 - The keeper key can release every retained blob. Prefer a dedicated key.
   Releases are recoverable while sources still exist; retain will re-fetch.
 - The keeper never removes another pubkey's ownership, so a hostile relay
@@ -323,7 +372,9 @@ Coordinators and compute providers have the same shape of problem with job
 logs, artifacts, allocations, and results, and should use the same model
 with their own keeper pubkey. They do not need reference extraction: the
 coordinator knows exactly which blob belongs to which job and can call the
-policy crate directly with the class.
+policy crate directly with the class and accounting scopes, such as the
+repository and the pubkey that requested the job. Its own plan resolver gives
+paying repositories longer log and artifact retention.
 
 Two deployment patterns, which compose:
 
@@ -366,9 +417,11 @@ documentation.
 1. **Shared crate.** `BlobEngine` trait and an owned engine client
    implementing the operations table above and the fallbacks, with the
    hardened request handling lifted from ngit; policy trait with the config-driven class
-   implementation; reference extraction; index trait with LMDB and memory
-   implementations, tracking per-reference reasons and state transitions
-   with release on the last reason; bounded sweep. Unit tests against `nak serve --blossom`.
+   implementation; plan resolver trait with a single-plan implementation;
+   reference extraction; index trait with LMDB and memory implementations,
+   tracking per-reference reasons and state transitions with release on the
+   last reason, and per-scope usage with refusal over allowance; bounded
+   sweep. Unit tests against `nak serve --blossom`.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
