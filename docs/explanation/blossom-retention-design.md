@@ -261,16 +261,17 @@ This section is the intended design, not the first version's scope. The
 first version implements only what is needed to keep the later work a
 matter of adding code rather than migrating data:
 
-- the relay total allowance and per-class blob size caps;
+- the relay total allowance, split by author role into a member pool and a
+  non-member pool, and per-class blob size caps;
 - recording every reference's accounting scopes, size, and first-seen time;
 - the plan resolver seam, returning the single configured plan.
 
-Per-scope usage, refusal over allowance and its retries, the non-member
-pool and rate allowance, re-evaluation on plan change, charging rules, and
-any billing-account scope are deferred to a later work package. It should
-land when the first per-repository or per-author allowance is actually
-needed. Until then nothing reads the recorded scopes, which costs only
-index space.
+Per-scope usage, refusal over allowance and its retries, the repository
+non-member pool and the rate allowance, re-evaluation on plan change,
+charging rules, and any billing-account scope are deferred to a later work
+package. It should land when the first per-repository or per-author
+allowance is actually needed. Until then nothing reads the recorded scopes,
+which costs only index space.
 
 **A plan supplies the numbers.** Classes say what a blob is; a plan says how
 long each class is kept, its size cap, and the allowances that apply. A plan
@@ -294,7 +295,7 @@ an allowance in bytes taken from the plan:
 | --- | --- | --- |
 | Repository coordinate, for repositories this relay hosts | Every reference from events related to that repository | One repository filling the relay |
 | Author pubkey | Every reference from events they authored, across repositories | One user filling one or many repositories, including repositories they do not maintain |
-| Relay total | Each retained blob once | Exceeding the operator's storage |
+| Relay total | Each retained blob once, against the member pool or the non-member pool by author role | Exceeding the operator's storage |
 
 How a blob's size is divided among the scopes that reference it is a
 charging rule: a function from a blob's live references to a charge per
@@ -333,6 +334,14 @@ Because references expire with their class, a rate allowance also bounds
 what one author can hold at steady state: roughly the rate multiplied by
 the class duration. The pool is what bounds many keys acting together. Both
 are fields on the plan, not a new mechanism.
+
+The same split applies to the relay total, and that part is in the first
+version. With only an undivided total and refuse-never-evict, the lockout
+would simply move up a level: attachments from anyone with an accepted
+comment could fill the relay, and every maintainer on it would be refused
+their next release until an allowance landed. The first version therefore
+has two totals, a member pool and a non-member pool, resolved from the
+author role the class function already computes. No new data is needed.
 
 Provisional and history references are charged like served ones. Held
 references are not charged, because they retain nothing. The write policy,
@@ -407,10 +416,10 @@ New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
 set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions, the
-default plan's class durations and size caps, the total allowance, history
-retention, fetch concurrency, reconcile interval. The repository (main and
-non-member), author, and non-member rate allowances are added with the
-allowances work package. The keeper defaults to the relay owner identity; a
+default plan's class durations and size caps, the total allowance as a
+member pool and a non-member pool, history retention, fetch concurrency,
+reconcile interval. The repository (main and non-member), author, and
+non-member rate allowances are added with the allowances work package. The keeper defaults to the relay owner identity; a
 dedicated key is recommended because its compromise lets an attacker release
 everything retained, and a separate key limits the blast radius.
 
@@ -441,8 +450,9 @@ or taught anything about repositories.
 - Anyone who can get an event accepted can make the relay retain bytes. The
   write policy, class size caps, and repository, author, and total allowances
   bound this. An author allowance does not stop one person using many keys;
-  the repository's non-member pool does, without letting those keys exhaust
-  what maintainers and members need.
+  the non-member pools do, on the relay total from the first version and per
+  repository later, without letting those keys exhaust what maintainers and
+  members need.
 - The keeper key can release every retained blob. Prefer a dedicated key.
   Releases are recoverable while sources still exist; retain will re-fetch.
   The same holds for blobs released when their event moved to holding and
@@ -529,7 +539,8 @@ documentation.
    single-plan implementation; reference extraction; index trait with LMDB
    and memory implementations, tracking per-reference reasons and state
    transitions with release on the last reason, and recording accounting
-   scopes; the relay total allowance; bounded sweep. Unit tests against
+   scopes; the relay total allowance split into member and non-member pools
+   by author role; bounded sweep. Unit tests against
    `nak serve --blossom`, as ngit-ci already uses for its fixtures.
 2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
@@ -549,9 +560,9 @@ documentation.
    rate-limit exemption follows the upstream proposal.
 7. **Allowances, deferred.** Land when the first per-repository or
    per-author allowance is needed: per-scope usage under a charging rule,
-   the non-member pool and rate allowance, refusal over allowance with
-   retries, re-evaluation on plan change, their configuration, and their
-   metrics.
+   the repository non-member pool and the rate allowance, refusal over
+   allowance with retries, re-evaluation on plan change, their
+   configuration, and their metrics.
 
 ## Related documentation
 
