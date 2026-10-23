@@ -13,6 +13,7 @@
 pub mod extract;
 pub mod index;
 pub mod limiter;
+pub mod metrics;
 pub mod policy;
 pub mod reconcile;
 pub mod retain;
@@ -245,6 +246,7 @@ pub(crate) struct Inner {
     pub(crate) clock: Clock,
     pub(crate) ticking: AtomicBool,
     pub(crate) immediate: AtomicBool,
+    pub(crate) census: std::sync::Mutex<sweep::CensusWalk>,
 }
 
 /// The facade the relay integration calls.
@@ -270,6 +272,8 @@ impl BlossomRetention {
         store: Arc<dyn BlobIndex>,
         resolver: Arc<dyn PlanResolver>,
     ) -> anyhow::Result<Self> {
+        metrics::register_all();
+        let server: Arc<dyn BlossomServer> = Arc::new(metrics::Metered::new(server));
         let tables = cfg.policy_tables()?;
         let index = Index::new(
             store,
@@ -313,6 +317,7 @@ impl BlossomRetention {
                 clock: Arc::new(Timestamp::now),
                 ticking: AtomicBool::new(false),
                 immediate: AtomicBool::new(true),
+                census: std::sync::Mutex::new(sweep::CensusWalk::default()),
             }),
         })
     }
@@ -376,6 +381,7 @@ impl BlossomRetention {
             tracing::warn!("Blossom keeper server rejected the keeper's authorization");
         }
         let configured = self.inner.server.configured();
+        metrics::set_probe(configured, &report);
         for (name, enabled, observation) in [
             (
                 "hash_short_circuit",
@@ -629,7 +635,7 @@ impl BlossomRetention {
                 Ok(())
             })
             .await?;
-        sweep::record_backfill_events(page.len());
+        metrics::record_backfill_events(page.len());
         Ok(count)
     }
 }
@@ -673,7 +679,7 @@ impl Inner {
 
     /// Record an attempt and start its follow-ups.
     pub(crate) fn finish(self: &Arc<Self>, report: AttemptReport) {
-        sweep::record_attempt(&report);
+        metrics::record_attempt(&report);
         self.spawn_effects(report.effects);
     }
 }

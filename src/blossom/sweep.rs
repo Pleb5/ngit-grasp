@@ -10,9 +10,11 @@ use futures_util::future::join_all;
 use nostr_sdk::prelude::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::index::codec;
+use super::metrics::{self, Census};
 use super::reconcile::ReconcileReport;
 use super::retain::{Attempt, AttemptReport};
-use super::types::{WorkKind, WorkOrigin};
+use super::types::{Pool, WorkKind, WorkOrigin};
 use super::Inner;
 
 /// What one `tick` did.
@@ -74,33 +76,51 @@ impl Inner {
         let mut report = TickReport::default();
 
         // Plan change: rebuild the deadline view before trusting it.
+        let timer = metrics::sweep_timer("rebuild");
         let (rebuilding, effects) = self.index.rebuild_deadlines_step(now, batch).await?;
         report.deadline_rebuild_active = rebuilding;
         self.spawn_effects(effects);
-
         self.index.rebuild_usage_step(batch).await?;
-
         // A vanish interrupted by a crash resumes here.
         if let Some(effects) = self.index.vanish_step(now, batch).await? {
             self.spawn_effects(effects);
         }
+        timer.observe_duration();
 
         if !rebuilding {
+            let timer = metrics::sweep_timer("deadlines");
             let (expired, effects) = self.index.expire_deadlines(now, batch).await?;
             report.expired_deadlines = expired;
             self.spawn_effects(effects);
+            timer.observe_duration();
         }
 
+        let timer = metrics::sweep_timer("refused");
         report.refused_requeued = self
             .index
             .retry_refused(now, self.cfg.refused_retry_min_secs, batch)
             .await?;
+        timer.observe_duration();
 
+        let timer = metrics::sweep_timer("verify");
         report.verify_queued = self.verify_sample(now).await?;
+        timer.observe_duration();
 
+        let timer = metrics::sweep_timer("reconcile");
         report.reconcile = self.reconcile_step(now).await?;
+        if let Some(reconcile) = &report.reconcile {
+            metrics::record_reconcile(reconcile);
+        }
+        timer.observe_duration();
 
+        let timer = metrics::sweep_timer("work");
         self.run_work(now, batch, &mut report).await?;
+        timer.observe_duration();
+
+        let timer = metrics::sweep_timer("census");
+        self.census_step(now, batch).await?;
+        self.publish_gauges(now).await?;
+        timer.observe_duration();
         Ok(report)
     }
 
@@ -169,11 +189,80 @@ impl Inner {
     }
 }
 
-/// Record an attempt's outcome. Metrics are registered in a later change.
-pub(crate) fn record_attempt(report: &AttemptReport) {
-    tracing::debug!(sha = %report.sha256, kind = ?report.kind, attempt = ?report.attempt, "Blossom attempt");
+/// Progress of the metrics census over `blobs`, in memory: a restart only
+/// delays the next publication.
+#[derive(Debug, Default)]
+pub(crate) struct CensusWalk {
+    after: Option<Vec<u8>>,
+    totals: Census,
 }
 
-pub(crate) fn record_backfill_events(count: usize) {
-    tracing::debug!(count, "Blossom backfill page applied");
+impl Inner {
+    /// Walk one batch of blobs for the gauges that need a full pass, and
+    /// publish when the walk wraps.
+    async fn census_step(self: &Arc<Self>, now: Timestamp, batch: usize) -> anyhow::Result<()> {
+        let after = self.census.lock().expect("census lock").after.clone();
+        let (rows, wrapped) = self
+            .index
+            .read(move |view| {
+                let start = match &after {
+                    Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                    None => Vec::new(),
+                };
+                let blobs = view.blobs_from(&start, batch)?;
+                let wrapped = blobs.len() < batch;
+                let mut rows = Vec::with_capacity(blobs.len());
+                for blob in blobs {
+                    let refs = view.refs(blob.sha256)?;
+                    let reasons = view.reasons(&refs, now);
+                    rows.push((
+                        blob,
+                        refs,
+                        reasons.first().map(|reason| reason.class.clone()),
+                    ));
+                }
+                Ok((rows, wrapped))
+            })
+            .await?;
+        let mut walk = self.census.lock().expect("census lock");
+        for (blob, refs, class) in rows {
+            walk.after = Some(codec::blob_key(blob.sha256));
+            if let (Some((_, bytes)), Some(class)) = (blob.charged, class) {
+                let entry = walk.totals.retained.entry(class).or_default();
+                entry.0 += 1;
+                entry.1 += bytes;
+            }
+            if blob.work.is_some_and(|(kind, _)| kind == WorkKind::Retain) {
+                walk.totals.retain_pending += 1;
+            }
+            for reference in refs {
+                *walk
+                    .totals
+                    .references
+                    .entry(reference.state.label())
+                    .or_default() += 1;
+            }
+        }
+        if wrapped {
+            metrics::publish_census(&walk.totals, &self.index.policy().classes.ids());
+            *walk = CensusWalk::default();
+        }
+        Ok(())
+    }
+
+    async fn publish_gauges(&self, now: Timestamp) -> anyhow::Result<()> {
+        for pool in Pool::ALL {
+            let usage = self.index.pool_usage(pool).await?;
+            let allowance = self.index.policy().plans.default_plan().allowance(pool);
+            metrics::set_pool(pool, usage.bytes, allowance);
+        }
+        let cautious = self
+            .retainer
+            .caution
+            .lock()
+            .expect("caution lock")
+            .is_cautious(now);
+        metrics::set_source_mode(cautious, self.limiter.liar_count());
+        Ok(())
+    }
 }
