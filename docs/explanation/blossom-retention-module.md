@@ -144,6 +144,14 @@ Configured capabilities drive behaviour. The probe compares them with what the
 engine shows and logs one `warn!` per `Contradicted` observation and one
 `info!` per `Unverifiable`. It never changes `configured()`.
 
+The probe runs once per process start, before the first `tick`, and never
+again. It is governed by `engine_probe`: `auto` (default) runs it unless
+`engine_external` is set; `always` runs it regardless; `never` skips it. An
+external paid provider bills uploads and deletes and may disable `DELETE`, so
+the external preset declares its capabilities and skips the probe. When
+skipped, `ProbeReport` is all `Unverifiable("probe disabled")` and one
+`info!` says so.
+
 | Probe step | Request | Reads as |
 | --- | --- | --- |
 | Auth and short-circuit | Upload a 32-byte probe blob (`sha256("ngit-grasp blossom probe" ‖ keeper pubkey)`) with body and keeper token; then `PUT /upload` body-less with `X-SHA-256` of it; then `DELETE` it. | 200 on the body-less PUT → `Confirmed`; 400/409/411/413 → `Contradicted`; anything else → `Unverifiable`. First upload failing with 401/403 → `auth_ok = false` and the probe stops. |
@@ -266,7 +274,7 @@ unavailable, and `fetch` on the engine is the same code pointed at the engine.
 | --- | --- | --- | --- |
 | `head` | `HEAD /<sha>` → 200 with `Content-Length`, or 404. | Same. | Same. |
 | `claim` | `PUT /upload`, `Content-Length: 0`, `X-SHA-256`, token. Blob present → 200 descriptor, owner added, body never read. Absent → engine tries to ingest the empty body and answers 409; the client returns `NotPresent` after a confirming `head`. | Requires a body; `Content-Length: 0` is rejected or produces a hash mismatch. Configured `hash_short_circuit = false`, so `claim` returns `Unsupported` without a request. | As configured. |
-| Claim fallback when `hash_short_circuit = false` | not needed | `fetch` from the engine's own `GET /<sha>` bounded by the class cap, then `upload` with body. One download plus one upload, both to the operator's engine. | Same. |
+| Claim fallback when `hash_short_circuit = false` | not needed | First, self-mirror: `PUT /mirror` with `{"url": "<engine>/<sha>"}`, the engine's own public blob URL, so the engine fetches its own copy, deduplicates on the hash, and adds keeper ownership without the relay moving bytes. hzrd149's mirror guard blocks only non-public addresses, so a public engine URL passes. On any permanent error (including `Unsupported` when `mirror = false`), fall back to `fetch` from `GET /<sha>` bounded by the class cap, then `upload` with body. | Same order. |
 | `mirror` | `PUT /mirror` `{"url": ...}`, token with `x`. 201 new, 200 existed (owner added either way). 502 when the source fails. | Same endpoint and body. | `Unsupported` without a request when configured off. |
 | Mirror fallback when `mirror = false` | not needed | not needed | `fetch_source` from the first policy-passing source, verify, `upload` with body. |
 | `release` | `DELETE /<sha>`, token with `x`. 204 → `Released`; 404 → `NotOwned`. | Same. | Same. |
@@ -574,7 +582,15 @@ Rules:
   engine size from `head`, else the source `Content-Length`, else the declared
   size, else the class cap. Refusal records `Outcome::Refused(Allowance(pool))`
   on the blob and its references and enqueues nothing; the refused table
-  drives retries.
+  drives retries. Each refused attempt has already spent a `head` under the
+  engine limiter, so refusals count against outbound rate limits like any
+  other attempt.
+- Refused retries are paced, not polled: a refused blob is re-examined only
+  when its pool's usage has dropped by at least its estimated size since the
+  refusal, and never more often than `refused_retry_min_secs` (default
+  3600). Each `tick` re-examines at most `sweep_batch` refused blobs, oldest
+  refusal first. A refusal that is re-examined and refused again keeps its
+  original `refused` key, so it does not jump the queue.
 - When the set of live reasons changes so that `pool_for` changes, the charge
   moves between pools in the same transaction. Migration never refuses and may
   push a pool over its allowance; new admissions into that pool are refused
@@ -618,7 +634,7 @@ incompatible change and old versions decoded by `codec.rs` until removed.
 | `event_refs` | `event_id ‖ sha256` (64) | empty | Reverse index for event-keyed operations |
 | `author_refs` | `pubkey ‖ event_id ‖ sha256` (96) | empty | Reverse index for vanish |
 | `deadlines` | `deadline_secs u64 ‖ sha256 ‖ event_id` (72) | empty | Derived view; one row per live reference with a finite deadline |
-| `work` | `due_secs u64 ‖ kind u8 ‖ sha256` (41) | `WorkItem { attempts, last_error, source_index }` | Retain, release, verify queue |
+| `work` | `due_secs u64 ‖ kind u8 ‖ sha256` (41) | `WorkItem { attempts, last_error, source_index, origin }` | Retain, release, verify queue; `origin` is `Live`, `Backfill`, or `Reconcile` |
 | `refused` | `pool u8 ‖ refused_secs u64 ‖ sha256` (41) | empty | Refused-for-allowance retry order |
 | `pools` | `pool u8` | `PoolUsage` | Cache of charged bytes and blob count |
 | `recon_seen` | `sha256` | `uploaded u64` | Scratch set of engine-listed hashes during one reconciliation |
@@ -826,6 +842,14 @@ succeeds (after the holding archive, after the purgatory insert, after the
 main-DB save). A hook failure is logged and does not fail the relay
 operation; backfill and reconciliation are the repair paths.
 
+Events that arrive through GRASP-02 proactive sync take the same
+accepted-event path as client writes, so they reach `event_served` live. The
+module does not distinguish sync-delivered events from client writes. Backfill
+exists only for events stored before the feature was enabled or while its
+hooks were failing. Startup order in work package 3: open the index, run the
+probe, start the `tick` timer, then begin or resume backfill alongside the
+sync subsystem's own startup. Live hooks are never held back behind backfill.
+
 ## 8. Retain, release, and verify state machines
 
 ### 8.1 Retain
@@ -848,7 +872,12 @@ Start
  │    │     ├─ Claimed(d)  → verify_head → Owned, charge d.size, Retained
  │    │     ├─ NotPresent  → treat as absent (race)
  │    │     └─ Unsupported → ClaimFallback
- │    └─ ClaimFallback: engine.fetch(sha, cap) → upload(body) → Owned
+ │    └─ ClaimFallback:
+ │          ├─ caps.mirror → mirror(sha, <engine>/<sha>)      self-mirror
+ │          │     ├─ Ok(d)          → verify_head → Owned
+ │          │     ├─ Err retryable  → Backoff
+ │          │     └─ Err permanent  → next line
+ │          └─ engine.fetch(sha, cap) → upload(body) → Owned
  ├─ Absent on engine: candidate sources = reference sources (policy-authorized, in order)
  │                    then fallback_servers/<sha>, deduplicated, skipping TargetRefused
  │    ├─ no candidates   → Refused(NoSource), stop
@@ -924,6 +953,21 @@ not stall the queue. Defaults: engine 4 concurrent and 120 per minute; source
 hosts 2 concurrent and 30 per minute, in the spirit of the purgatory fetch
 throttle (5 and 30).
 
+**Adaptive engine concurrency.** The engine entry's concurrency is a floor and
+a ceiling, not a constant. It starts at `engine_concurrency`, grows by
+`max(1, current / 5)` after each healthy one-minute window up to
+`engine_concurrency_max` (default 16), and halves, not below 1, on any 429,
+503, or timeout from the engine or on a cgroup pressure signal, reusing the
+`ResourceSnapshot` probe from the purgatory throttle. Source hosts are not
+adaptive: a 429 from a source host parks that host for the window remainder.
+Set `engine_concurrency_max = engine_concurrency` to disable adaptation.
+
+**Work queue priority.** `work` items carry an `origin: Live | Backfill |
+Reconcile` byte in their value. `dequeue_due` serves `Live` items first and
+admits `Backfill` and `Reconcile` items only from their own budgets (section
+9.3), so a backfill of a large relay never delays a newly accepted event's
+retain.
+
 ### 8.6 Daily re-verification sample
 
 Once per `verify_interval` (default 24 h), `tick` walks `blobs` from the
@@ -986,6 +1030,21 @@ integration drives:
 
 Backfill admits blobs through the normal retain path, so pools bound it.
 
+**Drip feed.** Backfill is paced in three places so an existing relay is not
+flooded with outbound work when the feature is first enabled:
+
+| Stage | Budget | Default |
+| --- | --- | --- |
+| Paging stored events | `backfill_events_per_tick` events passed to `backfill_apply` per tick; the integration pages exactly that many | 500 |
+| Retain items with `origin = Backfill` | at most `backfill_retains_per_minute` dequeued per minute, after every due `Live` item | 20 |
+| Bytes mirrored or re-uploaded for backfill | `backfill_bytes_per_hour`; when the hour's budget is spent, backfill items are deferred to the next hour | 2 GiB |
+
+All three are configuration (section 11) and `0` means unlimited. Backfill
+items share the engine and source limiters with live work and are the first
+to be deferred when the adaptive engine concurrency shrinks. A long backfill
+is expected and harmless: the cursor persists, and nothing is released while
+it runs.
+
 ## 10. Metrics
 
 All names start with `ngit_blossom_`. Registered in `metrics.rs` on the shared
@@ -1047,10 +1106,19 @@ the reference documentation.
 | `stray_grace_secs` | `NGIT_BLOSSOM_STRAY_GRACE_SECS` | u64 | 604800 |
 | `auth_lifetime_secs` | `NGIT_BLOSSOM_AUTH_LIFETIME_SECS` | u64 | 300 |
 | `retain_max_attempts` | `NGIT_BLOSSOM_RETAIN_MAX_ATTEMPTS` | u32 | 8 |
+| `engine_probe` | `NGIT_BLOSSOM_ENGINE_PROBE` | `auto` / `always` / `never` | `auto` |
+| `engine_external` | `NGIT_BLOSSOM_ENGINE_EXTERNAL` | bool | `false` |
+| `engine_concurrency_max` | `NGIT_BLOSSOM_ENGINE_CONCURRENCY_MAX` | usize | 16 |
+| `refused_retry_min_secs` | `NGIT_BLOSSOM_REFUSED_RETRY_MIN_SECS` | u64 | 3600 |
+| `backfill_events_per_tick` | `NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK` | usize, 0 = unlimited | 500 |
+| `backfill_retains_per_minute` | `NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE` | u32, 0 = unlimited | 20 |
+| `backfill_bytes_per_hour` | `NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR` | u64, 0 = unlimited | 2147483648 (2 GiB) |
 
 Engine presets for the documentation: ditto-blossom `true/true/false` (list
 is off by default in its config; `true` when the operator enables it);
-hzrd149 `false/true/false`; nak `false/false/false`. The outbound policy's
+hzrd149 `false/true/false`; nak `false/false/false`; external provider: the
+provider's documented capabilities, `engine_external = true`, and therefore
+no probe. The outbound policy's
 `allow_non_global` is shared with `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS`.
 
 Policy file schema (`policy_file`): `[[reference_rule]]` (section 4.1),
@@ -1086,7 +1154,9 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeEngine` and
 
 | Gap | Test | Asserts |
 | --- | --- | --- |
-| No hash short-circuit | `claim_fallback_reuploads_from_engine` | `fetch` then `upload` on the engine; no source host contacted; charge equals engine size. |
+| No hash short-circuit | `claim_fallback_self_mirrors_first` and `claim_fallback_reuploads_when_self_mirror_fails` | First test: `mirror` called with `<engine>/<sha>`, no `fetch` or `upload`, owner added. Second test: a permanent mirror fault leads to `fetch` then `upload` on the engine; no source host contacted; charge equals engine size. |
+| Probe skipped | `probe_skipped_for_external_engine` | With `engine_external = true` and `engine_probe = auto`, no probe call reaches the fake; the report is all `Unverifiable`. |
+| Backfill pacing | `backfill_items_yield_to_live_work` | With a queue of backfill retains, a live `event_served` retain is dequeued first and backfill dequeues stay within `backfill_retains_per_minute`. |
 | No mirror | `mirror_fallback_fetches_and_uploads` | `fetch_source` then `upload`; `SourceTooLarge` when the body exceeds the cap; `HashMismatch` when bytes differ. |
 | No list | `reconcile_head_only_detects_lost` | A blob removed from the fake behind the index's back is `Lost` and re-retained; strays are not detected and the run logs it. |
 | None of the three | `provider_without_any_optional_capability` | Full lifecycle row 2 and 3 still complete via fallbacks. |
@@ -1183,15 +1253,19 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
    `force_sync`. Recommendation: not now; commits are already batched by the
    writer thread, and the hot path only touches the index for events with
    references.
-3. **Self-mirror for the claim fallback.** On hzrd149 the keeper could `PUT
-   /mirror` from the engine's own blob URL instead of download-then-upload.
-   It relies on the engine reaching its own public hostname and on its SSRF
-   guard allowing that. Recommendation: use the re-upload fallback as
-   specified and try self-mirror in work package 2 against the real engine.
-4. **Refused references and `Scope` accounting.** Refused references keep
-   their scopes but the blob is uncharged. Work package 7 must decide whether
-   refusals count toward author rate allowances. Recommendation: record only;
-   charge nothing until retained.
+3. **Self-mirror on a private engine URL.** Self-mirror is now the first
+   claim fallback (section 2.8). It assumes the engine can fetch its own
+   public URL. An engine configured with a private or loopback URL fails the
+   self-mirror with a permanent error and falls through to download-then-upload
+   on every claim. Recommendation: work package 2 confirms against real
+   hzrd149, and work package 4 documents that `engine_url` should be the
+   public URL when `hash_short_circuit = false`.
+4. **Refused references and work package 7 allowances.** Refused attempts
+   already count against outbound request limits and are paced (section 5.3).
+   The separate question is whether a refused reference should count toward
+   the per-author rate allowance of work package 7. Recommendation: record
+   only; charge nothing until retained, so a user refused for lack of pool
+   space is not also penalised on their own allowance.
 5. **ngit-ci rule rows.** Left empty with the tag names guessed. Fill in when
    ngit-ci's result event shape is fixed.
 
