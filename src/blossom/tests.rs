@@ -149,7 +149,8 @@ async fn unreferenced_upload_is_swept_by_server_only() {
     world.server.sweep_unkept(world.now());
     assert!(!world.server.has(sha));
     assert!(world.blob(sha).await.is_none());
-    assert!(world.server.calls().is_empty());
+    // Reconciliation lists the keeper's blobs; nothing else touches the server.
+    assert!(world.server.ops().iter().all(|op| *op == Op::List));
 }
 
 #[tokio::test]
@@ -534,7 +535,8 @@ async fn probe_skipped_for_external_server() {
     .await;
     let report = world.retention.probe().await.unwrap();
     assert_eq!(report, ProbeReport::unverifiable("probe disabled"));
-    assert!(world.server.calls().is_empty());
+    // Reconciliation lists the keeper's blobs; nothing else touches the server.
+    assert!(world.server.ops().iter().all(|op| *op == Op::List));
 
     let probed = world_with(ServerCapabilities::ALL, config()).await;
     probed.retention.probe().await.unwrap();

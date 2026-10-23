@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use nostr_sdk::prelude::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::reconcile::ReconcileReport;
 use super::retain::{Attempt, AttemptReport};
 use super::types::{WorkKind, WorkOrigin};
 use super::Inner;
@@ -23,6 +24,7 @@ pub struct TickReport {
     pub expired_deadlines: usize,
     pub refused_requeued: usize,
     pub verify_queued: usize,
+    pub reconcile: Option<ReconcileReport>,
     pub attempts: Vec<AttemptReport>,
 }
 
@@ -95,6 +97,8 @@ impl Inner {
             .await?;
 
         report.verify_queued = self.verify_sample(now).await?;
+
+        report.reconcile = self.reconcile_step(now).await?;
 
         self.run_work(now, batch, &mut report).await?;
         Ok(report)
