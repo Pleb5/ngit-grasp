@@ -11,6 +11,7 @@
 //! through the `BlossomServer` trait.
 
 pub mod extract;
+pub mod policy;
 pub mod types;
 
 pub use extract::Extractor;
