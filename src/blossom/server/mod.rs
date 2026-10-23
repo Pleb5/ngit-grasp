@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod descriptor;
+pub mod fake;
 
 use std::fmt;
 use std::io::Write;
