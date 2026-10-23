@@ -1413,6 +1413,7 @@ dependencies = [
  "async-wsocket",
  "base64 0.23.1",
  "bitcoin_hashes 1.2.0",
+ "bytes",
  "clap",
  "dashmap",
  "dotenvy",
