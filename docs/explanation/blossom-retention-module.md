@@ -502,6 +502,21 @@ id = "ci-artifact"
 rule_ids = ["ngit-ci"]
 
 [[class]]
+id = "image-non-member"            # role-gated rows come first: shorter terms for strangers
+roles = ["other"]
+mime = ["image/*"]
+max_size = 5242880                 # 5 MiB
+
+[[class]]
+id = "large-media-non-member"
+roles = ["other"]
+mime = ["video/*", "audio/*"]
+
+[[class]]
+id = "other-non-member"
+roles = ["other"]
+
+[[class]]
 id = "image"
 mime = ["image/*"]
 max_size = 10485760                # 10 MiB; larger images fall through
@@ -513,6 +528,13 @@ mime = ["video/*", "audio/*"]
 [[class]]
 id = "other"                       # catch-all, required last
 ```
+
+The non-member rows exist because the design refuses over allowance and
+never evicts: the non-member pool bounds how many bytes a stranger can have
+retained, but the class duration bounds how long those bytes lock other
+non-members out. Short terms for the `Other` role keep that lockout short.
+Per-author allowances, which bound one stranger rather than all of them, are
+work package 7.
 
 `ClassRule` fields: `id`, `kinds: Vec<u16>`, `rule_ids: Vec<String>`,
 `roles: Vec<AuthorRole>`, `mime: Vec<String>` (glob on the first `/`),
@@ -547,6 +569,9 @@ Default plan, from the parent design's starting defaults:
 | `release-artifact` | indefinite | 2 GiB |
 | `ci-log` | 14 days | 64 MiB |
 | `ci-artifact` | 60 days | 1 GiB |
+| `image-non-member` | 90 days | 5 MiB |
+| `large-media-non-member` | 14 days | 64 MiB |
+| `other-non-member` | 30 days | 16 MiB |
 | `image` | 2 years | 10 MiB |
 | `large-media` | 90 days | 256 MiB |
 | `other` | 180 days | 64 MiB |
@@ -850,6 +875,14 @@ hooks were failing. Startup order in work package 3: open the index, run the
 probe, start the `tick` timer, then begin or resume backfill alongside the
 sync subsystem's own startup. Live hooks are never held back behind backfill.
 
+Hooks for one event must be called in the order the relay's stores changed.
+A deletion processed concurrently with a sync insert could otherwise call
+`event_held` before `event_served`, and since `event_held` on an unknown
+event is a no-op, the blob would be retained for a deleted event until
+reconciliation. Work package 3 calls the hooks while holding the same
+lifecycle lock the deletion service and holding cleanup already take for that
+event's repository scope, so the module sees transitions in store order.
+
 ## 8. Retain, release, and verify state machines
 
 ### 8.1 Retain
@@ -962,6 +995,16 @@ a ceiling, not a constant. It starts at `server_concurrency`, grows by
 adaptive: a 429 from a source host parks that host for the window remainder.
 Set `server_concurrency_max = server_concurrency` to disable adaptation.
 
+**Total source concurrency.** Per-host limits do not bound an attacker with
+many hostnames, so all source fetches, whether by `fetch_source` or by the
+keeper server on our behalf through `mirror`, also pass one global
+`Semaphore(source_concurrency_total)` (default 8). A fetch that the relay
+streams itself is additionally cut off with `Retryable(Timeout)` when fewer
+than `source_min_kib_per_minute` KiB (default 64) arrive in any one-minute
+window, so a dripping source cannot hold a slot for the 30 minute total
+timeout. Two such cut-offs from one host within an hour park that host for
+the rest of the hour.
+
 **Work queue priority.** `work` items carry an `origin: Live | Backfill |
 Reconcile` byte in their value. `dequeue_due` serves `Live` items first and
 admits `Backfill` and `Reconcile` items only from their own budgets (section
@@ -974,6 +1017,34 @@ Once per `verify_interval` (default 24 h), `tick` walks `blobs` from the
 `verify` cursor, enqueues `Verify` for up to `verify_sample` (default 200)
 `Owned` blobs, advances the cursor, and wraps at the end. Parked blobs with
 reasons are re-enqueued as `Retain` by the same walk.
+
+### 8.7 Oversize sources and cautious mode
+
+A mirror asks the keeper server to download before anyone has seen the
+bytes. The sizes available beforehand are the event's declared size, which
+the author controls, and the source's `Content-Length`, which the source
+controls, so neither is a control; the keeper server's own maximum upload
+size bounds a single mirror, and the class cap is enforced afterwards by
+releasing the blob (`server_size_over_cap_releases_after_transfer`). Checking
+the source with a `HEAD` on every mirror would cost one request per retain
+under the source limiter for no gain against a lying server, so it is not
+the default.
+
+Instead the module watches for the symptom and changes mode:
+
+| Mode | Entered when | Behaviour |
+| --- | --- | --- |
+| Normal (default) | start, or 24 h after the last oversize outcome | `mirror` straight away; declared size used only for the pool admission estimate |
+| Cautious | three `Refused(SizeCap)` outcomes after transfer within one hour | Before any `mirror`, `HEAD` the source. `Content-Length` within the cap → `mirror`. Over the cap → `Refused(SizeCap)` without transfer. Missing → use the re-upload path, which enforces the cap while streaming. |
+| Liar host (per host, permanent until restart) | a source host whose `HEAD` or `Content-Length` claimed a size within the cap and whose body then exceeded it, in either mode | Every source on that host uses the re-upload path, where the relay sees the bytes and stops at the cap; the host can no longer make the keeper server download anything. |
+
+Thresholds are constants, not configuration: three outcomes, one hour, 24 h
+back to normal. In both the cautious and liar paths the attacker must serve
+the bytes the relay reads, so the cost falls on them as much as on the relay,
+and the global source concurrency and minimum throughput rule bound the
+relay's side. Mode changes are logged once and exposed as
+`ngit_blossom_source_mode` (gauge, `mode` ∈ normal, cautious) and
+`ngit_blossom_liar_hosts` (gauge, no labels).
 
 ## 9. Reconciliation
 
@@ -996,9 +1067,13 @@ Phases are resumable through the `recon` cursor; each `tick` advances at most
    to the index. Each gets a `blobs` row with `ownership = Owned`,
    `stray_since = uploaded.max(run started_at − stray_grace)`, no charge, and
    finding `stray`. On a later run, a stray older than `stray_grace` (default
-   7 days) with still no references is released (finding `released_stray`).
-   The grace covers hooks that were lost to a crash and will be repaired by
-   backfill.
+   7 days) with still no references is released (finding `released_stray`)
+   when `release_strays` is on. The grace covers hooks that were lost to a
+   crash and will be repaired by backfill. Stray release is only safe because
+   the keeper key is dedicated to this relay and owns nothing else; two relays
+   sharing one key, or a keeper that is also someone's general account, would
+   see each other's blobs as strays. Operators who cannot guarantee that turn
+   `release_strays` off and strays are only counted.
 4. Clear `recon_seen`, set `last_completed_at`.
 
 ### 9.2 HEAD-only degraded mode (no `list`)
@@ -1018,7 +1093,9 @@ integration drives:
 1. `backfill_begin(now)` stores `{ started_at: now, last: None }` unless a
    cursor exists.
 2. The integration pages the main database ordered by `(created_at, id)`
-   ascending from `last`, builds `EventContext` for each event, and calls
+   descending from `last`, newest first, so that with refuse-never-evict the
+   most recent material claims the pools before old material does. It builds
+   `EventContext` for each event and calls
    `backfill_apply(page, next)`. The module records references with
    `accepted_at = started_at` (the generous choice, as the tombstone migration
    does with its migration timestamp; see open question 1), state `Served`,
@@ -1069,6 +1146,8 @@ All names start with `ngit_blossom_`. Registered in `metrics.rs` on the shared
 | `ngit_blossom_backfill_events_total` | counter | none |
 | `ngit_blossom_sweep_seconds` | histogram | `phase` |
 | `ngit_blossom_probe_mismatch` | gauge | `capability` |
+| `ngit_blossom_source_mode` | gauge | `mode` ∈ normal, cautious |
+| `ngit_blossom_liar_hosts` | gauge | none |
 
 Cardinality rule: a label value must come from a closed enum in this module
 or from the class table ids. Never a hash, pubkey, repository coordinate,
@@ -1085,7 +1164,8 @@ the reference documentation.
 | --- | --- | --- | --- |
 | `enabled` | `NGIT_BLOSSOM_ENABLED` | bool | `false` |
 | `server_url` | `NGIT_BLOSSOM_SERVER_URL` | URL | none; required when enabled |
-| `keeper_nsec` | `NGIT_BLOSSOM_KEEPER_NSEC`, systemd credential `blossom_keeper_nsec` | nsec | relay owner key |
+| `keeper_nsec` | `NGIT_BLOSSOM_KEEPER_NSEC`, systemd credential `blossom_keeper_nsec`, else the file `blossom-keeper.nsec` beside the relay owner key file | nsec | generated on first start and written to that file; never the relay owner key |
+| `release_strays` | `NGIT_BLOSSOM_RELEASE_STRAYS` | bool | `true`; set `false` when the keeper key cannot be guaranteed to own nothing else |
 | `auth_server` | `NGIT_BLOSSOM_AUTH_SERVER` | hostname | keeper server URL host |
 | `server_hash_short_circuit` | `NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT` | bool | `false` |
 | `server_mirror` | `NGIT_BLOSSOM_SERVER_MIRROR` | bool | `true` |
@@ -1098,6 +1178,8 @@ the reference documentation.
 | `server_per_minute` | `NGIT_BLOSSOM_SERVER_PER_MINUTE` | u32 | 120 |
 | `source_host_concurrency` | `NGIT_BLOSSOM_SOURCE_HOST_CONCURRENCY` | usize | 2 |
 | `source_host_per_minute` | `NGIT_BLOSSOM_SOURCE_HOST_PER_MINUTE` | u32 | 30 |
+| `source_concurrency_total` | `NGIT_BLOSSOM_SOURCE_CONCURRENCY_TOTAL` | usize | 8 |
+| `source_min_kib_per_minute` | `NGIT_BLOSSOM_SOURCE_MIN_KIB_PER_MINUTE` | u64, 0 = disabled | 64 |
 | `tick_interval_secs` | `NGIT_BLOSSOM_TICK_INTERVAL_SECS` | u64 | 30 |
 | `sweep_batch` | `NGIT_BLOSSOM_SWEEP_BATCH` | usize | 256 |
 | `reconcile_interval_secs` | `NGIT_BLOSSOM_RECONCILE_INTERVAL_SECS` | u64 | 86400 |
@@ -1120,6 +1202,11 @@ hzrd149 `false/true/false`; nak `false/false/false`; external provider: the
 provider's documented capabilities, `server_external = true`, and therefore
 no probe. The outbound policy's
 `allow_non_global` is shared with `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS`.
+
+Validation for work package 4: `enabled = true` together with GRASP-08
+private service authentication is a startup error, because Blossom `GET` is
+unauthenticated on every server and a private relay's attachments would
+leak. `enabled = true` without `server_url` is also a startup error.
 
 Policy file schema (`policy_file`): `[[reference_rule]]` (section 4.1),
 `[[class]]` (section 5.1), and `[plan.default]` with
@@ -1175,6 +1262,19 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeBlossomServer`
 - `backoff_schedule_and_parking`: inject retryable faults, assert due times
   follow section 8.4 and the ninth failure parks.
 - `uncertain_mirror_error_checks_head_before_backoff`.
+- `three_oversize_outcomes_enter_cautious_mode`: the fourth mirror is preceded
+  by a source `HEAD`; a missing `Content-Length` routes to the re-upload path;
+  normal mode returns after 24 h without oversize outcomes.
+- `lying_host_is_routed_to_reupload_permanently`: a host whose `HEAD` claimed
+  a size within the cap and whose body exceeded it never gets another
+  `mirror`.
+- `total_source_concurrency_bounds_many_hosts`: nine hosts, eight slots, the
+  ninth fetch is deferred, not started.
+- `dripping_source_is_cut_off`: a fake source delivering under the minimum
+  throughput is aborted within two minutes of simulated time and the host is
+  parked after the second cut-off.
+- `non_member_role_gets_short_class`: the same image from an `Other` author
+  classifies as `image-non-member`, from a `Member` as `image`.
 - `limiter_defers_saturated_host_without_blocking_queue`.
 - `release_races_with_new_reason_drops_item`.
 

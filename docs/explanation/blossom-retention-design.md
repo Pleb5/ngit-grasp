@@ -80,7 +80,7 @@ in which a user may upload first and publish the referencing event later.
 | Event restored from holding | user, keeper | Retained again by the normal retain path: claimed in place if the keeper server still has it, otherwise mirrored from the recorded sources. Lost if no source still has it. |
 | Last reason ends: the class expires, a superseded version leaves rollback history, purgatory expires, or the event moves to holding | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the keeper server's next sweep because the blob is unkept and past grace. |
 | Abuse or illegal content | any | Not ngit-grasp's job. The keeper server operator bans it with the server's own tooling. |
-| Two keepers on one Blossom server, such as two relays sharing it | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
+| Two keepers on one Blossom server, such as two relays sharing it, each with its own keeper key | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. Two relays must never share one keeper key: each would treat the other's blobs as strays and release them. |
 
 ### Server operations used
 
@@ -132,7 +132,7 @@ change either way.
 | hzrd149/blossom-server (Deno) | Yes, unmodified. Rules are pubkey-scoped and first-match on owners. Rule one: `type "*"`, keeper pubkey, very long expiration. Rule two: `type "*"`, grace period. | Expiry is last-access based, so a hot unreferenced blob can linger. Acceptable. Nix flake and NixOS module exist. S3 backend. |
 | soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream, as issue `cca63c83` on the ditto-blossom repository: a keeper pubkey list with an upload-relative expiry for unkept blobs, and a keeper exemption from the upload rate limit, which is currently per client address. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
 | v0l/route96 (Rust, MySQL) | Global age and inactivity limits only, not per pubkey. Keeper lifecycle works; the global limits must be set long enough not to pre-empt the keeper. | Has Lightning payments and quotas, so it is the natural keeper server if a paid tier is ever hosted locally. |
-| External paid provider | Operator's account pubkey is the keeper. No keeper rule, but none is needed: users upload to their own servers, and the keeper only ever owns what it chose to retain. | Features that may be missing: list (reconciliation degrades to index-only), mirror (use the re-upload fallback), rate-limit exemption, large size caps. The benefit is that storage and serving of large blobs are outsourced entirely. |
+| External paid provider | The relay's dedicated keeper key, authorised on the operator's account. If the provider can only bill one pubkey and that pubkey must be the keeper, that account must own nothing else there, because reconciliation releases blobs the index does not know about. No keeper rule, but none is needed: users upload to their own servers, and the keeper only ever owns what it chose to retain. | Features that may be missing: list (reconciliation degrades to index-only), mirror (use the re-upload fallback), rate-limit exemption, large size caps. The benefit is that storage and serving of large blobs are outsourced entirely. |
 
 ### Advertisement
 
@@ -410,6 +410,8 @@ The relay is the only thing that deletes keeper ownership, so the main risk
 is drift after crashes or server-side changes. Periodically fetch
 `GET /list/<keeper>` and diff against the index: re-add ownership the keeper server
 lost, and release ownership the index has no record of after a grace period.
+That release is only safe because the keeper key owns nothing but what this
+relay retained, which is why the key is dedicated and unique per relay.
 When the keeper server does not offer list, reconcile from the index alone by
 `HEAD`. On startup, and when the feature is first enabled on an existing
 relay, run a resumable backfill over the stored events.
@@ -418,15 +420,18 @@ relay, run a resumable backfill over the stored events.
 
 New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
-set is roughly: enable flag, keeper server URL, an optional dedicated keeper
-nsec loaded the same way as the relay owner key, class definitions, the
-default plan's class durations and size caps, the total allowance as a
-member pool and a non-member pool, history retention, fetch concurrency,
-reconcile interval. The repository (main and non-member), author, and
-non-member rate allowances are added with the allowances work package. The
-keeper defaults to the relay owner identity; a dedicated key is recommended
-because its compromise lets an attacker release everything retained, and a
-separate key limits the blast radius.
+set is roughly: enable flag, keeper server URL, the keeper nsec, class
+definitions, the default plan's class durations and size caps, the total
+allowance as a member pool and a non-member pool, history retention, fetch
+concurrency, reconcile interval. The repository (main and non-member),
+author, and non-member rate allowances are added with the allowances work
+package. The keeper is a dedicated key, never the relay owner identity: it is
+generated on first start and stored beside the relay owner key file, and is
+loaded through the same credential, environment, and file chain. Its
+compromise lets an attacker release everything retained, so a separate key
+limits the blast radius; and reconciliation releases anything the keeper owns
+that the index does not know about, so the key must own nothing else and must
+not be shared between relays.
 
 ### Metrics
 
@@ -458,7 +463,8 @@ or taught anything about repositories.
   the non-member pools do, on the relay total from the first version and per
   repository later, without letting those keys exhaust what maintainers and
   members need.
-- The keeper key can release every retained blob. Prefer a dedicated key.
+- The keeper key can release every retained blob. It is a dedicated key,
+  unique to this relay, and owns nothing else.
   Releases are recoverable while sources still exist; retain will re-fetch.
   The same holds for blobs released when their event moved to holding and
   was later restored.
