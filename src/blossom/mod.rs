@@ -11,6 +11,7 @@
 //! through the `BlossomServer` trait.
 
 pub mod extract;
+pub mod index;
 pub mod policy;
 pub mod server;
 pub mod types;

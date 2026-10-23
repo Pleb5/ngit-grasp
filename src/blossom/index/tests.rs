@@ -1,0 +1,783 @@
+//! The index suite, run against every backend.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nostr_sdk::prelude::{EventId, Keys, PublicKey, Timestamp};
+
+use super::invariants::check;
+use super::*;
+use crate::blossom::policy::{Plan, PlanBook};
+use crate::blossom::types::{AuthorRole, RepoCoordinate};
+
+const DAY: u64 = 86_400;
+
+fn sha(byte: u8) -> Sha256 {
+    Sha256([byte; 32])
+}
+
+fn event(byte: u8) -> EventId {
+    EventId::from_byte_array([byte; 32])
+}
+
+pub fn reference(
+    sha: Sha256,
+    event: EventId,
+    author: PublicKey,
+    role: AuthorRole,
+    class: &str,
+    state: ReferenceState,
+    accepted_at: u64,
+) -> Reference {
+    Reference {
+        sha256: sha,
+        event_id: event,
+        event_kind: 1,
+        author,
+        author_role: role,
+        repositories: vec![RepoCoordinate {
+            kind: 30617,
+            owner: author,
+            identifier: "repo".into(),
+            hosted: true,
+        }],
+        sources: vec![],
+        fallback_servers: vec![],
+        mime: None,
+        declared_size: Some(1),
+        class: class.into(),
+        plan: "default".into(),
+        accepted_at: Timestamp::from(accepted_at),
+        state,
+        state_changed_at: Timestamp::from(accepted_at),
+        outcome: Outcome::Pending,
+        rule_id: "conversation".into(),
+    }
+}
+
+fn served(sha: Sha256, event: EventId, author: PublicKey, role: AuthorRole, at: u64) -> Reference {
+    reference(
+        sha,
+        event,
+        author,
+        role,
+        "other",
+        ReferenceState::Served,
+        at,
+    )
+}
+
+fn ts(secs: u64) -> Timestamp {
+    Timestamp::from(secs)
+}
+
+async fn blob(index: &Index, sha: Sha256) -> BlobRecord {
+    index.blob(sha).await.unwrap().expect("blob row")
+}
+
+async fn usage(index: &Index, pool: Pool) -> PoolUsage {
+    index.pool_usage(pool).await.unwrap()
+}
+
+/// Every test of the suite against one backend.
+pub async fn suite(open: impl Fn() -> Arc<dyn BlobIndex>) {
+    scripted_operations(Index::new(open(), IndexPolicy::default())).await;
+    plan_change_rebuilds_deadlines_in_batches(open()).await;
+    usage_rebuild_matches_charges(Index::new(open(), IndexPolicy::default())).await;
+    malformed_value_is_skipped_with_warning(Index::new(open(), IndexPolicy::default())).await;
+    dequeue_serves_live_first(Index::new(open(), IndexPolicy::default())).await;
+}
+
+/// A fixed sequence covering every transition, with the invariants checked
+/// after each step.
+async fn scripted_operations(index: Index) {
+    let alice = Keys::generate().public_key();
+    let bob = Keys::generate().public_key();
+    let carol = Keys::generate().public_key();
+    let mut now = 1_000_000u64;
+    macro_rules! step {
+        ($op:expr) => {{
+            let result = $op;
+            check(&index, ts(now)).await;
+            result
+        }};
+    }
+
+    // 1. ∅ → Served queues a retain.
+    let effects = step!(index
+        .record(
+            vec![served(sha(1), event(1), alice, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    assert_eq!(effects, vec![IndexEffect::Retain(sha(1))]);
+    assert_eq!(blob(&index, sha(1)).await.work.unwrap().0, WorkKind::Retain);
+
+    // 2. Replay never resets accepted_at.
+    now += 10;
+    let effects = step!(index
+        .record(
+            vec![served(sha(1), event(1), alice, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    assert!(effects.is_empty());
+    assert_eq!(
+        index.refs(sha(1)).await.unwrap()[0].accepted_at,
+        ts(1_000_000)
+    );
+
+    // 3. ∅ → Provisional.
+    let provisional = reference(
+        sha(2),
+        event(2),
+        bob,
+        AuthorRole::Other,
+        "other",
+        ReferenceState::Provisional,
+        now,
+    );
+    step!(index
+        .record(vec![provisional], ts(now), WorkOrigin::Live)
+        .await
+        .unwrap());
+
+    // 4. Provisional → Served keeps accepted_at.
+    now += 10;
+    step!(index
+        .record(
+            vec![served(sha(2), event(2), bob, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    let promoted = index.refs(sha(2)).await.unwrap().remove(0);
+    assert_eq!(promoted.state, ReferenceState::Served);
+    assert_eq!(promoted.accepted_at, ts(now - 10));
+
+    // 5. Owned charges the non-member pool and clears the retain.
+    step!(index
+        .set_ownership(
+            sha(1),
+            Ownership::Owned { since: ts(now) },
+            Some(100),
+            ts(now)
+        )
+        .await
+        .unwrap());
+    let owned = blob(&index, sha(1)).await;
+    assert_eq!(owned.charged, Some((Pool::NonMember, 100)));
+    assert!(owned.work.is_none());
+    assert_eq!(owned.outcome, Outcome::Retained);
+    assert_eq!(
+        usage(&index, Pool::NonMember).await,
+        PoolUsage {
+            bytes: 100,
+            blobs: 1
+        }
+    );
+
+    // 6. A maintainer reason migrates the charge to the member pool.
+    step!(index
+        .record(
+            vec![served(sha(1), event(3), carol, AuthorRole::Maintainer, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        blob(&index, sha(1)).await.charged,
+        Some((Pool::Member, 100))
+    );
+    assert_eq!(usage(&index, Pool::NonMember).await, PoolUsage::default());
+
+    // 7. Holding the maintainer's event migrates it back.
+    now += 10;
+    step!(index.hold(event(3), ts(now), ts(now)).await.unwrap());
+    assert_eq!(
+        blob(&index, sha(1)).await.charged,
+        Some((Pool::NonMember, 100))
+    );
+
+    // 8. Held → Held is a no-op.
+    step!(index.hold(event(3), ts(now + 5), ts(now)).await.unwrap());
+    let held = index
+        .refs(sha(1))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.event_id == event(3))
+        .unwrap();
+    assert_eq!(held.state, ReferenceState::Held { since: ts(now) });
+
+    // 9. Holding the last reason queues a release.
+    let effects = step!(index.hold(event(1), ts(now), ts(now)).await.unwrap());
+    assert_eq!(effects, vec![IndexEffect::Release(sha(1))]);
+
+    // 10. Held → Served (restoration) keeps accepted_at and drops the release.
+    now += 10;
+    step!(index
+        .record(
+            vec![served(sha(1), event(1), alice, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    let restored = index
+        .refs(sha(1))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.event_id == event(1))
+        .unwrap();
+    assert_eq!(restored.accepted_at, ts(1_000_000));
+    assert!(blob(&index, sha(1)).await.work.is_none());
+
+    // 11. Served → History keeps the blob for the history window.
+    step!(index
+        .supersede(event(1), ts(now), true, ts(now))
+        .await
+        .unwrap());
+    assert!(blob(&index, sha(1)).await.work.is_none());
+
+    // 12. Hold on an unknown event is a no-op.
+    step!(index.hold(event(99), ts(now), ts(now)).await.unwrap());
+
+    // 13. The history deadline passes: release queued.
+    now += DAY + 1;
+    let (expired, effects) = step!(index.expire_deadlines(ts(now), 100).await.unwrap());
+    assert_eq!(expired, 1);
+    assert_eq!(effects, vec![IndexEffect::Release(sha(1))]);
+
+    // 14. Lease the release.
+    let item = step!(index
+        .lease(sha(1), WorkKind::Release, ts(now))
+        .await
+        .unwrap());
+    assert!(item.is_some());
+    assert!(step!(index
+        .lease(sha(1), WorkKind::Release, ts(now))
+        .await
+        .unwrap())
+    .is_none());
+
+    // 15. Releasing uncharges.
+    step!(index
+        .set_ownership(sha(1), Ownership::Releasing, None, ts(now))
+        .await
+        .unwrap());
+    assert_eq!(usage(&index, Pool::NonMember).await, PoolUsage::default());
+
+    // 16. Released: NotOwned, references remain so the row stays.
+    step!(index
+        .set_ownership(sha(1), Ownership::NotOwned, None, ts(now))
+        .await
+        .unwrap());
+    assert!(blob(&index, sha(1)).await.work.is_none());
+
+    // 17. Ending every reference forgets the blob.
+    step!(index.end(event(1), ts(now)).await.unwrap());
+    step!(index.end(event(3), ts(now)).await.unwrap());
+    assert!(index.blob(sha(1)).await.unwrap().is_none());
+
+    // 18. End is idempotent.
+    step!(index.end(event(3), ts(now)).await.unwrap());
+
+    // 19. Owned charge for the second blob.
+    step!(index
+        .set_ownership(
+            sha(2),
+            Ownership::Owned { since: ts(now) },
+            Some(50),
+            ts(now)
+        )
+        .await
+        .unwrap());
+
+    // 20. Lost queues a retain and uncharges.
+    let effects = step!(index
+        .set_ownership(sha(2), Ownership::Lost { at: ts(now) }, None, ts(now))
+        .await
+        .unwrap());
+    assert_eq!(effects, vec![IndexEffect::Retain(sha(2))]);
+
+    // 21. Refused for allowance: no work, one refused row.
+    step!(index
+        .record(
+            vec![served(sha(3), event(4), bob, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    let entry = RefusedEntry {
+        usage_at_refusal: 10,
+        estimate: 5,
+        examined_at: ts(now),
+    };
+    step!(index
+        .set_outcome(
+            sha(3),
+            Outcome::refused(RefusalReason::Allowance(Pool::NonMember), ts(now)),
+            Some(entry),
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert!(blob(&index, sha(3)).await.work.is_none());
+
+    // 22. Refused again keeps the original refusal time.
+    let first_at = ts(now);
+    now += 100;
+    step!(index
+        .set_outcome(
+            sha(3),
+            Outcome::refused(RefusalReason::Allowance(Pool::NonMember), ts(now)),
+            Some(entry),
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        blob(&index, sha(3)).await.outcome,
+        Outcome::refused(RefusalReason::Allowance(Pool::NonMember), first_at)
+    );
+
+    // 23. Parked: a new reason re-arms it.
+    step!(index
+        .set_outcome(
+            sha(2),
+            Outcome::refused(RefusalReason::Parked, ts(now)),
+            None,
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert!(blob(&index, sha(2)).await.work.is_none());
+    let effects = step!(index
+        .record(
+            vec![served(sha(2), event(5), carol, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live
+        )
+        .await
+        .unwrap());
+    assert_eq!(effects, vec![IndexEffect::Retain(sha(2))]);
+    assert_eq!(blob(&index, sha(2)).await.outcome, Outcome::Pending);
+
+    // 24. A ci-log reference with a finite deadline.
+    let log = reference(
+        sha(4),
+        event(6),
+        alice,
+        AuthorRole::Other,
+        "ci-log",
+        ReferenceState::Served,
+        now,
+    );
+    step!(index
+        .record(vec![log], ts(now), WorkOrigin::Live)
+        .await
+        .unwrap());
+
+    // 25. Its class expires: the retain is withdrawn, the row stays.
+    now += 15 * DAY;
+    step!(index.expire_deadlines(ts(now), 100).await.unwrap());
+    let expired = blob(&index, sha(4)).await;
+    assert!(expired.work.is_none());
+    assert_eq!(index.refs(sha(4)).await.unwrap().len(), 1);
+
+    // 26. Supersede without history removes the reference.
+    step!(index
+        .supersede(event(5), ts(now), false, ts(now))
+        .await
+        .unwrap());
+    assert!(index
+        .refs(sha(2))
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.event_id != event(5)));
+
+    // 27-30. Vanish holds every reference by one author across batches.
+    for byte in 10..14u8 {
+        step!(index
+            .record(
+                vec![served(sha(byte), event(byte), bob, AuthorRole::Other, now)],
+                ts(now),
+                WorkOrigin::Live
+            )
+            .await
+            .unwrap());
+    }
+    step!(index.hold_author(bob, ts(now), ts(now), 2).await.unwrap());
+    for byte in [2u8, 3, 10, 11, 12, 13] {
+        for reference in index.refs(sha(byte)).await.unwrap() {
+            if reference.author == bob {
+                assert!(
+                    matches!(reference.state, ReferenceState::Held { .. }),
+                    "{byte}"
+                );
+            }
+        }
+    }
+    assert!(index
+        .meta::<serde_json::Value>(meta::VANISH)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 31. Backfill-origin records.
+    for byte in 20..23u8 {
+        step!(index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    carol,
+                    AuthorRole::Member,
+                    now
+                )],
+                ts(now),
+                WorkOrigin::Backfill
+            )
+            .await
+            .unwrap());
+    }
+
+    // 32. Dequeue takes one backfill item and defers the rest.
+    let taken = step!(index
+        .dequeue_due(ts(now), 10, 1, 0, ts(now + 60))
+        .await
+        .unwrap());
+    assert_eq!(
+        taken
+            .iter()
+            .filter(|w| w.item.origin == WorkOrigin::Backfill)
+            .count(),
+        1
+    );
+
+    // 33. Requeue with backoff.
+    let first = taken[0].clone();
+    let mut item = first.item.clone();
+    item.attempts += 1;
+    step!(index
+        .requeue(first.sha256, first.kind, ts(now + 20), item)
+        .await
+        .unwrap());
+
+    // 34. Owned by a member: charged to the member pool.
+    step!(index
+        .set_ownership(
+            sha(20),
+            Ownership::Owned { since: ts(now) },
+            Some(7),
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert_eq!(blob(&index, sha(20)).await.charged, Some((Pool::Member, 7)));
+
+    // 35. Complete a verify item that was queued on an owned blob.
+    step!(index
+        .enqueue(sha(20), WorkKind::Verify, ts(now), WorkItem::default())
+        .await
+        .unwrap());
+    step!(index
+        .complete(sha(20), WorkKind::Verify, ts(now))
+        .await
+        .unwrap());
+    assert!(blob(&index, sha(20)).await.work.is_none());
+
+    // 36. Size over cap after transfer: owned but unwanted, release queued.
+    step!(index
+        .set_outcome(
+            sha(20),
+            Outcome::refused(RefusalReason::SizeCap, ts(now)),
+            None,
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        blob(&index, sha(20)).await.work.unwrap().0,
+        WorkKind::Release
+    );
+
+    // 37. Unknown size reclassifies on ownership.
+    let mut image = reference(
+        sha(30),
+        event(30),
+        alice,
+        AuthorRole::Other,
+        "image",
+        ReferenceState::Served,
+        now,
+    );
+    image.mime = Some("image/png".into());
+    image.declared_size = None;
+    step!(index
+        .record(vec![image], ts(now), WorkOrigin::Live)
+        .await
+        .unwrap());
+    step!(index
+        .set_ownership(
+            sha(30),
+            Ownership::Owned { since: ts(now) },
+            Some(20 * 1024 * 1024),
+            ts(now)
+        )
+        .await
+        .unwrap());
+    assert_eq!(index.refs(sha(30)).await.unwrap()[0].class, "other");
+
+    // 38. Held directly (backfill from holding) is not a reason.
+    let held = reference(
+        sha(31),
+        event(31),
+        alice,
+        AuthorRole::Other,
+        "other",
+        ReferenceState::Held { since: ts(now) },
+        now,
+    );
+    let effects = step!(index
+        .record(vec![held], ts(now), WorkOrigin::Backfill)
+        .await
+        .unwrap());
+    assert!(effects.is_empty());
+
+    // 39. Provisional ends (purgatory expiry).
+    let provisional = reference(
+        sha(32),
+        event(32),
+        alice,
+        AuthorRole::Other,
+        "other",
+        ReferenceState::Provisional,
+        now,
+    );
+    step!(index
+        .record(vec![provisional], ts(now), WorkOrigin::Live)
+        .await
+        .unwrap());
+    step!(index.end(event(32), ts(now)).await.unwrap());
+    assert!(index.blob(sha(32)).await.unwrap().is_none());
+
+    // 40. Served → Provisional is ignored.
+    let provisional = reference(
+        sha(30),
+        event(30),
+        alice,
+        AuthorRole::Other,
+        "other",
+        ReferenceState::Provisional,
+        now,
+    );
+    step!(index
+        .record(vec![provisional], ts(now), WorkOrigin::Live)
+        .await
+        .unwrap());
+    assert_eq!(
+        index.refs(sha(30)).await.unwrap()[0].state,
+        ReferenceState::Served
+    );
+}
+
+async fn plan_change_rebuilds_deadlines_in_batches(store: Arc<dyn BlobIndex>) {
+    let author = Keys::generate().public_key();
+    let now = 2_000_000u64;
+    let index = Index::new(store.clone(), IndexPolicy::default());
+    assert!(!index.check_plan_fingerprint().await.unwrap());
+    for byte in 1..=5u8 {
+        let log = reference(
+            sha(byte),
+            event(byte),
+            author,
+            AuthorRole::Other,
+            "ci-log",
+            ReferenceState::Served,
+            now,
+        );
+        index
+            .record(vec![log], ts(now), WorkOrigin::Live)
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(byte),
+                Ownership::Owned { since: ts(now) },
+                Some(1),
+                ts(now),
+            )
+            .await
+            .unwrap();
+    }
+    // A shorter plan: ci-log kept one day.
+    let mut plan = Plan::starting_default();
+    plan.classes.get_mut("ci-log").unwrap().retention = Some(Duration::from_secs(DAY));
+    let shorter = Index::new(
+        store.clone(),
+        IndexPolicy {
+            plans: PlanBook::single(plan),
+            classes: Default::default(),
+        },
+    );
+    assert!(shorter.check_plan_fingerprint().await.unwrap());
+    let later = ts(now + 2 * DAY);
+    let mut steps = 0;
+    loop {
+        let (active, _) = shorter.rebuild_deadlines_step(later, 2).await.unwrap();
+        if !active {
+            break;
+        }
+        steps += 1;
+    }
+    assert!(steps > 2, "rebuild ran in batches");
+    check(&shorter, later).await;
+    for byte in 1..=5u8 {
+        assert_eq!(
+            blob(&shorter, sha(byte)).await.work.unwrap().0,
+            WorkKind::Release
+        );
+    }
+
+    // Lengthened back: release withdrawn, retain not needed (still owned).
+    let longer = Index::new(store, IndexPolicy::default());
+    assert!(longer.check_plan_fingerprint().await.unwrap());
+    while longer.rebuild_deadlines_step(later, 2).await.unwrap().0 {}
+    check(&longer, later).await;
+    for byte in 1..=5u8 {
+        assert!(blob(&longer, sha(byte)).await.work.is_none());
+    }
+}
+
+async fn usage_rebuild_matches_charges(index: Index) {
+    let author = Keys::generate().public_key();
+    let now = 3_000_000u64;
+    for byte in 1..=5u8 {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    now,
+                )],
+                ts(now),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(byte),
+                Ownership::Owned { since: ts(now) },
+                Some(u64::from(byte)),
+                ts(now),
+            )
+            .await
+            .unwrap();
+    }
+    index
+        .write(|tx| {
+            tx.put_pool(
+                Pool::NonMember,
+                &PoolUsage {
+                    bytes: 999,
+                    blobs: 1,
+                },
+            )?;
+            tx.put_meta(meta::USAGE_DIRTY, &true)
+        })
+        .await
+        .unwrap();
+    while index.rebuild_usage_step(2).await.unwrap() {}
+    assert_eq!(
+        usage(&index, Pool::NonMember).await,
+        PoolUsage {
+            bytes: 15,
+            blobs: 5
+        }
+    );
+    check(&index, ts(now)).await;
+}
+
+async fn malformed_value_is_skipped_with_warning(index: Index) {
+    let author = Keys::generate().public_key();
+    let now = 4_000_000u64;
+    index
+        .record(
+            vec![served(sha(1), event(1), author, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live,
+        )
+        .await
+        .unwrap();
+    index
+        .write(|tx| tx.put_raw(Table::Refs, &codec::ref_key(sha(1), &event(2)), b"not json"))
+        .await
+        .unwrap();
+    let refs = index.refs(sha(1)).await.unwrap();
+    assert_eq!(refs.len(), 1);
+    // Operations over the blob still succeed.
+    index.hold(event(1), ts(now), ts(now)).await.unwrap();
+    assert!(blob(&index, sha(1)).await.work.is_none());
+}
+
+async fn dequeue_serves_live_first(index: Index) {
+    let author = Keys::generate().public_key();
+    let now = 5_000_000u64;
+    for byte in 1..=4u8 {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    now - 100,
+                )],
+                ts(now - 100),
+                WorkOrigin::Backfill,
+            )
+            .await
+            .unwrap();
+    }
+    index
+        .record(
+            vec![served(sha(9), event(9), author, AuthorRole::Other, now)],
+            ts(now),
+            WorkOrigin::Live,
+        )
+        .await
+        .unwrap();
+    let taken = index
+        .dequeue_due(ts(now), 2, 1, 0, ts(now + 60))
+        .await
+        .unwrap();
+    assert_eq!(taken[0].sha256, sha(9));
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1].item.origin, WorkOrigin::Backfill);
+    // The remaining backfill items were deferred past now.
+    assert!(index
+        .dequeue_due(ts(now), 10, 10, 0, ts(now + 60))
+        .await
+        .unwrap()
+        .is_empty());
+    let later = index
+        .dequeue_due(ts(now + 60), 10, 10, 0, ts(now + 120))
+        .await
+        .unwrap();
+    assert_eq!(later.len(), 3);
+    check(&index, ts(now + 60)).await;
+}
