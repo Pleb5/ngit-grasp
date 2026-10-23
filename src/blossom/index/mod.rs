@@ -1307,6 +1307,120 @@ impl Index {
         .await
     }
 
+    /// Re-queue refused-for-allowance blobs whose pool has room again: the
+    /// pool dropped by at least the blob's estimate since the refusal, or the
+    /// blob now fits. Oldest refusal first, never more often than
+    /// `min_secs` per blob, at most `batch` in total.
+    pub async fn retry_refused(
+        &self,
+        now: Timestamp,
+        min_secs: u64,
+        batch: usize,
+    ) -> anyhow::Result<usize> {
+        self.write(move |tx| {
+            let mut queued = 0;
+            for pool in Pool::ALL {
+                let allowance = tx.policy.plans.default_plan().allowance(pool);
+                let usage = tx.view().pool_usage(pool)?;
+                let rows = tx.view().prefix(Table::Refused, &[pool.code()], batch)?;
+                for (key, value) in rows {
+                    if queued >= batch {
+                        return Ok(queued);
+                    }
+                    let Some((_, _, sha)) = codec::parse_refused_key(&key) else {
+                        continue;
+                    };
+                    let Some(mut entry) = decode_row::<RefusedEntry>(Table::Refused, &key, &value)
+                    else {
+                        continue;
+                    };
+                    if now.as_secs() < entry.examined_at.as_secs().saturating_add(min_secs) {
+                        continue;
+                    }
+                    let dropped =
+                        usage.bytes.saturating_add(entry.estimate) <= entry.usage_at_refusal;
+                    let fits = allowance.is_none_or(|allowance| {
+                        usage.bytes.saturating_add(entry.estimate) <= allowance
+                    });
+                    if !(dropped || fits) {
+                        continue;
+                    }
+                    let Some(mut blob) = tx.view().blob(sha)? else {
+                        continue;
+                    };
+                    if blob.work.is_some() {
+                        continue;
+                    }
+                    entry.examined_at = now;
+                    tx.put(Table::Refused, &key, &entry)?;
+                    tx.set_work(
+                        &mut blob,
+                        WorkKind::Retain,
+                        now,
+                        &WorkItem::new(WorkOrigin::Live),
+                    )?;
+                    tx.put_blob(&blob)?;
+                    queued += 1;
+                }
+            }
+            Ok(queued)
+        })
+        .await
+    }
+
+    /// One step of the verification walk over `blobs`: queue `Verify` for
+    /// owned blobs and re-arm parked blobs that still have reasons. Returns
+    /// how many were queued and whether the walk wrapped to the start.
+    pub async fn verify_walk(
+        &self,
+        now: Timestamp,
+        budget: usize,
+    ) -> anyhow::Result<(usize, bool)> {
+        self.write(move |tx| {
+            let mut cursor: WalkCursor = tx.view().meta(meta::VERIFY)?.unwrap_or_default();
+            let start = match &cursor.after {
+                Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                None => Vec::new(),
+            };
+            let blobs = tx.view().blobs_from(&start, budget.max(1))?;
+            let wrapped = blobs.len() < budget.max(1);
+            let mut queued = 0;
+            for blob in blobs {
+                cursor.after = Some(codec::blob_key(blob.sha256));
+                let parked = matches!(
+                    blob.outcome,
+                    Outcome::Refused {
+                        reason: RefusalReason::Parked,
+                        ..
+                    }
+                );
+                if parked {
+                    tx.set_outcome(blob.sha256, Outcome::Pending, None, now)?;
+                    queued += 1;
+                } else if blob.ownership.is_owned()
+                    && blob.work.is_none()
+                    && blob.stray_since.is_none()
+                {
+                    let mut blob = blob;
+                    tx.set_work(
+                        &mut blob,
+                        WorkKind::Verify,
+                        now,
+                        &WorkItem::new(WorkOrigin::Reconcile),
+                    )?;
+                    tx.put_blob(&blob)?;
+                    queued += 1;
+                }
+            }
+            if wrapped {
+                cursor.after = None;
+            }
+            tx.put_meta(meta::VERIFY, &cursor)?;
+            Ok((queued, wrapped))
+        })
+        .await
+    }
+
     pub async fn blob(&self, sha: Sha256) -> anyhow::Result<Option<BlobRecord>> {
         self.read(move |view| view.blob(sha)).await
     }
@@ -1462,6 +1576,12 @@ struct VanishCursor {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RebuildCursor {
     pub cleared: bool,
+    pub after: Option<Vec<u8>>,
+}
+
+/// A resumable walk over a table by key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WalkCursor {
     pub after: Option<Vec<u8>>,
 }
 
