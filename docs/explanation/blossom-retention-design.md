@@ -1,6 +1,8 @@
 # Blossom Blob Retention: Design
 
-Status: proposal, not implemented. This document is the hand-off brief for
+Status: work package 1, the retention module, is implemented in
+`src/blossom/` and not yet wired into the relay. This document is the
+hand-off brief for
 the agents and people who flesh out and build the feature. It fixes the
 model, the boundaries, and the decisions already taken. It leaves naming,
 exact schemas, and sequencing to the implementation work packages at the end.

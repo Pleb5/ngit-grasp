@@ -283,6 +283,7 @@ runtime settings, or quota features
 - Class table, plans, resolver, and the member and non-member pools
 - LMDB index tables, key encodings, state machine, and invariants
 - Retain, release, verify, reconciliation, backfill, metrics, and test plan
+- Where the implementation departed from the brief
 
 **Read when:** You are implementing or reviewing the retention module, or wiring it into the relay
 

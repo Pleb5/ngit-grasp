@@ -1,11 +1,12 @@
 # Blossom Blob Retention: Module Design (Work Package 1)
 
-Status: detailed design, not implemented. This document is the build brief for
-work package 1 of [Blossom Blob Retention: Design](blossom-retention-design.md).
-That document is the authority on the model and the decisions; this one fixes
-names, schemas, state machines, and sequencing so a build agent can implement
-the module without further questions. Where the two disagree, the parent
-design wins and this document is wrong.
+Status: implemented in `src/blossom/` and not yet wired into the relay (work
+packages 3 and 4). This document was the build brief for work package 1 of
+[Blossom Blob Retention: Design](blossom-retention-design.md). That document
+is the authority on the model and the decisions; this one fixes names,
+schemas, state machines, and sequencing. Where the two disagree, the parent
+design wins and this document is wrong. Section 16 lists where the build
+departed from the brief and why; the sections it names are already updated.
 
 Scope of work package 1: everything under `src/blossom/`, declared as
 `pub mod blossom;` in `src/lib.rs`, plus one additive variant in
@@ -118,8 +119,17 @@ pub trait BlossomServer: Send + Sync {
     async fn list(&self, page: ListPage) -> Result<ListResult, BlossomError>;
     /// Unauthenticated GET of the keeper server's own copy, for the claim fallback.
     async fn fetch(&self, sha: Sha256, max_bytes: u64) -> Result<VerifiedBody, BlossomError>;
+    /// Base URL of the keeper server, for its own blob URLs.
+    fn base_url(&self) -> &Url;
+    /// GET an event-sourced URL for the re-upload fallback, under the outbound policy.
+    async fn fetch_source(&self, sha: Sha256, url: &Url, max_bytes: u64) -> Result<VerifiedBody, BlossomError>;
+    /// HEAD an event-sourced URL for its `Content-Length`; cautious mode only.
+    async fn head_source(&self, url: &Url) -> Result<Option<u64>, BlossomError>;
 }
 ```
+
+Source fetches are trait methods rather than a free function in `http.rs` so
+the fake can model the internet that sources live on.
 
 ### 2.3 Capabilities and probe
 
@@ -644,8 +654,9 @@ space, 16 named databases, durable commits (default `heed` sync).
 
 All keys are fixed-width big-endian byte strings so range scans mean the same
 thing in LMDB and in the memory backend's `BTreeMap<Vec<u8>, Vec<u8>>`. Values
-are `serde_json` with a leading `"v": 1` field; versions are bumped on
-incompatible change and old versions decoded by `codec.rs` until removed.
+are `serde_json` objects `{"v": 1, "value": ...}`, so scalar meta values
+encode too; versions are bumped on incompatible change and old versions
+decoded by `codec.rs` until removed.
 
 | Table | Key | Value | Purpose |
 | --- | --- | --- | --- |
@@ -656,9 +667,9 @@ incompatible change and old versions decoded by `codec.rs` until removed.
 | `author_refs` | `pubkey ‖ event_id ‖ sha256` (96) | empty | Reverse index for vanish |
 | `deadlines` | `deadline_secs u64 ‖ sha256 ‖ event_id` (72) | empty | Derived view; one row per live reference with a finite deadline |
 | `work` | `due_secs u64 ‖ kind u8 ‖ sha256` (41) | `WorkItem { attempts, last_error, source_index, origin }` | Retain, release, verify queue; `origin` is `Live`, `Backfill`, or `Reconcile` |
-| `refused` | `pool u8 ‖ refused_secs u64 ‖ sha256` (41) | empty | Refused-for-allowance retry order |
+| `refused` | `pool u8 ‖ refused_secs u64 ‖ sha256` (41) | `RefusedEntry { usage_at_refusal, estimate, examined_at }` | Refused-for-allowance retry order and pacing |
 | `pools` | `pool u8` | `PoolUsage` | Cache of charged bytes and blob count |
-| `recon_seen` | `sha256` | `uploaded u64` | Scratch set of keeper-server-listed hashes during one reconciliation |
+| `recon_seen` | `sha256` | `{ uploaded, size }` | Scratch set of keeper-server-listed hashes during one reconciliation |
 
 ```rust
 pub enum Ownership { Unknown, NotOwned, Owned { since: Timestamp }, Releasing, Lost { at: Timestamp } }
@@ -752,13 +763,16 @@ operation, against both backends:
 2. `deadlines` contains a row for every reference with
    `state ∈ {Served, History}` and a finite deadline under the current plan,
    and no other rows.
-3. For every blob: `ownership == Owned ⇔ charged.is_some()`.
+3. For every blob that is not a stray: `ownership == Owned ⇔
+   charged.is_some()`. Strays are owned and uncharged.
 4. `pools[p].bytes == Σ charged bytes of blobs charged to p` and
    `pools[p].blobs == count`.
-5. For every blob with at least one reason and ownership `NotOwned | Unknown |
-   Lost` and outcome not `Refused`: a `Retain` work item exists.
-6. For every blob with no reasons and ownership `Owned`: a `Release` work item
-   exists.
+5. For every wanted blob (at least one reason and outcome not
+   `Refused(SizeCap)`) with ownership `NotOwned | Unknown | Lost | Releasing`
+   and outcome not `Refused`: a `Retain` work item exists.
+6. For every unwanted blob that is `Owned` and not a stray, or `Releasing`: a
+   `Release` work item exists. An owned blob over its class cap is unwanted
+   even while it has reasons, which is how the after-transfer release runs.
 7. `blobs.work` names the one `work` row for that blob, and no `work` row lacks
    its blob.
 8. `refused` rows name blobs whose outcome is `Refused(Allowance(_))`, and
@@ -837,7 +851,7 @@ impl BlossomRetention {
 
     pub async fn backfill_cursor(&self) -> anyhow::Result<Option<BackfillCursor>>;
     pub async fn backfill_begin(&self, now: Timestamp) -> anyhow::Result<()>;
-    pub async fn backfill_apply(&self, page: Vec<(Event, EventContext)>, next: Option<BackfillCursor>) -> anyhow::Result<usize>;
+    pub async fn backfill_apply(&self, page: Vec<BackfillItem>, next: Option<BackfillCursor>) -> anyhow::Result<usize>;
 
     pub fn extractor(&self) -> &Extractor;   // for tests and operator tooling
 }
@@ -944,7 +958,9 @@ Start (Release item for sha)
 ```
 
 The keeper never deletes other owners. `Unauthorized` on release is an
-operator-level fault: logged at error level once per hour, item parked.
+operator-level fault: logged at error level once per hour. A release is
+never dropped: permanent errors, and retryable errors past the last backoff
+step, re-queue it a day later.
 
 ### 8.3 Verify
 
@@ -1098,8 +1114,9 @@ integration drives:
    and advances `last` in the same transaction. Events already indexed are
    replays and no-ops.
 3. `next = None` clears the cursor. Restart resumes from `last`.
-4. Events in holding, purgatory, and history are fed the same way with their
-   state: the integration knows which store it is paging.
+4. Events in holding, purgatory, and history are fed the same way: each
+   `BackfillItem { event, ctx, state }` names the store it came from
+   (`Served`, `Provisional`, `Held { since }`, `History { superseded_at }`).
 
 Backfill admits blobs through the normal retain path, so pools bound it.
 
@@ -1376,6 +1393,55 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
 - hzrd149's last-access expiry means a stray the keeper never released can
   live indefinitely if anything fetches it. The stray grace and release in
   section 9.1 cover the keeper's side; nothing covers other owners, by design.
+
+## 16. As built
+
+Where the implementation departs from this brief. Each item is reflected in
+the section it names.
+
+- **Index layers (6).** `BlobIndex` is a storage trait: ten tables of byte
+  keys and values written in atomic transactions. `Index` is the retention
+  logic over any backend, so both backends share one implementation of
+  every transition through a single `settle` step per blob. LMDB runs each
+  batched operation in a nested transaction, so a failing operation aborts
+  alone instead of forcing a replay of its batch.
+- **Leased work.** Items handed out by `dequeue_due` or an immediate attempt
+  are moved to `now + 30 min` rather than removed, so a crash mid-attempt
+  re-runs them and a racing tick cannot take them twice. Due `Backfill` and
+  `Reconcile` items beyond their budgets are re-keyed a minute later, so a
+  backlog cannot bury live work.
+- **Trait (2.2).** `base_url`, `fetch_source`, and `head_source` are trait
+  methods.
+- **Value encoding, refused rows, `recon_seen` (6.2).** As in the table.
+- **Strays and wanted (6.7).** Strays are owned and uncharged; a blob refused
+  for its size cap is unwanted while owned.
+- **Release never parks (8.2).** As in the section.
+- **Lying hosts (8.7).** `SourceTooLarge` errors say whether the body
+  exceeded a `Content-Length` that fit the cap, which is the liar mark for
+  the re-upload path; for mirrors it is a cautious-mode `HEAD` that fit.
+- **Pressure signal (8.5).** The limiter halves keeper concurrency through
+  `Limiter::keeper_pressure`. Reading the purgatory throttle's cgroup
+  snapshot and calling it is left to work package 3, which owns wiring.
+- **Admission (5.3).** `admit` takes the pool so a refusal can name it.
+  Without a keeper size or declared size the estimate is the class cap, so
+  a nearly full pool refuses unknown-size blobs until a declared size or
+  `HEAD` shows they fit.
+- **Refused retries (5.3).** A refused blob is re-examined when its pool
+  dropped by its estimate since the refusal or it now fits the allowance.
+- **Reconciliation (9.1).** A blob retained after the listing was taken is
+  not counted lost, and a listed blob the index thought unowned is repaired
+  to owned and charged. HEAD-only mode (9.2) shares the verification walk's
+  cursor.
+- **Backfill (7, 9.3).** Items carry their store; the cursor landed with the
+  facade (commit 8), not with reconciliation.
+- **Metrics (10).** Request metrics come from a `Metered` wrapper the facade
+  puts around its server. Class, state, and pending gauges are published
+  when an in-memory census walk over `blobs` wraps.
+- **Fake (3).** `Fault::FailAfter` applies an operation and then fails, to
+  model uncertain outcomes.
+- **Request shape against nak (12.6).** Header decoding is asserted against
+  a loopback stub; against `nak serve --blossom` the test asserts that nak
+  accepts the keeper's upload and delete tokens.
 
 ## Related documentation
 
