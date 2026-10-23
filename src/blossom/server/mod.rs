@@ -129,17 +129,27 @@ impl VerifiedBody {
     }
 }
 
+/// Message of a `SourceTooLarge` error for a body that grew past the cap.
+pub const BODY_OVER_CAP: &str = "source body exceeds the cap";
+/// Message of a `SourceTooLarge` error for a body that grew past the cap
+/// after its `Content-Length` claimed to fit: the mark of a lying host.
+pub const BODY_OVER_CLAIMED_LENGTH: &str =
+    "source body exceeds the cap although its Content-Length fit";
+
 /// Stream a body into a temporary file while hashing it.
 ///
 /// Stops with `SourceTooLarge` the moment the running total exceeds
 /// `max_bytes`, with `Retryable(Timeout)` when fewer than
 /// `min_bytes_per_minute` arrive in any one-minute window (0 disables the
 /// check), and with `HashMismatch` when the digest differs from `expected`.
+/// `claimed_length` is the response's `Content-Length`, which decides the
+/// message of an oversize error.
 pub async fn copy_verified<S, E>(
     mut stream: S,
     expected: Sha256,
     max_bytes: u64,
     min_bytes_per_minute: u64,
+    claimed_length: Option<u64>,
     mime: Option<String>,
 ) -> Result<VerifiedBody, BlossomError>
 where
@@ -180,10 +190,7 @@ where
         })?;
         total = total.saturating_add(chunk.len() as u64);
         if total > max_bytes {
-            return Err(BlossomError::permanent(
-                Permanent::SourceTooLarge,
-                format!("source body exceeds the {max_bytes} byte cap"),
-            ));
+            return Err(over_cap(claimed_length, max_bytes));
         }
         bitcoin_hashes::HashEngine::input(&mut engine, &chunk);
         file.write_all(&chunk)
@@ -222,6 +229,19 @@ where
         size: total,
         mime,
     })
+}
+
+/// The error for a body that exceeded `max_bytes`.
+pub fn over_cap(claimed_length: Option<u64>, max_bytes: u64) -> BlossomError {
+    let message = if claimed_length.is_some_and(|length| length <= max_bytes) {
+        BODY_OVER_CLAIMED_LENGTH
+    } else {
+        BODY_OVER_CAP
+    };
+    BlossomError::permanent(
+        Permanent::SourceTooLarge,
+        format!("{message} of {max_bytes} bytes"),
+    )
 }
 
 /// What the keeper server is configured to support. Drives behaviour; the
@@ -369,6 +389,12 @@ impl BlossomError {
         self.kind == ErrorKind::Retryable(kind)
     }
 
+    /// A source that claimed to fit the cap and then served more.
+    pub fn exceeded_claimed_length(&self) -> bool {
+        self.is_permanent(Permanent::SourceTooLarge)
+            && self.message.starts_with(BODY_OVER_CLAIMED_LENGTH)
+    }
+
     /// Metric label: `retryable` or `permanent`.
     pub fn label(&self) -> &'static str {
         match self.kind {
@@ -445,18 +471,23 @@ mod tests {
     #[tokio::test]
     async fn copy_verified_hashes_and_bounds() {
         let sha = Sha256::digest(b"hello world");
-        let body = copy_verified(chunks(vec![b"hello ", b"world"]), sha, 11, 0, None)
+        let body = copy_verified(chunks(vec![b"hello ", b"world"]), sha, 11, 0, None, None)
             .await
             .unwrap();
         assert_eq!(body.size, 11);
         assert_eq!(body.read_all().unwrap(), b"hello world");
 
-        let error = copy_verified(chunks(vec![b"hello ", b"world"]), sha, 10, 0, None)
+        let error = copy_verified(chunks(vec![b"hello ", b"world"]), sha, 10, 0, None, None)
             .await
             .unwrap_err();
         assert!(error.is_permanent(Permanent::SourceTooLarge));
+        assert!(!error.exceeded_claimed_length());
+        let error = copy_verified(chunks(vec![b"hello ", b"world"]), sha, 10, 0, Some(5), None)
+            .await
+            .unwrap_err();
+        assert!(error.exceeded_claimed_length());
 
-        let error = copy_verified(chunks(vec![b"hello"]), sha, 100, 0, None)
+        let error = copy_verified(chunks(vec![b"hello"]), sha, 100, 0, None, None)
             .await
             .unwrap_err();
         assert!(error.is_permanent(Permanent::HashMismatch));
@@ -476,7 +507,7 @@ mod tests {
             ))
         }));
         let started = Instant::now();
-        let error = copy_verified(stream, sha, 100, 64 * 1024, None)
+        let error = copy_verified(stream, sha, 100, 64 * 1024, None, None)
             .await
             .unwrap_err();
         assert!(error.is_retryable_kind(Retryable::Timeout));

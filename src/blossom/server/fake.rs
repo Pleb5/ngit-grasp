@@ -51,6 +51,12 @@ pub enum Fault {
         op: Op,
         error: BlossomError,
     },
+    /// Applies the operation, then fails: the server stored or changed
+    /// state before the error. Honoured by claim, mirror, upload, release.
+    FailAfter {
+        op: Op,
+        error: BlossomError,
+    },
     /// Never completes. Pair with a timeout in the caller.
     Hang {
         op: Op,
@@ -60,8 +66,12 @@ pub enum Fault {
 impl Fault {
     fn op(&self) -> Op {
         match self {
-            Fault::Fail { op, .. } | Fault::Hang { op } => *op,
+            Fault::Fail { op, .. } | Fault::FailAfter { op, .. } | Fault::Hang { op } => *op,
         }
+    }
+
+    fn after(&self) -> bool {
+        matches!(self, Fault::FailAfter { .. })
     }
 }
 
@@ -313,13 +323,26 @@ impl FakeBlossomServer {
             let mut faults = self.faults.lock().unwrap();
             faults
                 .iter()
-                .position(|fault| fault.op() == op)
+                .position(|fault| fault.op() == op && !fault.after())
                 .and_then(|index| faults.remove(index))
         };
         match fault {
-            None => Ok(()),
+            None | Some(Fault::FailAfter { .. }) => Ok(()),
             Some(Fault::Fail { error, .. }) => Err(error),
             Some(Fault::Hang { .. }) => std::future::pending().await,
+        }
+    }
+
+    /// The error of a pending `FailAfter` fault for `op`, consumed.
+    fn fail_after(&self, op: Op) -> Result<(), BlossomError> {
+        let mut faults = self.faults.lock().unwrap();
+        let fault = faults
+            .iter()
+            .position(|fault| fault.op() == op && fault.after())
+            .and_then(|index| faults.remove(index));
+        match fault {
+            Some(Fault::FailAfter { error, .. }) => Err(error),
+            _ => Ok(()),
         }
     }
 
@@ -428,6 +451,7 @@ impl BlossomServer for FakeBlossomServer {
         blob.owners.insert(self.keeper.public_key());
         let blob = blob.clone();
         drop(state);
+        self.fail_after(Op::Claim)?;
         Ok(ClaimOutcome::Claimed(self.descriptor(sha, &blob)))
     }
 
@@ -458,7 +482,9 @@ impl BlossomServer for FakeBlossomServer {
             )
             .with_status(409));
         }
-        Ok(self.store_owned(sha, bytes, mime))
+        let descriptor = self.store_owned(sha, bytes, mime);
+        self.fail_after(Op::Mirror)?;
+        Ok(descriptor)
     }
 
     async fn upload(&self, body: VerifiedBody) -> Result<BlobDescriptor, BlossomError> {
@@ -471,16 +497,20 @@ impl BlossomServer for FakeBlossomServer {
                 BlossomError::permanent(Permanent::Conflict, "hash mismatch").with_status(409),
             );
         }
-        Ok(self.store_owned(body.sha256, Bytes::from(bytes), body.mime.clone()))
+        let descriptor = self.store_owned(body.sha256, Bytes::from(bytes), body.mime.clone());
+        self.fail_after(Op::Upload)?;
+        Ok(descriptor)
     }
 
     async fn release(&self, sha: Sha256) -> Result<ReleaseOutcome, BlossomError> {
         self.enter(Op::Release, Some(sha), None).await?;
-        if remove_owner(
+        let removed = remove_owner(
             &mut self.state.lock().unwrap(),
             sha,
             self.keeper.public_key(),
-        ) {
+        );
+        self.fail_after(Op::Release)?;
+        if removed {
             Ok(ReleaseOutcome::Released)
         } else {
             Ok(ReleaseOutcome::NotOwned)
@@ -557,6 +587,9 @@ impl BlossomServer for FakeBlossomServer {
                         "Content-Length exceeds the cap",
                     ));
                 }
+                if bytes.len() as u64 > max_bytes {
+                    return Err(super::over_cap(advertised, max_bytes));
+                }
                 VerifiedBody::from_bytes(&bytes, sha, max_bytes, None)
             }
             FakeSource::Drip {
@@ -581,6 +614,7 @@ impl BlossomServer for FakeBlossomServer {
                     sha,
                     max_bytes,
                     self.min_bytes_per_minute.load(Ordering::SeqCst),
+                    Some(bytes.len() as u64),
                     None,
                 )
                 .await

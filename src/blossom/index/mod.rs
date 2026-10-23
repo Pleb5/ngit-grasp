@@ -322,8 +322,11 @@ impl<'a> View<'a> {
 
     /// The class a reference would get with a known size.
     pub fn reclassify(&self, reference: &Reference, size: u64) -> String {
-        self.policy
-            .classes
+        Self::reclassify_with(&self.policy.classes, reference, size)
+    }
+
+    pub fn reclassify_with(classes: &ClassTable, reference: &Reference, size: u64) -> String {
+        classes
             .classify(&ClassInput {
                 event_kind: reference.event_kind,
                 author_role: reference.author_role,
@@ -1280,6 +1283,26 @@ impl Index {
             }
             tx.settle(sha, now, WorkOrigin::Live, false)?;
             Ok(tx.take_effects())
+        })
+        .await
+    }
+
+    /// Record a successful verification.
+    pub async fn mark_verified(
+        &self,
+        sha: Sha256,
+        size: Option<u64>,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        self.write(move |tx| {
+            let Some(mut blob) = tx.view().blob(sha)? else {
+                return Ok(());
+            };
+            blob.last_verified_at = Some(now);
+            if blob.size.is_none() {
+                blob.size = size;
+            }
+            tx.put_blob(&blob)
         })
         .await
     }
