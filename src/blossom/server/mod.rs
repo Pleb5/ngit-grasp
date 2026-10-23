@@ -8,6 +8,8 @@
 pub mod auth;
 pub mod descriptor;
 pub mod fake;
+pub mod http;
+pub mod probe;
 
 use std::fmt;
 use std::io::Write;

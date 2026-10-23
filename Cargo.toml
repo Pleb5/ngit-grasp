@@ -79,7 +79,7 @@ async-trait = "0.1"
 
 # Temporary directories (used for GRASP-06 empty-repo synthesis)
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 
 # Git (for future use)
 # git-http-backend = "0.3"
