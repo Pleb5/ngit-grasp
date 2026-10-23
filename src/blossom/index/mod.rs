@@ -13,6 +13,7 @@
 pub mod codec;
 #[cfg(test)]
 pub mod invariants;
+pub mod lmdb;
 pub mod memory;
 
 use std::any::Any;
