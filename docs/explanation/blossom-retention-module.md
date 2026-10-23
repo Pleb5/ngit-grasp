@@ -401,7 +401,19 @@ only at `tag[1]` and `tag[2]` to keep the cost linear in tag count.
 ### 4.3 Records
 
 ```rust
-pub enum AuthorRole { Maintainer, Member, Other }
+/// Resolved by the integration, never by this module.
+pub enum AuthorRole {
+    /// Confirmed maintainer of a repository the event relates to (maintainer
+    /// protocol roster). Repository-scoped. The only role the class function
+    /// reads, so only maintainers publish release artifacts.
+    Maintainer,
+    /// An author the service vouches for regardless of repository, such as a
+    /// future paid subscriber. Service-scoped. Empty set in the first version.
+    /// Read only by pool selection.
+    Member,
+    /// Everyone else, including invitees and former maintainers.
+    Other,
+}
 
 pub struct RepoCoordinate {
     pub kind: u16, pub owner: PublicKey, pub identifier: String,
@@ -502,21 +514,6 @@ id = "ci-artifact"
 rule_ids = ["ngit-ci"]
 
 [[class]]
-id = "image-non-member"            # role-gated rows come first: shorter terms for strangers
-roles = ["other"]
-mime = ["image/*"]
-max_size = 5242880                 # 5 MiB
-
-[[class]]
-id = "large-media-non-member"
-roles = ["other"]
-mime = ["video/*", "audio/*"]
-
-[[class]]
-id = "other-non-member"
-roles = ["other"]
-
-[[class]]
 id = "image"
 mime = ["image/*"]
 max_size = 10485760                # 10 MiB; larger images fall through
@@ -529,12 +526,14 @@ mime = ["video/*", "audio/*"]
 id = "other"                       # catch-all, required last
 ```
 
-The non-member rows exist because the design refuses over allowance and
-never evicts: the non-member pool bounds how many bytes a stranger can have
-retained, but the class duration bounds how long those bytes lock other
-non-members out. Short terms for the `Other` role keep that lockout short.
-Per-author allowances, which bound one stranger rather than all of them, are
-work package 7.
+The default table uses `roles` once, for release artifacts. Conversation
+attachments are kept for as long as the referencing event is served, whoever
+posted them: a drive-by screenshot of a bug is part of the repository's
+record. Role decides which pool pays (section 5.3), never how long a blob
+lives. With refuse-never-evict this means a full non-member pool stays full
+until events are deleted or the planned maintainer storage API disassociates
+blobs; the operator's lever until then is the pool size, and the member pool
+is unaffected. Per-author allowances are work package 7.
 
 `ClassRule` fields: `id`, `kinds: Vec<u16>`, `rule_ids: Vec<String>`,
 `roles: Vec<AuthorRole>`, `mime: Vec<String>` (glob on the first `/`),
@@ -569,12 +568,9 @@ Default plan, from the parent design's starting defaults:
 | `release-artifact` | indefinite | 2 GiB |
 | `ci-log` | 14 days | 64 MiB |
 | `ci-artifact` | 60 days | 1 GiB |
-| `image-non-member` | 90 days | 5 MiB |
-| `large-media-non-member` | 14 days | 64 MiB |
-| `other-non-member` | 30 days | 16 MiB |
-| `image` | 2 years | 10 MiB |
-| `large-media` | 90 days | 256 MiB |
-| `other` | 180 days | 64 MiB |
+| `image` | indefinite | 10 MiB |
+| `large-media` | indefinite | 256 MiB |
+| `other` | indefinite | 64 MiB |
 
 History retention default 24 hours. Pools default to 50 GiB member and
 10 GiB non-member; `0` in configuration means unlimited.
@@ -1273,8 +1269,10 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeBlossomServer`
 - `dripping_source_is_cut_off`: a fake source delivering under the minimum
   throughput is aborted within two minutes of simulated time and the host is
   parked after the second cut-off.
-- `non_member_role_gets_short_class`: the same image from an `Other` author
-  classifies as `image-non-member`, from a `Member` as `image`.
+- `role_affects_pool_not_class`: the same image from an `Other`, a `Member`,
+  and a `Maintainer` author classifies as `image` every time; the first is
+  charged to the non-member pool and the other two to the member pool. A
+  `Member` author's file metadata does not classify as `release-artifact`.
 - `limiter_defers_saturated_host_without_blocking_queue`.
 - `release_races_with_new_reason_drops_item`.
 

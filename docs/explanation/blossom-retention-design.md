@@ -234,9 +234,21 @@ reference. A blob is released only when its last reason ends, just as the
 keeper server removes bytes only when its last owner leaves.
 
 A served reference maps to a retention class from a function of repository
-coordinate, event kind, mime, size, and author role (maintainer, member,
-other). Its reason ends when its plan's duration for that class, measured
-from acceptance, passes. Provisional and history references end when their
+coordinate, event kind, mime, size, and author role. The role has three
+values, resolved by the relay and passed to the retention code as an input:
+
+- **Maintainer:** a confirmed maintainer of a repository the event relates
+  to, under the maintainer protocol. Repository-scoped. The only role the
+  class function distinguishes, so that only maintainers publish release
+  artifacts.
+- **Member:** an author the service vouches for regardless of repository.
+  Service-scoped. The set is empty in the first version; the planned paid
+  subscription to the GRASP service is what populates it. Affects only which
+  pool a blob is charged to.
+- **Other:** everyone else, including invitees and former maintainers.
+
+Its reason ends when its plan's duration for that class, measured from
+acceptance, passes. Provisional and history references end when their
 store says so, and held references are never reasons, as listed under
 lifecycle hooks. The class is remembered across state changes, so a
 restored reference resumes its class from the original acceptance time
@@ -249,11 +261,18 @@ Classes are configuration. Starting defaults for the implementers to refine:
 | Release artifact | NIP-82 release and file metadata from a maintainer | Years, or indefinite |
 | CI log | ngit-ci job and workflow logs | 10 to 30 days |
 | CI artifact | ngit-ci artifacts | 30 to 90 days |
-| Image on issue, PR, or comment | `image/*` under a size cap | Long |
-| Video or large file on issue, PR, or comment | `video/*` or over the image cap | Shorter, and size-capped |
-| Anything else referenced | fallthrough | Medium |
+| Image on issue, PR, or comment | `image/*` under a size cap | As long as the referencing event is served |
+| Video or large file on issue, PR, or comment | `video/*` or over the image cap | As long as the referencing event is served, size-capped |
+| Anything else referenced | fallthrough | As long as the referencing event is served |
 
-Every class has a per-blob size cap.
+Every class has a per-blob size cap. Attachments to a repository's
+conversation are kept for as long as the repository is: a drive-by
+screenshot or screencast of a bug is part of the record. Only CI output has
+its own lifecycle. Retention is never shortened by who the author is; the
+author's role decides which pool pays, not how long the blob lives. A later
+API will let maintainers see their repositories' usage and disassociate
+blobs or categories of blobs; until then the pools and size caps are the
+bound.
 
 ### Plans and allowances
 
@@ -330,7 +349,8 @@ allowance refuses and never evicts, a single repository allowance would let
 anyone with an accepted comment fill it with large attachments and lock the
 maintainers out of retaining their next release. The plan therefore splits
 a repository's allowance by author role. References authored by maintainers
-and members draw on the main pool; references from everyone else draw on a
+and members, meaning authors the service vouches for such as future paid
+subscribers, draw on the main pool; references from everyone else draw on a
 separate, smaller non-member pool, which they can exhaust without touching
 the main one. A plan can also give non-members a rate allowance, bytes per
 author per period, so one author cannot drain the non-member pool at once.
