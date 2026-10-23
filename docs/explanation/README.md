@@ -259,17 +259,17 @@ runtime settings, or quota features
 ---
 
 ### [Blossom Blob Retention: Design](blossom-retention-design.md)
-**Proposal: keep the Blossom blobs that served events reference, on any standard Blossom engine**
+**Proposal: keep the Blossom blobs that served events reference, on any standard Blossom server**
 
 **Topics:**
 - Keeper-pubkey ownership as the only retention primitive
 - Lifecycle hooks from accepted events, purgatory, deletion, and cleanup
 - Retention classes, size caps, and byte budgets
-- Engine compatibility (hzrd149, ditto-blossom, route96, paid providers)
+- Server compatibility (hzrd149, ditto-blossom, route96, paid providers)
 - Reuse by ngit-ci coordinators and providers
 - Work packages for implementation
 
-**Read when:** You are building or reviewing blob retention, or choosing a Blossom engine for a relay
+**Read when:** You are building or reviewing blob retention, or choosing a Blossom server for a relay
 
 ---
 
@@ -277,8 +277,8 @@ runtime settings, or quota features
 **Detailed design for the `src/blossom/` retention module (work package 1)**
 
 **Topics:**
-- `BlobEngine` trait, error taxonomy, BUD-11 tokens, and per-engine fallbacks
-- Fake engine ownership rules for lifecycle tests
+- `BlossomServer` trait, error taxonomy, BUD-11 tokens, and per-server fallbacks
+- Fake Blossom server ownership rules for lifecycle tests
 - Reference extraction rule table and the `Reference` record
 - Class table, plans, resolver, and the member and non-member pools
 - LMDB index tables, key encodings, state machine, and invariants

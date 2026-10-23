@@ -28,7 +28,7 @@ as an optional ngit-grasp extra.
   a per-class policy says, and release it afterwards.
 - Back up referenced blobs that currently live only on other servers.
 - Require no custom Blossom implementation. Use standard BUDs only, so an
-  operator can self-host any engine or pay an external provider.
+  operator can self-host any Blossom server or pay an external provider.
 - Keep the lifecycle authority in ngit-grasp, which already knows when an
   event starts and stops being served.
 - Give ngit-ci coordinators and compute providers an optional fast place to
@@ -38,16 +38,16 @@ as an optional ngit-grasp extra.
 ## Non-goals for the first version
 
 - Media optimisation, payments, or content moderation. These belong to the
-  engine and its operator.
+  keeper server and its operator.
 - Paid tiers. The first version has one plan; the plan resolver and
   accounting scopes described under policy are where tiers attach later.
 - Per-repository and per-author allowances. The design is described under
   plans and allowances; the first version records the data they need and
   enforces only the relay total.
 - Private instances (GRASP-08). Blossom `GET` is unauthenticated on every
-  engine, so a private relay's attachments would leak. Public instances only.
+  Blossom server, so a private relay's attachments would leak. Public instances only.
 - Proxying user uploads through ngit-grasp. See the speculative section.
-- Multiple keeper engines for redundancy. Design for one, keep the fan-out
+- Multiple keeper servers for redundancy. Design for one, keep the fan-out
   trivial.
 
 ## The model
@@ -55,15 +55,15 @@ as an optional ngit-grasp extra.
 ### One keeper pubkey, standard ownership semantics
 
 Blossom tracks owners per blob. A blob uploaded by two pubkeys has two
-owners. A BUD-12 `DELETE` removes only the caller's ownership. Engines remove
+owners. A BUD-12 `DELETE` removes only the caller's ownership. Servers remove
 the bytes when the last owner leaves. This design uses nothing else.
 
 ngit-grasp holds a **keeper key**. Every blob the relay wants kept is owned by
 the keeper. Retention is expressed by adding keeper ownership. Release is
 expressed by removing it with an ordinary `DELETE`. No admin API, no force
-delete, no plugin inside the engine.
+delete, no plugin inside the keeper server.
 
-The engine is configured with one rule, where the engine supports it:
+The keeper server is configured with one rule, where the server supports it:
 *blobs owned by the keeper are kept indefinitely; blobs with no keeper owner
 are removed a fixed period after upload.* That period is the grace window
 in which a user may upload first and publish the referencing event later.
@@ -72,19 +72,19 @@ in which a user may upload first and publish the referencing event later.
 
 | Situation | Owners | Outcome |
 | --- | --- | --- |
-| User uploads, nothing references it yet | user | Engine removes it after the grace period. ngit-grasp never needs to know. |
-| Accepted event references a blob the engine already has | user, keeper | Kept. ngit-grasp adds ownership without transferring bytes. |
-| Accepted event references a blob on another server | keeper | ngit-grasp asks the engine to mirror it. Kept. |
+| User uploads, nothing references it yet | user | The keeper server removes it after the grace period. ngit-grasp never needs to know. |
+| Accepted event references a blob the keeper server already has | user, keeper | Kept. ngit-grasp adds ownership without transferring bytes. |
+| Accepted event references a blob on another server | keeper | ngit-grasp asks the keeper server to mirror it. Kept. |
 | User deletes their own upload while it is still referenced | keeper | Kept until the event goes. |
 | Event deleted, vanished, or blacklisted, and no other reason keeps the blob | user or nobody | Released, like any blob whose last reason ends. The index keeps the reference while the event is in holding. |
-| Event restored from holding | user, keeper | Retained again by the normal retain path: claimed in place if the engine still has it, otherwise mirrored from the recorded sources. Lost if no source still has it. |
-| Last reason ends: the class expires, a superseded version leaves rollback history, purgatory expires, or the event moves to holding | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the engine's next sweep because the blob is unkept and past grace. |
-| Abuse or illegal content | any | Not ngit-grasp's job. The engine operator bans it with the engine's own tooling. |
-| Two keepers on one engine, such as two relays sharing it | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
+| Event restored from holding | user, keeper | Retained again by the normal retain path: claimed in place if the keeper server still has it, otherwise mirrored from the recorded sources. Lost if no source still has it. |
+| Last reason ends: the class expires, a superseded version leaves rollback history, purgatory expires, or the event moves to holding | user or nobody | ngit-grasp deletes its ownership. Bytes go now if it was the last owner, or on the keeper server's next sweep because the blob is unkept and past grace. |
+| Abuse or illegal content | any | Not ngit-grasp's job. The keeper server operator bans it with the server's own tooling. |
+| Two keepers on one Blossom server, such as two relays sharing it | both | Each manages its own ownership. The blob stays while any keeper owns it. No coordination needed. |
 
-### Engine operations used
+### Server operations used
 
-All standard. The implementation sits behind a small `BlobEngine` trait
+All standard. The implementation sits behind a small `BlossomServer` trait
 covering exactly these operations, so nothing above it depends on a
 particular Blossom client.
 
@@ -104,34 +104,34 @@ requested hash, and capping buffered descriptors. It leaves out ngit's
 CLI-specific snapshot, progress, and multi-server batching code.
 
 The retention code lives in a module inside ngit-grasp, not a separate
-crate. With ngit-ci needing only an engine, there is no second consumer, and
+crate. With ngit-ci needing only a Blossom server, there is no second consumer, and
 a workspace crate that ngit-grasp depends on would itself have to be
-published to crates.io. The module keeps its seams (`BlobEngine`, the plan
+published to crates.io. The module keeps its seams (`BlossomServer`, the plan
 resolver, the charging rule, and the index trait) free of relay types where
 practical, so it can be extracted into a crate if another consumer
 appears.
 
 Once a `nostr-blossom` release contains these fixes, it can become an
-alternative `BlobEngine` implementation behind a feature flag. It can also
+alternative `BlossomServer` implementation behind a feature flag. It can also
 replace the owned client if it covers the same behaviour. Callers do not
 change either way.
 
 | Operation | BUD | Purpose |
 | --- | --- | --- |
-| `HEAD /<sha256>` | 01 | Is the blob already on the keeper engine? |
-| `PUT /upload` with `X-SHA-256` and keeper auth, no body | 02, 06 | Add keeper ownership to a blob the engine already has. ditto-blossom short-circuits this path without reading a body. hzrd149 requires the body; see fallbacks. |
-| `PUT /mirror` with keeper auth | 04 | Fetch a blob from a source URL. The engine streams, hashes, and applies its own SSRF guard. |
+| `HEAD /<sha256>` | 01 | Is the blob already on the keeper server? |
+| `PUT /upload` with `X-SHA-256` and keeper auth, no body | 02, 06 | Add keeper ownership to a blob the keeper server already has. ditto-blossom short-circuits this path without reading a body. hzrd149 requires the body; see fallbacks. |
+| `PUT /mirror` with keeper auth | 04 | Fetch a blob from a source URL. The keeper server streams, hashes, and applies its own SSRF guard. |
 | `DELETE /<sha256>` with keeper auth | 12 | Drop keeper ownership. |
-| `GET /list/<keeper>` with keeper auth | 12 | The engine's view of what the keeper owns, for reconciliation. |
+| `GET /list/<keeper>` with keeper auth | 12 | The keeper server's view of what the keeper owns, for reconciliation. |
 | `PUT /upload` with body | 02 | Fallback when neither the hash short-circuit nor mirror is available: fetch from a source, verify the hash, re-upload. Bounded by the class size cap. |
 
-### Engine compatibility
+### Server compatibility
 
-| Engine | Keeper rule today | Notes |
+| Server | Keeper rule today | Notes |
 | --- | --- | --- |
 | hzrd149/blossom-server (Deno) | Yes, unmodified. Rules are pubkey-scoped and first-match on owners. Rule one: `type "*"`, keeper pubkey, very long expiration. Rule two: `type "*"`, grace period. | Expiry is last-access based, so a hot unreferenced blob can linger. Acceptable. Nix flake and NixOS module exist. S3 backend. |
 | soapbox.pub/ditto-blossom (Rust, LMDB, sendfile) | Not yet. It never deletes on its own, so keeper lifecycle works but unkept uploads persist until the operator runs `remove`. | Proposed upstream, as issue `cca63c83` on the ditto-blossom repository: a keeper pubkey list with an upload-relative expiry for unkept blobs, and a keeper exemption from the upload rate limit, which is currently per client address. Both are small and generic. AGPL, which is fine across HTTP; never link or vendor it. Linux, ext4 or xfs, no S3. |
-| v0l/route96 (Rust, MySQL) | Global age and inactivity limits only, not per pubkey. Keeper lifecycle works; the global limits must be set long enough not to pre-empt the keeper. | Has Lightning payments and quotas, so it is the natural engine if a paid tier is ever hosted locally. |
+| v0l/route96 (Rust, MySQL) | Global age and inactivity limits only, not per pubkey. Keeper lifecycle works; the global limits must be set long enough not to pre-empt the keeper. | Has Lightning payments and quotas, so it is the natural keeper server if a paid tier is ever hosted locally. |
 | External paid provider | Operator's account pubkey is the keeper. No keeper rule, but none is needed: users upload to their own servers, and the keeper only ever owns what it chose to retain. | Features that may be missing: list (reconciliation degrades to index-only), mirror (use the re-upload fallback), rate-limit exemption, large size caps. The benefit is that storage and serving of large blobs are outsourced entirely. |
 
 ### Advertisement
@@ -202,15 +202,15 @@ The hooks:
   blob with no other reason is released at once.
 - Restoration from holding, by re-publication, rollback, or blacklist or
   whitelist restore: served again, through the normal retain operation. If
-  the uploader still owns the blob on the engine it is claimed without
+  the uploader still owns the blob on the keeper server it is claimed without
   transfer; otherwise it is mirrored from the recorded sources. If no source
   still has it, the restored event's blob is lost. For a blob uploaded
-  straight to the relay's engine this is the normal case: once the keeper
+  straight to the relay's Blossom server this is the normal case: once the keeper
   releases it, the uploader's copy is already past the upload-relative
   grace and goes on the next sweep, and the recorded source is that same
-  engine. Restoration fidelity is therefore real only for blobs that also
+  keeper server. Restoration fidelity is therefore real only for blobs that also
   live on other servers. Exact restoration would need the relay to keep a
-  private copy outside the public engine, which this design does not do.
+  private copy outside the public keeper server, which this design does not do.
 - Holding cleanup and manual ejection: delete the held reference. The index
   follows the holding store's clock rather than keeping a second one, so the
   two cannot drift.
@@ -228,10 +228,10 @@ The hooks:
 
 ### Policy
 
-Retention mirrors Blossom ownership one level down. The engine records one
+Retention mirrors Blossom ownership one level down. The keeper server records one
 owner per keeper; the index records every reason this keeper has, one per live
 reference. A blob is released only when its last reason ends, just as the
-engine removes bytes only when its last owner leaves.
+keeper server removes bytes only when its last owner leaves.
 
 A served reference maps to a retention class from a function of repository
 coordinate, event kind, mime, size, and author role (maintainer, member,
@@ -366,33 +366,33 @@ author scopes are recorded but not read.
 ### Retain operation
 
 1. Apply the outbound target policy to every source URL before anything
-   touches the network. The engine's own SSRF guard is defence in depth, not
+   touches the network. The keeper server's own SSRF guard is defence in depth, not
    the control.
-2. `HEAD` the keeper engine. If present, add ownership with the body-less
+2. `HEAD` the keeper server. If present, add ownership with the body-less
    hash-header upload. Verify with `HEAD`.
 3. If absent, `PUT /mirror` from the first source URL that passes policy.
    On failure, try the next source, then servers from the author's BUD-03
    list.
-4. If mirror is unavailable or the engine lacks the hash short-circuit, use
+4. If mirror is unavailable or the keeper server lacks the hash short-circuit, use
    the re-upload fallback, bounded by the class size cap.
 5. Schedule: first attempt promptly after acceptance, retry with the existing
    backoff pattern, and re-verify ownership daily for a bounded sample. The
    old GRASP draft said within one hour and then every twenty-four hours.
-6. Rate limit outbound work per source host and per engine, in the same
+6. Rate limit outbound work per source host and per keeper server, in the same
    spirit as the Git fetch admission limits.
 
 ### Release operation
 
 When a blob's last reason ends, `DELETE /<sha256>` with a keeper token
 carrying the `x` tag. Mark it released in the index. Do not try to remove
-other owners' ownership; the engine's unkept-expiry rule handles that where
+other owners' ownership; the keeper server's unkept-expiry rule handles that where
 it exists.
 
 ### Index
 
 ngit-grasp needs a persistent index: blob to references, each with its state,
 class, acceptance time, size, accounting scopes, and whether it is retained or
-refused; blob to engine ownership state; the derived deadline view; usage per
+refused; blob to keeper server ownership state; the derived deadline view; usage per
 accounting scope; and a sweep cursor. The references are the source of
 truth; per-scope usage is a cache under the current charging rule, updated
 in the same transaction as the reference that changes it, and rebuildable
@@ -407,10 +407,10 @@ Checkpoint with the existing periodic checkpoint.
 ### Reconciliation
 
 The relay is the only thing that deletes keeper ownership, so the main risk
-is drift after crashes or engine-side changes. Periodically fetch
-`GET /list/<keeper>` and diff against the index: re-add ownership the engine
+is drift after crashes or server-side changes. Periodically fetch
+`GET /list/<keeper>` and diff against the index: re-add ownership the keeper server
 lost, and release ownership the index has no record of after a grace period.
-When the engine does not offer list, reconcile from the index alone by
+When the keeper server does not offer list, reconcile from the index alone by
 `HEAD`. On startup, and when the feature is first enabled on an existing
 relay, run a resumable backfill over the stored events.
 
@@ -418,7 +418,7 @@ relay, run a resumable backfill over the stored events.
 
 New options must land in all four places: `src/config.rs`,
 `docs/reference/configuration.md`, `nix/module.nix`, and `.env.example`. The
-set is roughly: enable flag, keeper engine URL, an optional dedicated keeper
+set is roughly: enable flag, keeper server URL, an optional dedicated keeper
 nsec loaded the same way as the relay owner key, class definitions, the
 default plan's class durations and size caps, the total allowance as a
 member pool and a non-member pool, history retention, fetch concurrency,
@@ -432,7 +432,7 @@ separate key limits the blast radius.
 
 Retained blobs and bytes by class, pending and failed retains, releases,
 reconciliation drift found and repaired, references refused for allowance by
-scope type once per-scope allowances exist, and engine request outcomes,
+scope type once per-scope allowances exist, and keeper server request outcomes,
 through the existing metrics module. Usage per repository or author is not
 a metric label, to keep cardinality bounded; expose it through an operator
 command instead.
@@ -442,10 +442,10 @@ command instead.
 ngit-grasp must act for anything to be retained. If it is down or the feature
 is misconfigured, nothing new is kept and unkept uploads can expire before the
 relay claims them. The failure direction for already-retained blobs is safe:
-nothing is released while the relay is down. Mitigations: set the engine's
+nothing is released while the relay is down. Mitigations: set the keeper server's
 grace period well above expected downtime, run the startup backfill, and let
 retain attempts re-fetch from original sources when the local copy is gone.
-The benefit purchased with this weakness is that no engine needs to be forked
+The benefit purchased with this weakness is that no Blossom server needs to be forked
 or taught anything about repositories.
 
 ## Security considerations
@@ -463,9 +463,9 @@ or taught anything about repositories.
   The same holds for blobs released when their event moved to holding and
   was later restored.
 - The keeper never removes another pubkey's ownership, so a hostile relay
-  cannot delete a user's blob from a shared engine.
+  cannot delete a user's blob from a shared Blossom server.
 - Public `GET` means private repositories must not enable this feature until
-  the engine side supports authenticated reads.
+  the server side supports authenticated reads.
 - When an event moves to holding, through deletion, vanish, or operator
   blacklist, the keeper releases its blobs, so the relay does not keep
   serving bytes for words it has stopped serving. Copies owned by other
@@ -494,22 +494,22 @@ the repository's grasp relays, so this is usually satisfied, but it is an
 assumption, not a guarantee.
 
 CI operators who want faster, unthrottled uploads opt into a fast store.
-The relay's own engine already fits: its unkept-expiry rule is the grace
+The relay's own keeper server already fits: its unkept-expiry rule is the grace
 window, and set to 24 hours it is a short-lived fast store. CI uploads are
 ordinary unkept blobs. When the relay accepts a result event, the keeper
-claims the referenced blobs on the same engine, without transferring bytes
-where the engine short-circuits hash-only uploads. Blobs no accepted event
+claims the referenced blobs on the same keeper server, without transferring bytes
+where the keeper server short-circuits hash-only uploads. Blobs no accepted event
 references expire after 24 hours. CI provider pubkeys should be exempt from
-the engine's upload rate limit. No engine offers that per pubkey today:
+the keeper server's upload rate limit. No Blossom server offers that per pubkey today:
 ditto-blossom limits uploads per client address, and a per-pubkey
 exemption is part of the upstream proposal, not an existing setting.
 
 Uploads can stay open to anyone at first. The exposure is unkept storage
-filled within one grace window, bounded by the engine's size limits. If that
-is abused, the engine is given an upload allowlist of provider pubkeys.
+filled within one grace window, bounded by the keeper server's size limits. If that
+is abused, the keeper server is given an upload allowlist of provider pubkeys.
 Claimed blobs stay bounded by the relay's allowances either way.
 
-When runners are far from the relay, a separate engine beside them with the
+When runners are far from the relay, a separate Blossom server beside them with the
 same 24-hour expiry and no keeper serves the same purpose. The relay's keeper
 mirrors referenced blobs from it like any other source. Either fast-store
 pattern assumes the result event reaches the relay well inside the grace
@@ -530,14 +530,14 @@ collapse onto the same ownership and anyone could mirror then delete another
 user's blob; the relay would have to keep its own per-user ownership map and
 enforce it; abuse of the provider account becomes the operator's bill; and
 the thirty-minute-style grace window would be enforced by the relay, not the
-engine. The keeper-only retention above does not depend on any of this.
+Blossom server. The keeper-only retention above does not depend on any of this.
 
 ## Work packages
 
 Each is independently reviewable and should land with its tests and
 documentation.
 
-1. **Retention module.** `BlobEngine` trait and an owned engine client
+1. **Retention module.** `BlossomServer` trait and an owned keeper server client
    implementing the operations table above and the fallbacks, with the
    hardened request handling lifted from ngit; policy trait with the
    config-driven class implementation; plan resolver trait with a
@@ -545,22 +545,22 @@ documentation.
    and memory implementations, tracking per-reference reasons and state
    transitions with release on the last reason, and recording accounting
    scopes; the relay total allowance split into member and non-member pools
-   by author role; bounded sweep. Ownership semantics need a fake engine
-   inside the module: an in-memory `BlobEngine` that tracks owners per
+   by author role; bounded sweep. Ownership semantics need a fake Blossom server
+   inside the module: an in-memory `BlossomServer` that tracks owners per
    blob, drops bytes with the last owner, and can be configured to lack
    the hash short-circuit, mirror, or list, so the lifecycle table and the
    fallbacks are unit-tested without a server. `nak serve --blossom`, which
    ngit-ci uses for its fixtures, is an in-memory map whose delete removes
    the blob outright and which has no list or mirror; use it only for
-   request-shape and auth-header tests. Real engines are work package 2.
-2. **Engine fixtures and compatibility tests.** hzrd149 from its flake with
+   request-shape and auth-header tests. Real Blossom servers are work package 2.
+2. **Server fixtures and compatibility tests.** hzrd149 from its flake with
    the two-rule config; ditto-blossom built from source; a provider stub that
    omits list and mirror. Assert the lifecycle table row by row.
 3. **ngit-grasp integration.** Hooks listed above, keeper key loading,
    retain and release scheduling, reconciliation, metrics, NIP-11 field, kind
    10063 publication. Integration tests with the `TestRelay` fixture.
 4. **Configuration and documentation.** All four configuration sources, a
-   how-to for self-hosting each engine and for using a paid provider,
+   how-to for self-hosting each Blossom server and for using a paid provider,
    architecture document updates, and an entry in the explanation index.
 5. **Upstream proposals.** The ditto-blossom keeper expiry and rate-limit
    exemption are filed as issue `cca63c83` on its repository
@@ -568,7 +568,7 @@ documentation.
    maintainers are open to one. Still to do: a revived GRASP Blossom
    document stating the advertisement and retention expectations.
 6. **ngit-ci adoption.** Default ngit-ci uploads to a generic public Blossom
-   server, add an opt-in for uploading to a relay's engine as a fast store,
+   server, add an opt-in for uploading to a relay's Blossom server as a fast store,
    and document the separate fast-store pattern for distant runners. The
    rate-limit exemption follows the upstream proposal.
 7. **Allowances, deferred.** Land when the first per-repository or

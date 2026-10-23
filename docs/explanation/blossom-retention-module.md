@@ -11,7 +11,7 @@ Scope of work package 1: everything under `src/blossom/`, declared as
 `pub mod blossom;` in `src/lib.rs`, plus one additive variant in
 `src/outbound.rs`. The write policy, server wiring, `config.rs`,
 `nix/module.nix`, `.env.example`, and `docs/reference/configuration.md` are
-work packages 3 and 4. Real engine fixtures are work package 2.
+work packages 3 and 4. Real Blossom server fixtures are work package 2.
 
 Conventions observed throughout: nostr-sdk 0.45 field access (`event.id`,
 `event.tags`), `nix develop` for every build and test command, no fixed sleeps
@@ -32,20 +32,20 @@ src/blossom/
 │   ├── mod.rs        ClassTable, ClassInput, class function
 │   ├── plan.rs       Plan, PlanBook, PlanResolver, SinglePlanResolver
 │   └── pools.rs      Pool selection, allowance check, charge migration
-├── engine/
-│   ├── mod.rs        BlobEngine trait, EngineCapabilities, EngineError, outcomes
+├── server/
+│   ├── mod.rs        BlossomServer trait, ServerCapabilities, BlossomError, outcomes
 │   ├── auth.rs       BUD-11 token construction and header encoding
 │   ├── descriptor.rs BlobDescriptor parsing and validation
-│   ├── http.rs       OwnedEngine: reqwest client implementing BlobEngine
+│   ├── http.rs       HttpBlossomServer: reqwest client implementing BlossomServer
 │   ├── probe.rs      Startup capability probe
-│   └── fake.rs       FakeEngine: in-memory BlobEngine for tests
+│   └── fake.rs       FakeBlossomServer: in-memory BlossomServer for tests
 ├── index/
 │   ├── mod.rs        BlobIndex trait, IndexOp, IndexEffect, cursors
 │   ├── codec.rs      Key and value encodings shared by both backends
 │   ├── memory.rs     MemoryIndex
 │   ├── lmdb.rs       LmdbIndex (heed) and its writer thread
 │   └── invariants.rs Invariant checker (cfg(test)), shared by both backends
-├── limiter.rs        Per-host and per-engine admission, retry backoff schedule
+├── limiter.rs        Per-host and per keeper server admission, retry backoff schedule
 ├── retain.rs         Retain, release, and verify state machines
 ├── sweep.rs          tick(): deadline, work queue, refused retry, verify sample
 ├── reconcile.rs      List-diff, HEAD-only mode, backfill cursor
@@ -57,20 +57,20 @@ src/blossom/
 | `types` | Plain data shared by every seam. Uses `nostr` types only. | `nostr` |
 | `extract` | Turning one event into references. Pure, no I/O. | `types` |
 | `policy` | Class function, plan terms, pools. Pure. | `types` |
-| `engine` | Everything that talks HTTP to a Blossom server, and the fake. | `types`, `outbound`, `reqwest` |
+| `server` | Everything that talks HTTP to a Blossom server, and the fake. | `types`, `outbound`, `reqwest` |
 | `index` | Durable state and its invariants. No network. | `types`, `heed` |
 | `limiter` | Admission and backoff arithmetic. Pure except clocks. | none |
-| `retain` | One blob's retain, release, and verify attempts. | `engine`, `index`, `limiter`, `policy` |
+| `retain` | One blob's retain, release, and verify attempts. | `server`, `index`, `limiter`, `policy` |
 | `sweep` | Bounded periodic work and cursors. | `retain`, `index` |
-| `reconcile` | Engine-versus-index drift and backfill cursor. | `engine`, `index`, `retain` |
+| `reconcile` | Keeper-server-versus-index drift and backfill cursor. | `server`, `index`, `retain` |
 | `metrics` | Registration and recording helpers. | `prometheus` |
-| `mod` | Facade the integration calls; owns the engine, index, policy, and limiter handles. | all |
+| `mod` | Facade the integration calls; owns the keeper server, index, policy, and limiter handles. | all |
 
 Relay types (`RelayServer`, write policy, holding, purgatory) never appear in
 this module. The facade's inputs are `nostr::Event`, `EventId`, `PublicKey`,
 `Timestamp`, `Url`, and the module's own types.
 
-## 2. The `BlobEngine` trait
+## 2. The `BlossomServer` trait
 
 ### 2.1 Types
 
@@ -99,25 +99,25 @@ pub struct VerifiedBody { file: tempfile::NamedTempFile, pub sha256: Sha256, pub
 
 ```rust
 #[async_trait]
-pub trait BlobEngine: Send + Sync {
+pub trait BlossomServer: Send + Sync {
     fn keeper(&self) -> PublicKey;
-    fn configured(&self) -> EngineCapabilities;
+    fn configured(&self) -> ServerCapabilities;
     /// Startup check. Never silently overrides configuration.
-    async fn probe(&self) -> Result<ProbeReport, EngineError>;
+    async fn probe(&self) -> Result<ProbeReport, BlossomError>;
     /// BUD-01. Unauthenticated. `Ok(None)` on 404.
-    async fn head(&self, sha: Sha256) -> Result<Option<BlobHead>, EngineError>;
+    async fn head(&self, sha: Sha256) -> Result<Option<BlobHead>, BlossomError>;
     /// BUD-02/06: `PUT /upload`, `X-SHA-256`, `Content-Length: 0`, keeper token.
-    async fn claim(&self, sha: Sha256) -> Result<ClaimOutcome, EngineError>;
+    async fn claim(&self, sha: Sha256) -> Result<ClaimOutcome, BlossomError>;
     /// BUD-04: `PUT /mirror` with `{"url": source}`, keeper token naming `sha`.
-    async fn mirror(&self, sha: Sha256, source: &Url) -> Result<BlobDescriptor, EngineError>;
+    async fn mirror(&self, sha: Sha256, source: &Url) -> Result<BlobDescriptor, BlossomError>;
     /// BUD-02: `PUT /upload` with body. Used only by the re-upload fallback.
-    async fn upload(&self, body: VerifiedBody) -> Result<BlobDescriptor, EngineError>;
+    async fn upload(&self, body: VerifiedBody) -> Result<BlobDescriptor, BlossomError>;
     /// BUD-12: `DELETE /<sha>`. Idempotent: 404 maps to `NotOwned`.
-    async fn release(&self, sha: Sha256) -> Result<ReleaseOutcome, EngineError>;
-    /// BUD-12: `GET /list/<keeper>`. `Err(Unsupported)` when the engine lacks it.
-    async fn list(&self, page: ListPage) -> Result<ListResult, EngineError>;
-    /// Unauthenticated GET of the engine's own copy, for the claim fallback.
-    async fn fetch(&self, sha: Sha256, max_bytes: u64) -> Result<VerifiedBody, EngineError>;
+    async fn release(&self, sha: Sha256) -> Result<ReleaseOutcome, BlossomError>;
+    /// BUD-12: `GET /list/<keeper>`. `Err(Unsupported)` when the keeper server lacks it.
+    async fn list(&self, page: ListPage) -> Result<ListResult, BlossomError>;
+    /// Unauthenticated GET of the keeper server's own copy, for the claim fallback.
+    async fn fetch(&self, sha: Sha256, max_bytes: u64) -> Result<VerifiedBody, BlossomError>;
 }
 ```
 
@@ -125,7 +125,7 @@ pub trait BlobEngine: Send + Sync {
 
 ```rust
 #[derive(Clone, Copy)]
-pub struct EngineCapabilities {
+pub struct ServerCapabilities {
     pub hash_short_circuit: bool, // body-less PUT /upload adds ownership
     pub mirror: bool,             // PUT /mirror exists
     pub list: bool,               // GET /list/<pubkey> exists for the keeper
@@ -141,12 +141,12 @@ pub struct ProbeReport {
 ```
 
 Configured capabilities drive behaviour. The probe compares them with what the
-engine shows and logs one `warn!` per `Contradicted` observation and one
+keeper server shows and logs one `warn!` per `Contradicted` observation and one
 `info!` per `Unverifiable`. It never changes `configured()`.
 
 The probe runs once per process start, before the first `tick`, and never
-again. It is governed by `engine_probe`: `auto` (default) runs it unless
-`engine_external` is set; `always` runs it regardless; `never` skips it. An
+again. It is governed by `server_probe`: `auto` (default) runs it unless
+`server_external` is set; `always` runs it regardless; `never` skips it. An
 external paid provider bills uploads and deletes and may disable `DELETE`, so
 the external preset declares its capabilities and skips the probe. When
 skipped, `ProbeReport` is all `Unverifiable("probe disabled")` and one
@@ -164,7 +164,7 @@ that cannot delete logs a warning naming the hash.
 ### 2.4 Error taxonomy
 
 ```rust
-pub struct EngineError {
+pub struct BlossomError {
     pub kind: ErrorKind,
     pub status: Option<u16>,
     pub message: String,
@@ -188,14 +188,14 @@ pub enum Permanent {
 | Idle or total timeout | `Retryable(Timeout)`, `uncertain = true` |
 | 408, 429 | `Retryable(RateLimited)` |
 | 5xx | `Retryable(ServerError)`, `uncertain = true` |
-| 502/503/504 on `mirror` | `Retryable(Unavailable)`; the source, not the engine, is probably down |
+| 502/503/504 on `mirror` | `Retryable(Unavailable)`; the source, not the keeper server, is probably down |
 | 401 after both header encodings | `Permanent(Unauthorized)` |
 | 403 with reason mentioning ban → `Banned`, otherwise `Forbidden` | permanent |
 | 402 | `Permanent(PaymentRequired)` |
 | 404 on `head` | not an error: `Ok(None)` |
 | 404 on `release` | not an error: `NotOwned` |
 | 404/405/501 on `mirror`, `list`, body-less `claim` | `Permanent(Unsupported)` |
-| 409 | `Permanent(Conflict)` (hash mismatch on the engine side) |
+| 409 | `Permanent(Conflict)` (hash mismatch on the server side) |
 | 411/413 on body-less `claim` | `ClaimOutcome::Unsupported`, not an error |
 | 413 elsewhere | `Permanent(PayloadTooLarge)` |
 | Descriptor missing, over 64 KiB, wrong hash, wrong size, bad URL | `Permanent(BadDescriptor)` |
@@ -219,7 +219,7 @@ tokens are hash-scoped so reuse is rare and signing is cheap.
 | created_at | now |
 | `t` | `upload` for `claim`, `mirror`, `upload`, and the mirror probe; `delete` for `release`; `list` for `list` |
 | `x` | exactly one tag with the blob hash for `claim`, `mirror`, `upload`, `release`; none for `list` and the mirror probe |
-| `server` | `auth_server` from configuration, default the engine URL host lowercased without port |
+| `server` | `auth_server` from configuration, default the keeper server URL host lowercased without port |
 | `expiration` | now + `auth_lifetime` (default 300 s) |
 
 Header: `Authorization: Nostr <base64>`. First attempt uses URL-safe unpadded
@@ -234,12 +234,12 @@ does not name the fetched hash, and BUD-04 requires it.
 
 | Rule | Where |
 | --- | --- |
-| Engine and source clients are built with `redirect(Policy::none())`. Authenticated requests never follow redirects. | `http.rs` |
+| Keeper server and source clients are built with `redirect(Policy::none())`. Authenticated requests never follow redirects. | `http.rs` |
 | `head` follows at most 5 redirects manually, only for 307/308, only to absolute `http(s)` URLs without credentials whose path contains the requested hash. | `http.rs`, ported from `presence_redirect_url` |
 | Descriptor bodies are capped at 64 KiB before and during read; error bodies are capped at 4 KiB and sanitised of control and bidi characters before logging. | `descriptor.rs` |
 | A descriptor must commit to the requested hash and, when the size is known, the size. MIME is not compared. The descriptor URL must be absolute `http(s)`, credential-free, query-free, and name the hash in its last path segment. | `descriptor.rs`, ported from `validate_descriptor` and `validate_blob_url` |
 | `head` with 200 must carry a parseable `Content-Length`; it becomes `BlobHead::size`. | `http.rs` |
-| The engine URL must be absolute `http(s)`, credential-free, with an empty path, no query, no fragment. Validated once at construction. | `http.rs`, ported from `blossom_endpoint_url` |
+| The keeper server URL must be absolute `http(s)`, credential-free, with an empty path, no query, no fragment. Validated once at construction. | `http.rs`, ported from `blossom_endpoint_url` |
 | Timeouts: connect 10 s, idle 30 s, total transfer 30 min for `mirror`, `upload`, `fetch`; 15 s total for `head`, `claim`, `release`, `list`, probe. Constants, not configuration. | `http.rs` |
 
 Left out deliberately: snapshotting local files, progress reporting,
@@ -248,12 +248,12 @@ multi-server batching, placement requirements, presence circuits.
 ### 2.7 Source fetching for the re-upload fallback
 
 `fetch_source(url, max_bytes)` in `http.rs` is used by `retain` when mirror is
-unavailable, and `fetch` on the engine is the same code pointed at the engine.
+unavailable, and `fetch` on the keeper server is the same code pointed at the keeper server.
 
 1. `OutboundTargetPolicy::authorize_resolved(OutboundTargetKind::EventBlob, url)`
    for event-sourced URLs. `EventBlob` is a new variant with the `http`/`https`
    allowlist, identical to `EventGit`; it exists so logs and tests name the
-   purpose. The engine's own URL is operator-configured and skips reachability
+   purpose. The keeper server's own URL is operator-configured and skips reachability
    vetting, mirroring `RelayTargetSource::OperatorConfigured`.
 2. The source client uses a custom `reqwest::dns::Resolve` that drops every
    address failing `outbound::is_globally_reachable`, so the connection cannot
@@ -268,33 +268,33 @@ unavailable, and `fetch` on the engine is the same code pointed at the engine.
    `X-SHA-256`, and `Content-Type` from the source response or the reference's
    declared MIME, falling back to `application/octet-stream`.
 
-### 2.8 How the owned client maps each operation to each engine
+### 2.8 How the owned client maps each operation to each Blossom server implementation
 
 | Operation | ditto-blossom | hzrd149/blossom-server | Provider lacking mirror or list |
 | --- | --- | --- | --- |
 | `head` | `HEAD /<sha>` → 200 with `Content-Length`, or 404. | Same. | Same. |
-| `claim` | `PUT /upload`, `Content-Length: 0`, `X-SHA-256`, token. Blob present → 200 descriptor, owner added, body never read. Absent → engine tries to ingest the empty body and answers 409; the client returns `NotPresent` after a confirming `head`. | Requires a body; `Content-Length: 0` is rejected or produces a hash mismatch. Configured `hash_short_circuit = false`, so `claim` returns `Unsupported` without a request. | As configured. |
-| Claim fallback when `hash_short_circuit = false` | not needed | First, self-mirror: `PUT /mirror` with `{"url": "<engine>/<sha>"}`, the engine's own public blob URL, so the engine fetches its own copy, deduplicates on the hash, and adds keeper ownership without the relay moving bytes. hzrd149's mirror guard blocks only non-public addresses, so a public engine URL passes. On any permanent error (including `Unsupported` when `mirror = false`), fall back to `fetch` from `GET /<sha>` bounded by the class cap, then `upload` with body. | Same order. |
+| `claim` | `PUT /upload`, `Content-Length: 0`, `X-SHA-256`, token. Blob present → 200 descriptor, owner added, body never read. Absent → the server tries to ingest the empty body and answers 409; the client returns `NotPresent` after a confirming `head`. | Requires a body; `Content-Length: 0` is rejected or produces a hash mismatch. Configured `hash_short_circuit = false`, so `claim` returns `Unsupported` without a request. | As configured. |
+| Claim fallback when `hash_short_circuit = false` | not needed | First, self-mirror: `PUT /mirror` with `{"url": "<keeper-server>/<sha>"}`, the keeper server's own public blob URL, so the keeper server fetches its own copy, deduplicates on the hash, and adds keeper ownership without the relay moving bytes. hzrd149's mirror guard blocks only non-public addresses, so a public keeper server URL passes. On any permanent error (including `Unsupported` when `mirror = false`), fall back to `fetch` from `GET /<sha>` bounded by the class cap, then `upload` with body. | Same order. |
 | `mirror` | `PUT /mirror` `{"url": ...}`, token with `x`. 201 new, 200 existed (owner added either way). 502 when the source fails. | Same endpoint and body. | `Unsupported` without a request when configured off. |
 | Mirror fallback when `mirror = false` | not needed | not needed | `fetch_source` from the first policy-passing source, verify, `upload` with body. |
 | `release` | `DELETE /<sha>`, token with `x`. 204 → `Released`; 404 → `NotOwned`. | Same. | Same. |
 | `list` | `GET /list/<keeper>?limit=1000&until=&cursor=`, newest first, `list` token. Disabled by default in its config. | `GET /list/<keeper>`, `since`/`until` paging. Disabled by default (`list.enabled: false`). | `Unsupported`; reconciliation runs in HEAD-only mode. |
-| Engine keeper rule | None today (upstream issue `cca63c83`). Unkept uploads persist until the operator runs `remove`. | Two rules: keeper pubkey `*` with a very long expiration first, then `*` with the grace period. Expiry is last-access based. | None; the keeper only ever owns what it chose to retain. |
+| Server keeper rule | None today (upstream issue `cca63c83`). Unkept uploads persist until the operator runs `remove`. | Two rules: keeper pubkey `*` with a very long expiration first, then `*` with the grace period. Expiry is last-access based. | None; the keeper only ever owns what it chose to retain. |
 
 Paging on `list`: the client stops when a page is empty, shorter than `limit`,
-or repeats a hash already seen (defensive against engines that ignore
+or repeats a hash already seen (defensive against servers that ignore
 `cursor`). Each page is bounded at 1000 descriptors and 64 KiB per descriptor
 is not applied to list bodies; list bodies are capped at 4 MiB.
 
-## 3. The fake engine
+## 3. The fake Blossom server
 
-`engine::fake::FakeEngine` is an in-memory `BlobEngine` compiled in every build
+`server::fake::FakeBlossomServer` is an in-memory `BlossomServer` compiled in every build
 (it is small, and work package 3's integration tests need it).
 
 ```rust
-pub struct FakeEngine {
+pub struct FakeBlossomServer {
     keeper: Keys,
-    caps: EngineCapabilities,                // the configurable gaps
+    caps: ServerCapabilities,                // the configurable gaps
     state: Mutex<FakeState>,
     sources: Mutex<HashMap<Url, Bytes>>,     // the fake "internet" mirror fetches from
     faults: Mutex<VecDeque<Fault>>,          // injected failures, consumed in order
@@ -302,7 +302,7 @@ pub struct FakeEngine {
     grace: Duration,                         // unkept-expiry rule, applied by `sweep_unkept`
 }
 struct FakeBlob { bytes: Bytes, mime: Option<String>, owners: BTreeSet<PublicKey>, uploaded: Timestamp }
-pub enum Fault { Fail { op: Op, error: EngineError }, Hang { op: Op } }
+pub enum Fault { Fail { op: Op, error: BlossomError }, Hang { op: Op } }
 ```
 
 Ownership rules, matching ditto-blossom's writer:
@@ -318,10 +318,10 @@ Ownership rules, matching ditto-blossom's writer:
 | `list(page)` | `caps.list == false` → `Unsupported`. Else keeper-owned blobs newest first, honouring `limit`, `until`, `cursor`. |
 | `head(sha)` | Present → size and mime; else `None`. |
 | `fetch(sha, max)` | Present and `size <= max` → body; oversize → `SourceTooLarge`; absent → `NotFound`. |
-| `sweep_unkept(now)` (test helper) | Drop blobs with no keeper owner whose `uploaded + grace <= now`. Emulates the engine-side rule. |
+| `sweep_unkept(now)` (test helper) | Drop blobs with no keeper owner whose `uploaded + grace <= now`. Emulates the server-side rule. |
 | `owners(sha)`, `has(sha)` (test helpers) | Inspection. |
 
-A second `FakeEngine::with_shared_state(state, other_keeper)` shares `state`
+A second `FakeBlossomServer::with_shared_state(state, other_keeper)` shares `state`
 between two keepers for the two-keepers lifecycle row. Faults apply to the
 next matching call and are then consumed, so tests script exact failure
 sequences.
@@ -473,7 +473,7 @@ pub struct ClassInput<'a> {
     pub event_kind: u16,
     pub author_role: AuthorRole,
     pub mime: Option<&'a str>,
-    pub size: Option<u64>,          // declared size at extraction; engine size at retain time
+    pub size: Option<u64>,          // declared size at extraction; keeper server size at retain time
     pub any_hosted_repository: bool,
     pub rule_id: &'a str,
 }
@@ -518,7 +518,7 @@ id = "other"                       # catch-all, required last
 `roles: Vec<AuthorRole>`, `mime: Vec<String>` (glob on the first `/`),
 `max_size: Option<u64>`, `min_size: Option<u64>`, `hosted_only: bool`. Missing
 fields match anything. `size = None` matches `max_size` rules (the cap is
-re-checked at retain time with the engine's size, when the class is
+re-checked at retain time with the keeper server's size, when the class is
 recomputed if the size was unknown at extraction).
 
 ### 5.2 Plans
@@ -576,14 +576,14 @@ pub fn admit(usage: &PoolUsage, allowance: Option<u64>, size: u64) -> Admission;
 
 Rules:
 
-- A blob is charged once, to one pool, for its engine-reported size, from
+- A blob is charged once, to one pool, for its keeper-server-reported size, from
   the moment ownership becomes `Owned` until it becomes `NotOwned`.
 - Admission is checked once per retain attempt before any transfer, with the
-  engine size from `head`, else the source `Content-Length`, else the declared
+  keeper server size from `head`, else the source `Content-Length`, else the declared
   size, else the class cap. Refusal records `Outcome::Refused(Allowance(pool))`
   on the blob and its references and enqueues nothing; the refused table
   drives retries. Each refused attempt has already spent a `head` under the
-  engine limiter, so refusals count against outbound rate limits like any
+  keeper server limiter, so refusals count against outbound rate limits like any
   other attempt.
 - Refused retries are paced, not polled: a refused blob is re-examined only
   when its pool's usage has dropped by at least its estimated size since the
@@ -637,14 +637,14 @@ incompatible change and old versions decoded by `codec.rs` until removed.
 | `work` | `due_secs u64 ‖ kind u8 ‖ sha256` (41) | `WorkItem { attempts, last_error, source_index, origin }` | Retain, release, verify queue; `origin` is `Live`, `Backfill`, or `Reconcile` |
 | `refused` | `pool u8 ‖ refused_secs u64 ‖ sha256` (41) | empty | Refused-for-allowance retry order |
 | `pools` | `pool u8` | `PoolUsage` | Cache of charged bytes and blob count |
-| `recon_seen` | `sha256` | `uploaded u64` | Scratch set of engine-listed hashes during one reconciliation |
+| `recon_seen` | `sha256` | `uploaded u64` | Scratch set of keeper-server-listed hashes during one reconciliation |
 
 ```rust
 pub enum Ownership { Unknown, NotOwned, Owned { since: Timestamp }, Releasing, Lost { at: Timestamp } }
 
 pub struct BlobRecord {
     pub sha256: Sha256,
-    pub size: Option<u64>,            // engine-reported; authoritative for charging
+    pub size: Option<u64>,            // keeper-server-reported; authoritative for charging
     pub mime: Option<String>,
     pub first_seen: Timestamp,
     pub ownership: Ownership,
@@ -652,7 +652,7 @@ pub struct BlobRecord {
     pub outcome: Outcome,             // authoritative; mirrored onto refs
     pub work: Option<(WorkKind, Timestamp)>, // the one queued item, for replacement
     pub last_verified_at: Option<Timestamp>,
-    pub stray_since: Option<Timestamp>, // engine lists it, index has no reference
+    pub stray_since: Option<Timestamp>, // keeper server lists it, index has no reference
 }
 pub enum WorkKind { Retain = 1, Release = 2, Verify = 3 }
 ```
@@ -682,10 +682,10 @@ retain for blobs that became wanted and release for those that stopped.
 | Ownership | Meaning | Set by |
 | --- | --- | --- |
 | `Unknown` | Never checked | new blob row |
-| `NotOwned` | Engine does not list the keeper | `head`/`claim` outcome, `release` success, reconcile |
+| `NotOwned` | Keeper server does not list the keeper | `head`/`claim` outcome, `release` success, reconcile |
 | `Owned { since }` | Keeper ownership confirmed by a descriptor or `list` | retain success, reconcile |
 | `Releasing` | `DELETE` sent, result uncertain | release attempt with uncertain error |
-| `Lost { at }` | Index said owned, engine disagrees | reconcile, verify |
+| `Lost { at }` | Index said owned, keeper server disagrees | reconcile, verify |
 
 `charged` is `Some` exactly when ownership is `Owned`.
 
@@ -796,10 +796,10 @@ pub struct EventContext {
     pub accepted_at: Timestamp,         // relay-observed, not event.created_at
 }
 
-pub struct BlossomRetention { /* engine, index, policy, limiter, config */ }
+pub struct BlossomRetention { /* server, index, policy, limiter, config */ }
 
 impl BlossomRetention {
-    pub async fn open(cfg: BlossomConfig, engine: Arc<dyn BlobEngine>, index: Arc<dyn BlobIndex>,
+    pub async fn open(cfg: BlossomConfig, server: Arc<dyn BlossomServer>, index: Arc<dyn BlobIndex>,
                       resolver: Arc<dyn PlanResolver>) -> anyhow::Result<Self>;
     pub async fn probe(&self) -> anyhow::Result<ProbeReport>;
 
@@ -859,7 +859,7 @@ blob still has reasons; otherwise the item is dropped.
 
 ```
 Start
- ├─ limiter.engine.acquire()                      → defer if saturated
+ ├─ limiter.keeper.acquire()                      → defer if saturated
  ├─ head(sha)
  │    ├─ Err retryable → Backoff
  │    ├─ Ok(Some(head)) → size = head.size → Admission
@@ -867,18 +867,18 @@ Start
  ├─ Admission: class cap check, then pool admit(size)
  │    ├─ size > cap       → Refused(SizeCap), stop
  │    └─ Refuse(pool)     → Refused(Allowance(pool)), refused row, stop
- ├─ Present on engine
+ ├─ Present on keeper server
  │    ├─ caps.hash_short_circuit → claim(sha)
  │    │     ├─ Claimed(d)  → verify_head → Owned, charge d.size, Retained
  │    │     ├─ NotPresent  → treat as absent (race)
  │    │     └─ Unsupported → ClaimFallback
  │    └─ ClaimFallback:
- │          ├─ caps.mirror → mirror(sha, <engine>/<sha>)      self-mirror
+ │          ├─ caps.mirror → mirror(sha, <keeper-server>/<sha>)      self-mirror
  │          │     ├─ Ok(d)          → verify_head → Owned
  │          │     ├─ Err retryable  → Backoff
  │          │     └─ Err permanent  → next line
- │          └─ engine.fetch(sha, cap) → upload(body) → Owned
- ├─ Absent on engine: candidate sources = reference sources (policy-authorized, in order)
+ │          └─ server.fetch(sha, cap) → upload(body) → Owned
+ ├─ Absent on keeper server: candidate sources = reference sources (policy-authorized, in order)
  │                    then fallback_servers/<sha>, deduplicated, skipping TargetRefused
  │    ├─ no candidates   → Refused(NoSource), stop
  │    ├─ caps.mirror     → mirror(sha, source[i])
@@ -893,11 +893,11 @@ Start
 `verify_head`: a `head` after any successful claim, mirror, or upload; 404
 or size mismatch is an uncertain failure that goes to Backoff. On success the
 index transition `set_ownership(Owned, size, pool)` charges the pool; if the
-engine size now exceeds the class cap, the blob is released immediately and
+keeper server size now exceeds the class cap, the blob is released immediately and
 marked `Refused(SizeCap)`.
 
 Uncertain errors (`uncertain = true`) on `mirror` or `upload` run `head`
-before backing off: a 200 means the engine stored it and the attempt
+before backing off: a 200 means the keeper server stored it and the attempt
 continues to the claim step.
 
 ### 8.2 Release
@@ -946,21 +946,21 @@ successful attempt resets the count.
 
 `limiter::HostLimiter` keeps, per host, a `Semaphore(concurrency)` and a
 sliding one-minute window counter, in a `DashMap` keyed by lowercased host.
-The engine is one entry with its own limits; source hosts share the source
+The keeper server is one entry with its own limits; source hosts share the source
 limits. Acquisition is non-blocking: a saturated host defers the item by
 re-queuing it at `now + time until the window frees`, so one slow host does
-not stall the queue. Defaults: engine 4 concurrent and 120 per minute; source
+not stall the queue. Defaults: keeper server 4 concurrent and 120 per minute; source
 hosts 2 concurrent and 30 per minute, in the spirit of the purgatory fetch
 throttle (5 and 30).
 
-**Adaptive engine concurrency.** The engine entry's concurrency is a floor and
-a ceiling, not a constant. It starts at `engine_concurrency`, grows by
+**Adaptive keeper server concurrency.** The keeper server entry's concurrency is a floor and
+a ceiling, not a constant. It starts at `server_concurrency`, grows by
 `max(1, current / 5)` after each healthy one-minute window up to
-`engine_concurrency_max` (default 16), and halves, not below 1, on any 429,
-503, or timeout from the engine or on a cgroup pressure signal, reusing the
+`server_concurrency_max` (default 16), and halves, not below 1, on any 429,
+503, or timeout from the keeper server or on a cgroup pressure signal, reusing the
 `ResourceSnapshot` probe from the purgatory throttle. Source hosts are not
 adaptive: a 429 from a source host parks that host for the window remainder.
-Set `engine_concurrency_max = engine_concurrency` to disable adaptation.
+Set `server_concurrency_max = server_concurrency` to disable adaptation.
 
 **Work queue priority.** `work` items carry an `origin: Live | Backfill |
 Reconcile` byte in their value. `dequeue_due` serves `Live` items first and
@@ -977,7 +977,7 @@ reasons are re-enqueued as `Retain` by the same walk.
 
 ## 9. Reconciliation
 
-### 9.1 List-diff (engine offers `list`)
+### 9.1 List-diff (keeper server offers `list`)
 
 Phases are resumable through the `recon` cursor; each `tick` advances at most
 `sweep_batch` list entries or blob rows.
@@ -1004,7 +1004,7 @@ Phases are resumable through the `recon` cursor; each `tick` advances at most
 ### 9.2 HEAD-only degraded mode (no `list`)
 
 Walk `blobs` where `ownership = Owned` from the `recon` cursor, `head` each
-under the engine limiter: 404 → as `lost` above; 200 → `verified`. Strays
+under the keeper server limiter: 404 → as `lost` above; 200 → `verified`. Strays
 cannot be detected; the log says so once per run. This mode and the daily
 verify sample are the same walk with different budgets, so when `list` is
 absent the sample budget is raised to `sweep_batch` per tick until the walk
@@ -1040,8 +1040,8 @@ flooded with outbound work when the feature is first enabled:
 | Bytes mirrored or re-uploaded for backfill | `backfill_bytes_per_hour`; when the hour's budget is spent, backfill items are deferred to the next hour | 2 GiB |
 
 All three are configuration (section 11) and `0` means unlimited. Backfill
-items share the engine and source limiters with live work and are the first
-to be deferred when the adaptive engine concurrency shrinks. A long backfill
+items share the keeper server and source limiters with live work and are the first
+to be deferred when the adaptive keeper server concurrency shrinks. A long backfill
 is expected and harmless: the cursor persists, and nothing is released while
 it runs.
 
@@ -1061,8 +1061,8 @@ All names start with `ngit_blossom_`. Registered in `metrics.rs` on the shared
 | `ngit_blossom_retain_pending` | gauge | none |
 | `ngit_blossom_release_total` | counter | `result` ∈ released, not_owned, failed |
 | `ngit_blossom_restore_total` | counter | `result` ∈ claimed, mirrored, lost |
-| `ngit_blossom_engine_requests_total` | counter | `operation` ∈ head, claim, mirror, upload, delete, list, fetch, probe; `result` ∈ ok, retryable, permanent |
-| `ngit_blossom_engine_request_seconds` | histogram | `operation` |
+| `ngit_blossom_server_requests_total` | counter | `operation` ∈ head, claim, mirror, upload, delete, list, fetch, probe; `result` ∈ ok, retryable, permanent |
+| `ngit_blossom_server_request_seconds` | histogram | `operation` |
 | `ngit_blossom_source_fetch_total` | counter | `result` ∈ ok, refused_policy, too_large, hash_mismatch, failed |
 | `ngit_blossom_reconcile_total` | counter | `finding` ∈ lost, verified, stray, released_stray |
 | `ngit_blossom_reconcile_runs_total` | counter | `mode` ∈ list, head_only; `result` ∈ completed, abandoned |
@@ -1084,18 +1084,18 @@ the reference documentation.
 | Field | Env var | Type | Default |
 | --- | --- | --- | --- |
 | `enabled` | `NGIT_BLOSSOM_ENABLED` | bool | `false` |
-| `engine_url` | `NGIT_BLOSSOM_ENGINE_URL` | URL | none; required when enabled |
+| `server_url` | `NGIT_BLOSSOM_SERVER_URL` | URL | none; required when enabled |
 | `keeper_nsec` | `NGIT_BLOSSOM_KEEPER_NSEC`, systemd credential `blossom_keeper_nsec` | nsec | relay owner key |
-| `auth_server` | `NGIT_BLOSSOM_AUTH_SERVER` | hostname | engine URL host |
-| `engine_hash_short_circuit` | `NGIT_BLOSSOM_ENGINE_HASH_SHORT_CIRCUIT` | bool | `false` |
-| `engine_mirror` | `NGIT_BLOSSOM_ENGINE_MIRROR` | bool | `true` |
-| `engine_list` | `NGIT_BLOSSOM_ENGINE_LIST` | bool | `false` |
+| `auth_server` | `NGIT_BLOSSOM_AUTH_SERVER` | hostname | keeper server URL host |
+| `server_hash_short_circuit` | `NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT` | bool | `false` |
+| `server_mirror` | `NGIT_BLOSSOM_SERVER_MIRROR` | bool | `true` |
+| `server_list` | `NGIT_BLOSSOM_SERVER_LIST` | bool | `false` |
 | `policy_file` | `NGIT_BLOSSOM_POLICY_FILE` | path | none; built-in tables |
 | `total_member_bytes` | `NGIT_BLOSSOM_TOTAL_MEMBER_BYTES` | u64, 0 = unlimited | 53687091200 (50 GiB) |
 | `total_non_member_bytes` | `NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES` | u64, 0 = unlimited | 10737418240 (10 GiB) |
 | `history_retention_secs` | `NGIT_BLOSSOM_HISTORY_RETENTION_SECS` | u64 | 86400 |
-| `engine_concurrency` | `NGIT_BLOSSOM_ENGINE_CONCURRENCY` | usize | 4 |
-| `engine_per_minute` | `NGIT_BLOSSOM_ENGINE_PER_MINUTE` | u32 | 120 |
+| `server_concurrency` | `NGIT_BLOSSOM_SERVER_CONCURRENCY` | usize | 4 |
+| `server_per_minute` | `NGIT_BLOSSOM_SERVER_PER_MINUTE` | u32 | 120 |
 | `source_host_concurrency` | `NGIT_BLOSSOM_SOURCE_HOST_CONCURRENCY` | usize | 2 |
 | `source_host_per_minute` | `NGIT_BLOSSOM_SOURCE_HOST_PER_MINUTE` | u32 | 30 |
 | `tick_interval_secs` | `NGIT_BLOSSOM_TICK_INTERVAL_SECS` | u64 | 30 |
@@ -1106,18 +1106,18 @@ the reference documentation.
 | `stray_grace_secs` | `NGIT_BLOSSOM_STRAY_GRACE_SECS` | u64 | 604800 |
 | `auth_lifetime_secs` | `NGIT_BLOSSOM_AUTH_LIFETIME_SECS` | u64 | 300 |
 | `retain_max_attempts` | `NGIT_BLOSSOM_RETAIN_MAX_ATTEMPTS` | u32 | 8 |
-| `engine_probe` | `NGIT_BLOSSOM_ENGINE_PROBE` | `auto` / `always` / `never` | `auto` |
-| `engine_external` | `NGIT_BLOSSOM_ENGINE_EXTERNAL` | bool | `false` |
-| `engine_concurrency_max` | `NGIT_BLOSSOM_ENGINE_CONCURRENCY_MAX` | usize | 16 |
+| `server_probe` | `NGIT_BLOSSOM_SERVER_PROBE` | `auto` / `always` / `never` | `auto` |
+| `server_external` | `NGIT_BLOSSOM_SERVER_EXTERNAL` | bool | `false` |
+| `server_concurrency_max` | `NGIT_BLOSSOM_SERVER_CONCURRENCY_MAX` | usize | 16 |
 | `refused_retry_min_secs` | `NGIT_BLOSSOM_REFUSED_RETRY_MIN_SECS` | u64 | 3600 |
 | `backfill_events_per_tick` | `NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK` | usize, 0 = unlimited | 500 |
 | `backfill_retains_per_minute` | `NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE` | u32, 0 = unlimited | 20 |
 | `backfill_bytes_per_hour` | `NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR` | u64, 0 = unlimited | 2147483648 (2 GiB) |
 
-Engine presets for the documentation: ditto-blossom `true/true/false` (list
+Server presets for the documentation: ditto-blossom `true/true/false` (list
 is off by default in its config; `true` when the operator enables it);
 hzrd149 `false/true/false`; nak `false/false/false`; external provider: the
-provider's documented capabilities, `engine_external = true`, and therefore
+provider's documented capabilities, `server_external = true`, and therefore
 no probe. The outbound policy's
 `allow_non_global` is shared with `NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS`.
 
@@ -1132,8 +1132,8 @@ default.
 
 All tests use `#[tokio::test(start_paused = true)]` where time matters and
 advance the clock with `tokio::time::advance`; waits are
-`tokio::time::timeout(deadline, condition)` over `Notify` or a fake-engine
-state poll, never a fixed sleep. Lifecycle tests run against `FakeEngine` and
+`tokio::time::timeout(deadline, condition)` over `Notify` or a fake-server
+state poll, never a fixed sleep. Lifecycle tests run against `FakeBlossomServer` and
 `MemoryIndex`; the index suite runs against both backends through one
 `fn suite(open: impl Fn() -> Arc<dyn BlobIndex>)`.
 
@@ -1141,12 +1141,12 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeEngine` and
 
 | Row | Test | Asserts |
 | --- | --- | --- |
-| Unreferenced upload | `unreferenced_upload_is_swept_by_engine_only` | After `sweep_unkept` past grace the blob is gone; the index has no row; no engine call was made. |
-| Referenced blob already on engine | `served_reference_claims_in_place` | Owners `{user, keeper}`; the call log has `claim` and no `upload`/`mirror`; pool charged once with the engine size. |
+| Unreferenced upload | `unreferenced_upload_is_swept_by_server_only` | After `sweep_unkept` past grace the blob is gone; the index has no row; no keeper server call was made. |
+| Referenced blob already on keeper server | `served_reference_claims_in_place` | Owners `{user, keeper}`; the call log has `claim` and no `upload`/`mirror`; pool charged once with the keeper server size. |
 | Referenced blob elsewhere | `served_reference_mirrors_from_source` | `mirror` called with the first policy-passing source; owners `{keeper}`. |
 | User deletes while referenced | `user_delete_keeps_keeper_copy` | After `user_delete` the blob persists with owners `{keeper}`; reconciliation reports `verified`. |
 | Event to holding | `held_reference_releases_last_reason` | After `event_held` a `Release` runs; owners lose the keeper; bytes gone when the keeper was last; the `Held` row remains. |
-| Restoration | `restored_reference_claims_or_mirrors` and `restored_reference_lost_when_no_source` | Present on engine → claimed; absent → mirrored from recorded sources; no source → `Refused(NoSource)` and `restore_total{lost}`; `accepted_at` unchanged. |
+| Restoration | `restored_reference_claims_or_mirrors` and `restored_reference_lost_when_no_source` | Present on keeper server → claimed; absent → mirrored from recorded sources; no source → `Refused(NoSource)` and `restore_total{lost}`; `accepted_at` unchanged. |
 | Last reason ends | four tests: `class_expiry_releases`, `history_deadline_releases`, `purgatory_expiry_releases`, `holding_cleanup_removes_row` | Each path leaves the blob `NotOwned`, uncharged, and the fake shows the keeper gone. |
 | Two keepers | `two_keepers_share_one_blob` | Two facades on `with_shared_state`; releasing one leaves the blob owned by the other. |
 
@@ -1154,8 +1154,8 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeEngine` and
 
 | Gap | Test | Asserts |
 | --- | --- | --- |
-| No hash short-circuit | `claim_fallback_self_mirrors_first` and `claim_fallback_reuploads_when_self_mirror_fails` | First test: `mirror` called with `<engine>/<sha>`, no `fetch` or `upload`, owner added. Second test: a permanent mirror fault leads to `fetch` then `upload` on the engine; no source host contacted; charge equals engine size. |
-| Probe skipped | `probe_skipped_for_external_engine` | With `engine_external = true` and `engine_probe = auto`, no probe call reaches the fake; the report is all `Unverifiable`. |
+| No hash short-circuit | `claim_fallback_self_mirrors_first` and `claim_fallback_reuploads_when_self_mirror_fails` | First test: `mirror` called with `<keeper-server>/<sha>`, no `fetch` or `upload`, owner added. Second test: a permanent mirror fault leads to `fetch` then `upload` on the keeper server; no source host contacted; charge equals keeper server size. |
+| Probe skipped | `probe_skipped_for_external_server` | With `server_external = true` and `server_probe = auto`, no probe call reaches the fake; the report is all `Unverifiable`. |
 | Backfill pacing | `backfill_items_yield_to_live_work` | With a queue of backfill retains, a live `event_served` retain is dequeued first and backfill dequeues stay within `backfill_retains_per_minute`. |
 | No mirror | `mirror_fallback_fetches_and_uploads` | `fetch_source` then `upload`; `SourceTooLarge` when the body exceeds the cap; `HashMismatch` when bytes differ. |
 | No list | `reconcile_head_only_detects_lost` | A blob removed from the fake behind the index's back is `Lost` and re-retained; strays are not detected and the run logs it. |
@@ -1171,7 +1171,7 @@ state poll, never a fixed sleep. Lifecycle tests run against `FakeEngine` and
   refuse, release another blob, assert the refused blob is retained on the
   next tick.
 - `member_reference_migrates_charge_to_member_pool` and the reverse.
-- `size_cap_refuses_before_transfer` and `engine_size_over_cap_releases_after_transfer`.
+- `size_cap_refuses_before_transfer` and `server_size_over_cap_releases_after_transfer`.
 - `backoff_schedule_and_parking`: inject retryable faults, assert due times
   follow section 8.4 and the ninth failure parks.
 - `uncertain_mirror_error_checks_head_before_backoff`.
@@ -1225,19 +1225,19 @@ and validation, and end with the `Assisted-by:` trailer.
 | --- | --- | --- | --- |
 | 1 | `blossom: add module skeleton, core types, and reference extraction` | `lib.rs` declaration, `types.rs`, `extract/` with rule table, TOML parsing, built-in defaults | 12.7 extraction tests |
 | 2 | `blossom: add class table, plans, resolver, and pools` | `policy/` | 12.7 policy tests, pool unit tests |
-| 3 | `blossom: define the BlobEngine trait, errors, and BUD-11 tokens` | `engine/mod.rs`, `auth.rs`, `descriptor.rs` | Token and descriptor unit tests |
-| 4 | `blossom: add the fake engine` | `engine/fake.rs` | Ownership-rule tests of the fake itself |
+| 3 | `blossom: define the BlossomServer trait, errors, and BUD-11 tokens` | `server/mod.rs`, `auth.rs`, `descriptor.rs` | Token and descriptor unit tests |
+| 4 | `blossom: add the fake Blossom server` | `server/fake.rs` | Ownership-rule tests of the fake itself |
 | 5 | `blossom: add the index trait, codec, and memory backend` | `index/{mod,codec,memory,invariants}.rs` | 12.4 suite on memory |
 | 6 | `blossom: add the LMDB index backend` | `index/lmdb.rs`, `heed` dependency | 12.4 suite on LMDB, restart test |
 | 7 | `blossom: add limiter and the retain, release, and verify state machines` | `limiter.rs`, `retain.rs`, `outbound::EventBlob` | 12.3 |
 | 8 | `blossom: add the retention facade and bounded sweep` | `mod.rs` facade, `sweep.rs` | 12.1, remaining 12.3 |
 | 9 | `blossom: add reconciliation and the backfill cursor` | `reconcile.rs` | 12.5, 12.2 no-list |
-| 10 | `blossom: add the owned HTTP engine client and probe` | `engine/http.rs`, `probe.rs` | 12.6 when nak is present; unit tests with a local hyper stub for status mapping |
+| 10 | `blossom: add the owned HTTP Blossom server client and probe` | `server/http.rs`, `probe.rs` | 12.6 when nak is present; unit tests with a local hyper stub for status mapping |
 | 11 | `blossom: register metrics` | `metrics.rs`, recording calls | Registry snapshot test |
 
 Commit 6 adds `heed = "0.20"` to `Cargo.toml`; the lock already resolves it,
 so no Nix hash changes. Commit 7's `EventBlob` variant comes with a test in
-`outbound.rs`. Work package 2 owns real-engine fixtures; work package 3 owns
+`outbound.rs`. Work package 2 owns real Blossom server fixtures; work package 3 owns
 hooks, scheduling, checkpoint registration, and `TestRelay` integration.
 
 ## 14. Open questions
@@ -1253,12 +1253,12 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
    `force_sync`. Recommendation: not now; commits are already batched by the
    writer thread, and the hot path only touches the index for events with
    references.
-3. **Self-mirror on a private engine URL.** Self-mirror is now the first
-   claim fallback (section 2.8). It assumes the engine can fetch its own
-   public URL. An engine configured with a private or loopback URL fails the
+3. **Self-mirror on a private keeper server URL.** Self-mirror is now the first
+   claim fallback (section 2.8). It assumes the keeper server can fetch its own
+   public URL. A keeper server configured with a private or loopback URL fails the
    self-mirror with a permanent error and falls through to download-then-upload
    on every claim. Recommendation: work package 2 confirms against real
-   hzrd149, and work package 4 documents that `engine_url` should be the
+   hzrd149, and work package 4 documents that `server_url` should be the
    public URL when `hash_short_circuit = false`.
 4. **Refused references and work package 7 allowances.** Refused attempts
    already count against outbound request limits and are paced (section 5.3).
@@ -1271,9 +1271,9 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
 
 ## 15. Concerns about the parent design
 
-- Restoration fidelity for blobs uploaded straight to the relay's engine is
+- Restoration fidelity for blobs uploaded straight to the relay's Blossom server is
   nil once the unkept grace passes, as the parent design states. Operators
-  who care should set the engine grace above the holding retention; the
+  who care should set the keeper server grace above the holding retention; the
   how-to in work package 4 should say so plainly.
 - hzrd149's last-access expiry means a stray the keeper never released can
   live indefinitely if anything fetches it. The stray grace and release in
