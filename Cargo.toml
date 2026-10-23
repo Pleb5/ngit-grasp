@@ -55,6 +55,8 @@ rand = "0.10"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Blossom retention policy file
+toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
 # Logging
 tracing = "0.1"
