@@ -19,6 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Thanks to Cameron / SovTech for reporting these issues and describing fixes.
 
+### Added
+
+- Add `event-integrity-check` to report and optionally purge invalid stored
+  event payloads across the relay's databases and pending-event checkpoints.
+  Include deletion-lifecycle cleanup and reset unverifiable negative caches
+  so genuine events can be recovered after repair.
+
+**Operator action:** upgrade, stop the relay, back up its data, and run
+`ngit-grasp event-integrity-check --relay-data-path <relay-dir> --git-data-path <git-dir>`.
+Review its JSON-lines report, then rerun with `--execute` to purge invalid
+payloads and their lifecycle metadata. Run the report-only command again before
+restarting. See [stored-event verification and repair](docs/how-to/verify-stored-events.md)
+for complete commands, checkpoint coverage, and recovery limits. This does not
+undo historical Git or deletion side effects automatically.
+
 ## [3.0.8] - 2026-10-18
 
 Harden NIP-77 reconciliation, escape reflected 404 paths, tighten tag push

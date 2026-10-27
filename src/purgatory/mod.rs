@@ -12,6 +12,7 @@
 //! - **Automatic expiry**: Entries expire after 30 minutes by default
 //! - **Separate stores**: State events and PR events use different indexing strategies
 
+pub(crate) mod event_integrity;
 mod helpers;
 pub mod persistence;
 pub mod promotion_hooks;

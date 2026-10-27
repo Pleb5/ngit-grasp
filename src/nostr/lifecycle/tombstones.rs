@@ -134,7 +134,7 @@ struct ParsedMetadata {
 /// relay restarts. See the module docs for the rationale.
 #[derive(Clone)]
 pub struct Tombstones {
-    db: Arc<dyn NostrDatabase>,
+    pub(super) db: Arc<dyn NostrDatabase>,
     metadata_signer: Keys,
     /// Serializes lifecycle metadata changes with Main-database transitions
     /// performed by `DeletionService`. This is intentionally one simple lock:

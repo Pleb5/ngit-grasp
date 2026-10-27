@@ -404,7 +404,12 @@ Transient fetches also verify before collecting events by ID. A failed check
 returns a nonterminal `Rejected(Other)` outcome without caching a rejection for
 the claimed ID, allowing a genuine copy to be recovered later. Existing database
 entries still take the duplicate fast path; upgrades do not re-verify historical
-storage or undo side effects of previously accepted events.
+storage or undo side effects of previously accepted events. The offline
+`event-integrity-check` operator command scans existing LMDB event stores and
+pending-event checkpoints, and optionally purges invalid payloads through exact
+ID removal and deletion-lifecycle cleanup. It avoids creating NIP-09 tombstones
+for untrusted claimed IDs and never follows forged tags into Git cleanup.
+See [stored-event repair](../how-to/verify-stored-events.md).
 
 #### Outbound sync destinations
 
