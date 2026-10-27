@@ -2374,6 +2374,11 @@ impl RelayConnection {
                     item = stream.next(), if !drained => {
                         match item {
                             Some(Ok(event)) => {
+                                // Verify before ID-based deduplication: a forged copy
+                                // must not displace a genuine event in this result set.
+                                if event.verify().is_err() {
+                                    continue;
+                                }
                                 // Match the SDK fetch API's existing buffer cap.
                                 if events.len() >= 10_000 && !events.contains(&event) {
                                     return Err("too many fetched events".to_string());
@@ -3352,6 +3357,66 @@ mod tests {
         assert!(connection.mark_negentropy_unsupported_and_should_log());
         assert!(!clone.mark_negentropy_unsupported_and_should_log());
         assert!(!connection.supports_negentropy().await);
+    }
+
+    #[tokio::test]
+    async fn fetch_events_rechecks_payloads_after_sdk_cache_hit() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let genuine = EventBuilder::new(Kind::TextNote, "genuine")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let expected = genuine.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut requests = 0;
+            while let Some(frame) = ws.next().await {
+                let Ok(frame) = frame else { break };
+                if !frame.is_text() {
+                    continue;
+                }
+                let request: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if request[0] != "REQ" {
+                    continue;
+                }
+                requests += 1;
+                let mut event = genuine.clone();
+                if requests == 2 {
+                    event.content = "forged cache hit".into();
+                }
+                ws.send(Message::Text(
+                    serde_json::json!(["EVENT", request[1], event])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    serde_json::json!(["EOSE", request[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let connection = permissive_connection(&url, Keys::generate());
+        connection.connect(3).await.unwrap();
+        for expected_events in [vec![expected.clone()], vec![], vec![expected.clone()]] {
+            let events = connection
+                .fetch_events(Filter::new().id(expected.id), Duration::from_secs(3))
+                .await
+                .unwrap();
+            assert_eq!(events, expected_events);
+        }
+        connection.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

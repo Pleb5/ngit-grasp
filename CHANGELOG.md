@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Independently verify synced event IDs and signatures before write-policy
+  admission, and verify transient fetch results before deduplication. Forged
+  copies cannot poison recovery for the genuine event with the same claimed ID.
+
+Thanks to Cameron / SovTech for reporting these issues and describing fixes.
+
 ## [3.0.8] - 2026-10-18
 
 Harden NIP-77 reconciliation, escape reflected 404 paths, tighten tag push

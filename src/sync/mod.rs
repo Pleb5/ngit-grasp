@@ -7555,6 +7555,16 @@ impl SyncManager {
             Ok(None) => {} // Continue processing
         }
 
+        // The SDK verification cache is keyed by the claimed ID. Verify the
+        // actual payload before trusting its author or allowing side effects.
+        // A forged copy says nothing about the genuine event with that ID:
+        // do not cache a terminal Invalid verdict or poison dependency recovery.
+        if let Err(error) = event.verify() {
+            tracing::warn!(event_id = %event.id, relay = %relay_url, %error,
+                "Rejected unverified synced event");
+            return ProcessResult::Rejected(PolicyRejection::Other);
+        }
+
         // Apply write policy using a dummy address (sync events aren't from network clients)
         let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let result = write_policy.admit_event(event, &dummy_addr).await;
@@ -10064,6 +10074,87 @@ mod tests {
             )
             .contains(&url));
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forged_sync_copies_do_not_poison_the_genuine_event() {
+        let directory = tempfile::tempdir().expect("create test directory");
+        let git_data_path = directory.path().join("git");
+        let mut config = Config::for_testing();
+        config.git_data_path = git_data_path.to_string_lossy().into_owned();
+        config.relay_data_path = directory
+            .path()
+            .join("relay")
+            .to_string_lossy()
+            .into_owned();
+        let purgatory = Arc::new(crate::purgatory::Purgatory::new(git_data_path));
+        let runtime = crate::nostr::builder::create_relay(
+            &config,
+            purgatory,
+            crate::grasp06::receive::RepoInitLocks::default(),
+            None,
+        )
+        .await
+        .expect("create test relay runtime");
+        let rejected = Arc::new(RejectedEventsIndex::new(
+            Duration::from_secs(120),
+            Duration::from_secs(604800),
+        ));
+        let keys = Keys::generate();
+        let genuine = EventBuilder::new(Kind::GitUserGraspList, "genuine")
+            .finalize(&keys)
+            .unwrap();
+        let other = EventBuilder::new(Kind::GitUserGraspList, "other")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let mut changed_content = genuine.clone();
+        changed_content.content = "forged".into();
+        let mut changed_author = genuine.clone();
+        changed_author.pubkey = other.pubkey;
+        let mut changed_signature = genuine.clone();
+        changed_signature.sig = other.sig;
+        for forged in [changed_content, changed_author, changed_signature] {
+            let result = SyncManager::process_event_static(
+                &forged,
+                "wss://source.example",
+                &runtime.stores.database,
+                &runtime.write_policy,
+                &runtime.relay,
+                &rejected,
+                crate::nostr::persistence::SaveContext::RelaySync,
+            )
+            .await;
+            assert_eq!(result, ProcessResult::Rejected(PolicyRejection::Other));
+            assert!(!result.is_terminally_accounted());
+            assert!(!rejected.contains(&genuine.id));
+            assert!(runtime
+                .stores
+                .database
+                .event_by_id(&genuine.id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let result = SyncManager::process_event_static(
+            &genuine,
+            "wss://source.example",
+            &runtime.stores.database,
+            &runtime.write_policy,
+            &runtime.relay,
+            &rejected,
+            crate::nostr::persistence::SaveContext::RelaySync,
+        )
+        .await;
+        assert_eq!(result, ProcessResult::Saved);
+        assert_eq!(
+            runtime
+                .stores
+                .database
+                .event_by_id(&genuine.id)
+                .await
+                .unwrap(),
+            Some(genuine)
+        );
     }
 
     #[tokio::test]

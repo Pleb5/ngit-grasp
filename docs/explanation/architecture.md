@@ -395,6 +395,17 @@ State events undergo authorization checks at multiple points:
 - **On announcement acceptance**: Purgatory re-evaluation of waiting state events
 - **On git data arrival**: Final authorization before database save
 
+#### Sync event authenticity
+
+Sync verifies the event ID against its payload and verifies its signature before
+write-policy admission, persistence, dependency processing, or broadcasting.
+The SDK's claimed-ID verification cache is not an authenticity boundary.
+Transient fetches also verify before collecting events by ID. A failed check
+returns a nonterminal `Rejected(Other)` outcome without caching a rejection for
+the claimed ID, allowing a genuine copy to be recovered later. Existing database
+entries still take the duplicate fast path; upgrades do not re-verify historical
+storage or undo side effects of previously accepted events.
+
 ### 5. Purgatory System ([`src/purgatory/`](../../src/purgatory/))
 
 The purgatory system solves two related problems:
