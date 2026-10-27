@@ -161,6 +161,53 @@ impl Nip34WritePolicy {
         }
     }
 
+    /// Read-only rejection checks for untrusted sync payloads. Acceptance here
+    /// is provisional: normal admission must still run after verification.
+    /// Announcement validation is deliberately excluded: it can evict purgatory
+    /// entries. Likewise, Git checks and deletion handlers may mutate state.
+    pub(crate) async fn precheck_synced_event(&self, event: &Event) -> Option<WritePolicyResult> {
+        let owner = self.relay_owner_pubkey == Some(event.pubkey);
+        if !owner {
+            if let Some(reason) = self.check_event_blacklist(event) {
+                return Some(WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    reason,
+                ));
+            }
+        }
+        let result = match event.kind {
+            Kind::Metadata | Kind::RelayList if !owner => {
+                self.handle_proactive_identity(event).await
+            }
+            Kind::RepoState => match self.state_policy.validate(event) {
+                StateResult::Reject(reason) => reject_invalid(reason),
+                StateResult::Accept => return None,
+            },
+            Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                if PrEventPolicy::commit(event).is_none() {
+                    return Some(reject_invalid("PR event has no 'c' tag"));
+                }
+                if crate::grasp06::policy::event_qualifies_for_pr_relaxation(
+                    event,
+                    &self.ctx.config,
+                ) {
+                    return None;
+                }
+                self.handle_related_event(event, "PR").await
+            }
+            Kind::GitRepoAnnouncement
+            | Kind::GitUserGraspList
+            | Kind::EventDeletion
+            | Kind::RequestToVanish => return None,
+            _ if owner => return None,
+            _ => self.handle_related_event(event, "Event").await,
+        };
+        match result {
+            WritePolicyResult::Accept => None,
+            rejection => Some(rejection),
+        }
+    }
+
     /// Check if an event author is blacklisted
     ///
     /// Returns Some(reason) if blacklisted, None if not blacklisted.

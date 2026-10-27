@@ -397,8 +397,14 @@ State events undergo authorization checks at multiple points:
 
 #### Sync event authenticity
 
-Sync verifies the event ID against its payload and verifies its signature before
-write-policy admission, persistence, dependency processing, or broadcasting.
+Sync first checks stored duplicates and runs read-only policy rejection checks.
+Discarded rejections skip cryptographic verification and return nonterminal
+`Rejected(Other)` without recording a verdict against the claimed ID. Candidates
+for admission, and rejected payloads retained for dependency recovery, verify
+the event ID and signature before admission side effects, persistence, dependency
+processing, or broadcasting. Announcement validation remains after verification
+because it can evict purgatory entries. Direct client submissions are verified
+by the relay library before our policy runs.
 The SDK's claimed-ID verification cache is not an authenticity boundary.
 Transient fetches also verify before collecting events by ID. A failed check
 returns a nonterminal `Rejected(Other)` outcome without caching a rejection for

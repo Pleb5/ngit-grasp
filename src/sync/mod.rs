@@ -7555,6 +7555,22 @@ impl SyncManager {
             Ok(None) => {} // Continue processing
         }
 
+        let precheck = write_policy.precheck_synced_event(event).await;
+        if let Some(WritePolicyResult::Reject { message, .. }) = &precheck {
+            // Dependency recovery retains rejected payloads, so it is also a
+            // trust boundary. Rejections that are simply discarded need no
+            // cryptographic work and must not become verdicts on claimed IDs.
+            let retains_rejection =
+                matches!(event.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
+                    || message
+                        .contains("event must reference an accepted repository or accepted event");
+            if !retains_rejection {
+                tracing::debug!(event_id = %event.id, relay = %relay_url, reason = %message,
+                    "Discarded synced event before verification; claimed ID remains retryable");
+                return ProcessResult::Rejected(PolicyRejection::Other);
+            }
+        }
+
         // The SDK verification cache is keyed by the claimed ID. Verify the
         // actual payload before trusting its author or allowing side effects.
         // A forged copy says nothing about the genuine event with that ID:
@@ -7567,7 +7583,10 @@ impl SyncManager {
 
         // Apply write policy using a dummy address (sync events aren't from network clients)
         let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let result = write_policy.admit_event(event, &dummy_addr).await;
+        let result = match precheck {
+            Some(rejection) => rejection,
+            None => write_policy.admit_event(event, &dummy_addr).await,
+        };
 
         match result {
             WritePolicyResult::Accept => {
@@ -10153,8 +10172,112 @@ mod tests {
                 .event_by_id(&genuine.id)
                 .await
                 .unwrap(),
-            Some(genuine)
+            Some(genuine.clone())
         );
+        // A forged identity discarded by read-only policy must not poison a
+        // genuine payload that becomes relevant later.
+        let identity = EventBuilder::new(Kind::Metadata, "{}")
+            .finalize(&keys)
+            .unwrap();
+        let mut forged_identity = identity.clone();
+        forged_identity.sig = other.sig;
+        assert!(runtime
+            .write_policy
+            .precheck_synced_event(&forged_identity)
+            .await
+            .is_some());
+        assert_eq!(
+            SyncManager::process_event_static(
+                &forged_identity,
+                "wss://source.example",
+                &runtime.stores.database,
+                &runtime.write_policy,
+                &runtime.relay,
+                &rejected,
+                crate::nostr::persistence::SaveContext::RelaySync,
+            )
+            .await,
+            ProcessResult::Rejected(PolicyRejection::Other)
+        );
+        assert!(!rejected.contains(&identity.id));
+        runtime
+            .write_policy
+            .proactive_participant_authors()
+            .replace(HashSet::from([keys.public_key()]))
+            .await;
+        assert_eq!(
+            SyncManager::process_event_static(
+                &identity,
+                "wss://source.example",
+                &runtime.stores.database,
+                &runtime.write_policy,
+                &runtime.relay,
+                &rejected,
+                crate::nostr::persistence::SaveContext::RelaySync,
+            )
+            .await,
+            ProcessResult::Saved
+        );
+
+        // Both direct-save comments and PRs bound for Git/purgatory pass the
+        // read-only precheck, but invalid signatures must stop before either.
+        for kind in [Kind::TextNote, Kind::GitPullRequest] {
+            let valid = EventBuilder::new(kind, "candidate")
+                .tags([
+                    Tag::event(genuine.id),
+                    Tag::custom("c", ["0123456789012345678901234567890123456789"]),
+                ])
+                .finalize(&keys)
+                .unwrap();
+            let mut forged = valid.clone();
+            forged.sig = other.sig;
+            assert!(runtime
+                .write_policy
+                .precheck_synced_event(&forged)
+                .await
+                .is_none());
+            assert_eq!(
+                SyncManager::process_event_static(
+                    &forged,
+                    "wss://source.example",
+                    &runtime.stores.database,
+                    &runtime.write_policy,
+                    &runtime.relay,
+                    &rejected,
+                    crate::nostr::persistence::SaveContext::RelaySync,
+                )
+                .await,
+                ProcessResult::Rejected(PolicyRejection::Other)
+            );
+            assert!(runtime
+                .stores
+                .database
+                .event_by_id(&valid.id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(runtime
+                .write_policy
+                .purgatory()
+                .find_pr(&valid.id.to_hex())
+                .is_none());
+            assert!(!rejected.contains(&valid.id));
+            if kind == Kind::TextNote {
+                assert_eq!(
+                    SyncManager::process_event_static(
+                        &valid,
+                        "wss://source.example",
+                        &runtime.stores.database,
+                        &runtime.write_policy,
+                        &runtime.relay,
+                        &rejected,
+                        crate::nostr::persistence::SaveContext::RelaySync,
+                    )
+                    .await,
+                    ProcessResult::Saved
+                );
+            }
+        }
     }
 
     #[tokio::test]
