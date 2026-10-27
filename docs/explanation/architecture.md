@@ -406,6 +406,15 @@ the claimed ID, allowing a genuine copy to be recovered later. Existing database
 entries still take the duplicate fast path; upgrades do not re-verify historical
 storage or undo side effects of previously accepted events.
 
+#### Outbound sync destinations
+
+Event-directed targets must satisfy the shared outbound address policy. For
+well-known NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`), this includes checking
+the embedded IPv4 address. Local-use NAT64 (`64:ff9b:1::/48`) is rejected as a
+whole because its IPv4 embedding depends on the network's translation prefix.
+Operator-configured targets and the explicit development override retain their
+existing non-global-address exception.
+
 ### 5. Purgatory System ([`src/purgatory/`](../../src/purgatory/))
 
 The purgatory system solves two related problems:

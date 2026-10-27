@@ -291,6 +291,23 @@ fn is_ipv6_globally_reachable(address: Ipv6Addr) -> bool {
     }
 
     let segments = address.segments();
+    // Well-known NAT64 /96 and 6to4 encode IPv4 destinations. Apply the
+    // same policy to those destinations as to native IPv4 connections.
+    if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let bytes = address.octets();
+        return is_ipv4_globally_reachable(Ipv4Addr::new(
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        ));
+    }
+    if segments[0] == 0x2002 {
+        let bytes = address.octets();
+        return is_ipv4_globally_reachable(Ipv4Addr::new(bytes[2], bytes[3], bytes[4], bytes[5]));
+    }
+    // Local-use NAT64 has deployment-dependent embedding lengths. It is not
+    // safe to infer a public destination from any address in this /48.
+    if segments[..3] == [0x64, 0xff9b, 1] {
+        return false;
+    }
     !(address.is_unspecified()
         || address.is_loopback()
         || address.is_multicast()
@@ -595,6 +612,15 @@ mod tests {
             "::",
             "::1",
             "::ffff:10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "2002:7f00:1::",
+            "2002:a00:1::",
+            "2002:6440:1::",
+            "2002:a9fe:a9fe::",
             "::1.2.3.4",
             "100::1",
             "2001:2::1",
@@ -621,6 +647,8 @@ mod tests {
             "104.16.0.1",
             "198.20.0.1",
             "2606:4700::1111",
+            "64:ff9b::8.8.8.8",
+            "2002:808:808::",
             "2a00:1450::1",
         ];
         for address in global {

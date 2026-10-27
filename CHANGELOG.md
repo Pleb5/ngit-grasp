@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Independently verify synced event IDs and signatures before write-policy
   admission, and verify transient fetch results before deduplication. Forged
   copies cannot poison recovery for the genuine event with the same claimed ID.
+- Reject non-global IPv4 destinations embedded in well-known NAT64 and 6to4
+  addresses. Reject the deployment-specific local-use NAT64 prefix entirely.
 
 Thanks to Cameron / SovTech for reporting these issues and describing fixes.
 
