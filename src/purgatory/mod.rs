@@ -14,6 +14,7 @@
 
 pub(crate) mod event_integrity;
 mod helpers;
+pub mod pending_saves;
 pub mod persistence;
 pub mod promotion_hooks;
 pub mod sync;
@@ -1293,7 +1294,7 @@ impl Purgatory {
     ///
     /// # Arguments
     /// * `event_id` - The event ID to mark as expired
-    fn mark_expired(&self, event_id: EventId) {
+    pub(crate) fn mark_expired(&self, event_id: EventId) {
         self.expired_events.insert(event_id, Instant::now());
     }
 

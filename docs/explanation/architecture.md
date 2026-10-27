@@ -395,6 +395,42 @@ State events undergo authorization checks at multiple points:
 - **On announcement acceptance**: Purgatory re-evaluation of waiting state events
 - **On git data arrival**: Final authorization before database save
 
+#### Pending event persistence
+
+Admission saves accepted events before returning success to the local relay.
+Direct writes return a successful policy response that stops the library from
+saving again; sync and hot-cache callers only run their post-save hooks.
+Sync and purgatory promotion use the same persistence facade. Transient write
+errors create durable pending work in `<git-data-path>/.grasp/pending-saves/`;
+Git admission and purgatory promotions write their intent **before** changing
+Git refs or lifecycle state. Ordinary comments need an intent only if their
+write fails. A failed save is not acknowledged as stored or broadcast.
+Ephemeral direct submissions retain their non-persistent relay behavior.
+
+The journal uses atomically replaced, fsynced records independently of the
+periodic purgatory checkpoint. Startup transfers matching checkpoint entries to
+this journal before cleanup begins. The background worker runs every second,
+uses exponential retry delays of 1, 2, 4, 8, 16, 32, then 60 seconds, and preserves
+a fixed 30-minute deadline across retries and restarts. Retries verify journal
+payloads and run current admission policy again. Git-ready announcement retries
+can promote from existing local refs without another push. Backend rejection
+is distinct from a write error and schedules cleanup instead of repeated writes.
+
+At expiry, admission guards exclude concurrent writes. Cleanup checks Main,
+holding, and replaceable-history storage under the lifecycle lock before
+removing anything. A committed event wins over expiry, including a crash after
+its database commit. Unsaved PR cleanup compare-deletes only that event's ref
+and its source-ref/OID family retention and advertisement roots; other events'
+roots remain intact. Cleanup failures retain the journal for retry. No signed
+deletion or permanent ID tombstone is created. Shared branch/tag refs and prior
+lifecycle actions are not rolled back: this retry mechanism does not make Git
+and LMDB one transaction. Family object storage remains append-only; removing
+a retention ref does not introduce family garbage collection.
+
+The offline `event-integrity-check` also inspects these pending-save records.
+Keep both data directories in backups; the Git directory contains the durable
+retry journal as well as repository storage.
+
 #### Sync event authenticity
 
 Sync first checks stored duplicates and runs read-only policy rejection checks.

@@ -1428,6 +1428,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "nostr",
+ "nostr-database",
  "nostr-lmdb",
  "nostr-memory",
  "nostr-sdk",

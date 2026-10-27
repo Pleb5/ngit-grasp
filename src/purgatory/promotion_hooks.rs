@@ -84,31 +84,8 @@ impl NostrPurgatoryPromotionHooks {
 
             match write_policy.admit_event(&state, &dummy_addr).await {
                 WritePolicyResult::Accept => {
-                    match write_policy
-                        .save_accepted_event(&state, SaveContext::HotCacheReprocess)
-                        .await
-                    {
-                        Ok(
-                            AcceptedEventSaveOutcome::Saved | AcceptedEventSaveOutcome::Duplicate,
-                        ) => {
-                            rejected_events_index.remove(&state.id);
-                            relay.notify_event(state.clone());
-                        }
-                        Ok(AcceptedEventSaveOutcome::Replaced) => {
-                            rejected_events_index.remove(&state.id);
-                            debug!(
-                                event_id = %state.id,
-                                "Re-processed state event was superseded"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                event_id = %state.id,
-                                error = %e,
-                                "Failed to save re-processed state event"
-                            );
-                        }
-                    }
+                    rejected_events_index.remove(&state.id);
+                    relay.notify_event(state.clone());
                 }
                 WritePolicyResult::Reject { status: true, .. } => {
                     rejected_events_index.remove(&state.id);
@@ -127,6 +104,38 @@ impl NostrPurgatoryPromotionHooks {
 
 #[async_trait]
 impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
+    async fn begin_promotion(&self, event: &Event) -> anyhow::Result<Option<Box<dyn Send + Sync>>> {
+        match &self.write_policy {
+            Some(policy) => Ok(Some(Box::new(policy.begin_pending_promotion(event)?))),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_event(
+        &self,
+        database: &crate::nostr::SharedDatabase,
+        event: &Event,
+    ) -> anyhow::Result<nostr_sdk::prelude::SaveEventStatus> {
+        use nostr_sdk::prelude::{RejectedReason, SaveEventStatus};
+        let Some(policy) = &self.write_policy else {
+            return Ok(database.save_event(event).await?);
+        };
+        Ok(
+            match policy
+                .save_accepted_event(event, SaveContext::HotCacheReprocess)
+                .await?
+            {
+                AcceptedEventSaveOutcome::Saved => SaveEventStatus::Success,
+                AcceptedEventSaveOutcome::Duplicate => {
+                    SaveEventStatus::Rejected(RejectedReason::Duplicate)
+                }
+                AcceptedEventSaveOutcome::Replaced => {
+                    SaveEventStatus::Rejected(RejectedReason::Replaced)
+                }
+            },
+        )
+    }
+
     async fn before_event_saved(&self, event: &Event, context: PurgatorySaveContext) {
         tracing::trace!(
             event_id = %event.id,
@@ -199,52 +208,28 @@ impl PurgatoryPromotionHooks for NostrPurgatoryPromotionHooks {
 
                         match write_policy.admit_event(&hot_event, &dummy_addr).await {
                             WritePolicyResult::Accept => {
-                                match write_policy
-                                    .save_accepted_event(&hot_event, SaveContext::HotCacheReprocess)
-                                    .await
-                                {
-                                    Ok(
-                                        AcceptedEventSaveOutcome::Saved
-                                        | AcceptedEventSaveOutcome::Duplicate,
-                                    ) => {
-                                        rejected_events_index.remove(&hot_event.id);
-                                        relay.notify_event(hot_event.clone());
-                                        self.reprocess_state_dependencies(
-                                            write_policy,
-                                            rejected_events_index,
-                                            relay,
-                                            &hot_event.pubkey,
-                                            &announcement.identifier,
-                                        )
-                                        .await;
-                                        info!(
-                                            event_id = %hot_event.id,
-                                            "Maintainer announcement accepted and saved on re-processing"
-                                        );
-                                    }
-                                    Ok(AcceptedEventSaveOutcome::Replaced) => {
-                                        rejected_events_index.remove(&hot_event.id);
-                                        self.reprocess_state_dependencies(
-                                            write_policy,
-                                            rejected_events_index,
-                                            relay,
-                                            &hot_event.pubkey,
-                                            &announcement.identifier,
-                                        )
-                                        .await;
-                                        debug!(
-                                            event_id = %hot_event.id,
-                                            "Re-processed maintainer announcement was superseded"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            event_id = %hot_event.id,
-                                            error = %e,
-                                            "Failed to save re-processed maintainer announcement"
-                                        );
-                                    }
-                                }
+                                rejected_events_index.remove(&hot_event.id);
+                                relay.notify_event(hot_event.clone());
+                                self.reprocess_state_dependencies(
+                                    write_policy,
+                                    rejected_events_index,
+                                    relay,
+                                    &hot_event.pubkey,
+                                    &announcement.identifier,
+                                )
+                                .await;
+                                info!(event_id = %hot_event.id, "Maintainer announcement accepted and saved on re-processing");
+                            }
+                            WritePolicyResult::Reject { status: true, .. } => {
+                                rejected_events_index.remove(&hot_event.id);
+                                self.reprocess_state_dependencies(
+                                    write_policy,
+                                    rejected_events_index,
+                                    relay,
+                                    &hot_event.pubkey,
+                                    &announcement.identifier,
+                                )
+                                .await;
                             }
                             _ => {
                                 warn!(

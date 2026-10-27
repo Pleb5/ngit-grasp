@@ -78,6 +78,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 # git-http-backend = "0.3"
 
 [dev-dependencies]
+nostr-database = "0.45.2"
 # Testing
 grasp-audit = { path = "grasp-audit", version = "0.2.0" }
 tempfile = "3"

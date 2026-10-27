@@ -267,7 +267,10 @@ impl DeletionService {
             .collect()
     }
 
-    async fn pr_target_repo_paths_for_recovery(&self, event: &Event) -> BTreeSet<PathBuf> {
+    async fn pr_target_repo_paths_for_recovery(
+        &self,
+        event: &Event,
+    ) -> anyhow::Result<BTreeSet<PathBuf>> {
         let mut paths = BTreeSet::new();
 
         for (owner, identifier) in Self::pr_event_announcement_scopes(event) {
@@ -278,15 +281,12 @@ impl DeletionService {
         }
 
         for identifier in Self::pr_event_identifiers(event) {
-            let Ok(repo_data) =
-                crate::git::authorization::fetch_repository_data_excluding_purgatory(
-                    &self.ctx.database,
-                    &identifier,
-                )
-                .await
-            else {
-                continue;
-            };
+            let repo_data = crate::git::authorization::fetch_repository_data_excluding_purgatory(
+                &self.ctx.database,
+                &identifier,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
 
             for announcement in &repo_data.announcements {
                 paths.insert(self.ctx.git_data_path.join(announcement.repo_path()));
@@ -304,7 +304,7 @@ impl DeletionService {
             ));
         }
 
-        paths
+        Ok(paths)
     }
 
     pub(crate) async fn restore_pr_git_refs_for_recovered_event(
@@ -328,7 +328,7 @@ impl DeletionService {
 
         let ref_name = format!("refs/nostr/{}", event.id.to_hex());
         let mut restored_any = false;
-        let repo_paths = self.pr_target_repo_paths_for_recovery(event).await;
+        let repo_paths = self.pr_target_repo_paths_for_recovery(event).await?;
 
         for repo_path in repo_paths {
             if !repo_path.is_dir() {
@@ -363,6 +363,64 @@ impl DeletionService {
         Ok(restored_any)
     }
 
+    /// Expire a verified, unsaved PR without creating a deletion request or
+    /// touching another event's refs. The caller excludes concurrent admission.
+    pub(crate) async fn cleanup_unsaved_pr_refs(&self, event: &Event) -> anyhow::Result<()> {
+        if !matches!(
+            event.kind,
+            Kind::GitPullRequest | Kind::GitPullRequestUpdate
+        ) {
+            return Ok(());
+        }
+        let Some(commit) = Self::pr_event_commit(event) else {
+            return Ok(());
+        };
+        let reference = format!("refs/nostr/{}", event.id);
+        let storage = crate::git::storage::LocalGitStorage::new(self.ctx.git_data_path.clone());
+        for repo in self.pr_target_repo_paths_for_recovery(event).await? {
+            if !repo.is_dir() {
+                continue;
+            }
+            let format = crate::git::storage::ObjectFormat::detect(&repo)?;
+            let Some(identifier) =
+                crate::git::sync::extract_identifier_from_repo_path(&repo, &self.ctx.git_data_path)
+            else {
+                continue;
+            };
+            let key = crate::git::storage::FamilyKey::new(format, identifier)?;
+            let _lease = storage.write_lease(&key).await?;
+            crate::git::storage::delete_ref_if_matches(&repo, &reference, &commit)?;
+            if storage.family_exists(&key) {
+                storage.release_tip(&key, &reference, &commit)?;
+            }
+            crate::git::staging::request_maintenance(&repo);
+        }
+        // A view may have disappeared since admission. Its event-specific
+        // family roots must still expire; other source-ref/OID pairs survive.
+        let mut identifiers = Self::pr_event_identifiers(event);
+        identifiers.extend(
+            crate::grasp06::policy::prs_identifiers_named_by_event_clone_tags(
+                event,
+                &self.ctx.config.service_address(),
+            ),
+        );
+        for identifier in identifiers {
+            for format in [
+                crate::git::storage::ObjectFormat::Sha1,
+                crate::git::storage::ObjectFormat::Sha256,
+            ] {
+                let Ok(key) = crate::git::storage::FamilyKey::new(format, &identifier) else {
+                    continue;
+                };
+                if storage.family_exists(&key) {
+                    let _lease = storage.write_lease(&key).await?;
+                    storage.release_tip(&key, &reference, &commit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn cleanup_pr_git_refs_for_tombstoned_event(&self, event: &Event) {
         if !matches!(
             event.kind,
@@ -372,7 +430,13 @@ impl DeletionService {
         }
 
         let ref_name = format!("refs/nostr/{}", event.id.to_hex());
-        let repo_paths = self.pr_target_repo_paths_for_recovery(event).await;
+        let repo_paths = match self.pr_target_repo_paths_for_recovery(event).await {
+            Ok(paths) => paths,
+            Err(error) => {
+                tracing::warn!(event_id = %event.id, %error, "Could not enumerate PR refs for cleanup");
+                return;
+            }
+        };
 
         for repo_path in repo_paths {
             if !repo_path.is_dir() {

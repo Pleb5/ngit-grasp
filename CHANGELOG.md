@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Journal pending event saves before Git admission side effects, and retry
+  transient database failures with capped exponential backoff for up to 30 minutes.
+  Revalidate policy on retry, recover pending work after restart, and expire
+  unsaved PR refs and their event-specific family retention through lifecycle
+  cleanup. Direct submissions acknowledge completed writes or explicit duplicates;
+  purgatory promotions no longer mistake a backend rejection for a saved event.
+
 ### Security
 
 - Independently verify synced event IDs and signatures after read-only rejection

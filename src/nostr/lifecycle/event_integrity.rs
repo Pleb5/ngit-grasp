@@ -197,6 +197,8 @@ pub async fn run(args: &EventIntegrityArgs) -> Result<()> {
     let mut rejected = crate::sync::rejected_index::CheckpointAudit::load(
         &git.join("rejected-events-cache.json"),
     )?;
+    let mut pending = crate::purgatory::pending_saves::PendingSaveAudit::load(git)?;
+    reports.insert("pending-saves", pending.inspect(&mut output)?);
     reports.insert("purgatory", checkpoint.inspect(&mut output)?);
     reports.insert("rejected-cache", rejected.inspect(&mut output)?);
     let main = NostrLmdb::builder(relay)
@@ -236,6 +238,7 @@ pub async fn run(args: &EventIntegrityArgs) -> Result<()> {
         );
     }
     if args.execute {
+        pending.purge()?;
         let purgatory_reset = checkpoint.purge()?;
         let rejected_reset = rejected.purge()?;
         reports.get_mut("purgatory").unwrap().cache_entries_reset = purgatory_reset;
@@ -243,7 +246,7 @@ pub async fn run(args: &EventIntegrityArgs) -> Result<()> {
             .get_mut("rejected-cache")
             .unwrap()
             .cache_entries_reset = rejected_reset;
-        for name in ["purgatory", "rejected-cache"] {
+        for name in ["purgatory", "rejected-cache", "pending-saves"] {
             let stats = reports.get_mut(name).expect("checkpoint report exists");
             stats.purged = stats.invalid;
         }

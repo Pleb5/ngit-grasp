@@ -57,7 +57,8 @@ ngit-grasp event-integrity-check \
 ```
 
 The command scans the main database, existing tombstone, holding and replacement
-history stores, and the purgatory and rejected-event checkpoints. It removes
+history stores, the purgatory and rejected-event checkpoints, and the durable
+`.grasp/pending-saves/` journal under the Git directory. It removes
 invalid payloads and their linked internal history/deletion metadata. It also
 resets payload-free expiry and rejection caches: their authenticity cannot be
 checked without the original events, and retaining them could block genuine

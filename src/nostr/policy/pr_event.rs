@@ -274,8 +274,8 @@ impl PrEventPolicy {
                     );
 
                     // Ok(true) makes the write policy Accept this event,
-                    // which routes through the nostr-relay-builder
-                    // framework's normal save+broadcast path. We do not
+                    // which persists through the central admission save path
+                    // before acknowledging and broadcasting it. We do not
                     // re-add the event to purgatory.
                     return Ok(true);
                 }

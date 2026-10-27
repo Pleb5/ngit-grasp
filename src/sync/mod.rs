@@ -7507,7 +7507,7 @@ impl SyncManager {
         ProcessResult::Rejected(rejection)
     }
 
-    async fn process_event_static(
+    pub(crate) async fn process_event_static(
         event: &Event,
         relay_url: &str,
         database: &SharedDatabase,
@@ -7590,30 +7590,8 @@ impl SyncManager {
 
         match result {
             WritePolicyResult::Accept => {
-                // Save event to database
-                match write_policy.save_accepted_event(event, save_context).await {
-                    Ok(
-                        crate::nostr::persistence::AcceptedEventSaveOutcome::Saved
-                        | crate::nostr::persistence::AcceptedEventSaveOutcome::Duplicate,
-                    ) => {}
-                    Ok(crate::nostr::persistence::AcceptedEventSaveOutcome::Replaced) => {
-                        tracing::trace!(
-                            event_id = %event.id,
-                            relay = %relay_url,
-                            "Database retained a newer replaceable event during sync"
-                        );
-                        return ProcessResult::Duplicate;
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            event_id = %event.id,
-                            relay = %relay_url,
-                            error = %e,
-                            "Failed to save synced event"
-                        );
-                        return ProcessResult::PersistenceError;
-                    }
-                }
+                // Admission already committed the event. Do not save again:
+                // a deletion can legitimately happen after that commit.
 
                 // Broadcast to WebSocket subscribers (enables recursive relay discovery)
                 // This allows SelfSubscriber to receive synced 30617 announcements
@@ -7840,6 +7818,11 @@ impl SyncManager {
                 message,
                 status,
             } => {
+                if prefix == MachineReadablePrefix::Error
+                    && message.starts_with("Event persistence failed:")
+                {
+                    return ProcessResult::PersistenceError;
+                }
                 let process_result = Self::classify_policy_result(&prefix, &message, status);
                 if matches!(
                     process_result,

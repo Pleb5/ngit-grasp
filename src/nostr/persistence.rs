@@ -1,9 +1,8 @@
 //! Central persistence hooks for accepted GRASP events.
 //!
-//! The normal websocket write path is persisted by `nostr-relay-builder` after
-//! `WritePolicyResult::Accept`, while sync/hot-cache paths save directly. This
-//! module provides the direct accepted-event save facade for paths outside the
-//! relay builder.
+//! Admission persists accepted events before returning success to the relay
+//! builder. Sync/hot-cache and purgatory promotion also use this facade; the
+//! write-policy owner journals transient failures for bounded background retry.
 
 use nostr_sdk::prelude::{Event, RejectedReason, SaveEventStatus};
 
@@ -12,8 +11,7 @@ use crate::nostr::SharedDatabase;
 /// Where an accepted event is being prepared/saved from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveContext {
-    /// Websocket/local relay path. The database save happens outside this crate
-    /// after the write policy returns `Accept`.
+    /// Websocket/local relay path, saved before policy reports acceptance.
     DirectWritePolicyAcceptance,
     /// Event accepted while consuming a remote relay subscription.
     RelaySync,
@@ -35,6 +33,16 @@ pub enum AcceptedEventSaveOutcome {
     /// The database retained a newer replaceable event instead.
     Replaced,
 }
+
+/// A definitive backend rejection, as opposed to a transient write error.
+#[derive(Debug)]
+pub(crate) struct SaveRejected(pub RejectedReason);
+impl std::fmt::Display for SaveRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "database rejected event: {:?}", self.0)
+    }
+}
+impl std::error::Error for SaveRejected {}
 
 /// Nostr-owned facade for accepted-event persistence side effects.
 pub struct EventPersistence<'a> {
@@ -68,10 +76,7 @@ impl<'a> EventPersistence<'a> {
                 AcceptedEventSaveOutcome::Replaced
             }
             SaveEventStatus::Rejected(reason) => {
-                return Err(anyhow::anyhow!(
-                    "Database rejected accepted event {}: {reason:?}",
-                    event.id
-                ));
+                return Err(SaveRejected(reason).into());
             }
         };
 

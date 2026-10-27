@@ -257,6 +257,10 @@ impl RelayServer {
         )
         .await
         .context("failed to recover staged upload expiry")?;
+        relay_runtime
+            .write_policy
+            .restore_pending_save_ownership()
+            .context("failed to restore pending event saves")?;
 
         // Make the operator identity discoverable on this relay without
         // overwriting identity events the owner already published — locally
@@ -359,6 +363,7 @@ impl RelayServer {
             .set_rejected_events_index(rejected_events_index.clone());
 
         let mut background_tasks = Vec::new();
+        background_tasks.push(relay_runtime.write_policy.spawn_pending_save_worker());
 
         if let Some(task) = relay_identity::spawn_user_index_publication(
             &config,
