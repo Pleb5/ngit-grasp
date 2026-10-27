@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep test assertion output with Cargo diagnostics in CI log tails while
+  preserving the test command's failure status.
+
 - Journal pending event saves before Git admission side effects, and retry
   transient database failures with capped exponential backoff for up to 30 minutes.
   Revalidate policy on retry, recover pending work after restart, and expire
