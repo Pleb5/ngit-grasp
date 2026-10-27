@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copies cannot poison recovery for the genuine event with the same claimed ID.
 - Reject non-global IPv4 destinations embedded in well-known NAT64 and 6to4
   addresses. Reject the deployment-specific local-use NAT64 prefix entirely.
+- Constrain both NIP-11 probe paths to authorized, pinned destination addresses;
+  disable redirects and environment proxies; cap response bodies at 256 KiB.
 
 Thanks to Cameron / SovTech for reporting these issues and describing fixes.
 

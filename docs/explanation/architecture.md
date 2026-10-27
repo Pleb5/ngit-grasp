@@ -415,6 +415,12 @@ whole because its IPv4 embedding depends on the network's translation prefix.
 Operator-configured targets and the explicit development override retain their
 existing non-global-address exception.
 
+Both pre-dial and connected-session NIP-11 probes authorize their destination,
+pin HTTP DNS resolution to that attempt's resolved addresses, disable redirects
+and environment proxies, and retain at most 256 KiB of response data. The
+three-second deadline includes authorization, DNS, connection and body reads.
+Probe failures fall back to default hints without relaxing relay dial policy.
+
 ### 5. Purgatory System ([`src/purgatory/`](../../src/purgatory/))
 
 The purgatory system solves two related problems:
