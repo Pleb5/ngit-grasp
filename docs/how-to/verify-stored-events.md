@@ -1,8 +1,10 @@
 # Verify and purge stored events
 
-Use `ngit-grasp event-integrity-check` after upgrading to v3.0.9 to check data
-retained by an older relay. The command recomputes each event ID and verifies its
-signature independently of the SDK cache. It supports the persistent LMDB
+Optionally use `ngit-grasp event-integrity-check` after upgrading to v3.0.9
+to check data retained by an older relay. The reported vulnerabilities were
+found by code review; no exploitation has been reported to us. Upgrading enables
+the admission checks without requiring this historical scan. The command
+recomputes each event ID and verifies its signature independently of the SDK cache. It supports the persistent LMDB
 backend; an in-memory database does not survive shutdown.
 
 Stop the relay **for both report-only and execute runs**, and keep it stopped
