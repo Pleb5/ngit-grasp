@@ -48,6 +48,58 @@ the Nostr repository. Ordinary tag pushes check the Cargo version and both
 the checkout and peeled tag against the signed `NGIT_CI_COMMIT_SHA`. A moved tag fails before
 publication. Branch or pull-request contexts cannot publish.
 
+## Stable release checklist
+
+1. Finish implementation changes and their changelog entries before the release
+   commit. Run CI on the exact implementation commit and require successful Rust
+   CI and container deployment checks; a successful push is not a CI result.
+2. Prepare the final version commit: update `Cargo.toml`, the root package entry
+   in `Cargo.lock`, and `nix/module.nix`; the flake derives its version from Cargo.
+   Move Unreleased notes into a dated release section, with Security before
+   Fixed and any operator security guidance under Security. Validate locked Cargo
+   metadata, Nix module parsing, formatting, and the diff.
+3. Prepare an annotated version tag and fast-forward the **local** `stable`
+   branch to that same commit. Inspect branch/worktree state first; if `stable`
+   has diverged, resolve that explicitly instead of forcing it. If further fixes
+   are needed before publication, rerun CI and keep the release commit last.
+4. When publication is authorized, push **all three refs**: `master`, `stable`,
+   and the exact version tag. A tag push starts release publication.
+5. Verify the remote branches and peeled tag point to the intended release
+   commit, then check the release and crate publication workflows separately.
+   Do not report publication complete just because Git accepted the refs.
+
+For a new stable release, with a clean tree on `master` at the reviewed release
+commit, replace `vX.Y.Z` with the version being released:
+
+```sh
+release_tag=vX.Y.Z
+# Check local and remote branch state before preparing the refs.
+git fetch origin
+git status -sb
+git worktree list
+git tag -a "$release_tag" -m "ngit-grasp $release_tag"
+git switch stable
+git merge --ff-only master
+git switch master
+
+# All three must resolve to the same commit before publication.
+git rev-parse master stable "${release_tag}^{commit}"
+
+# Run only when publication is authorized.
+git push origin master stable "refs/tags/$release_tag"
+git ls-remote origin refs/heads/master refs/heads/stable \
+  "refs/tags/$release_tag" "refs/tags/$release_tag^{}"
+```
+
+An annotated tag's direct ref identifies the tag object; compare its peeled
+`^{}` result with the branch commit IDs. If the local tag was already prepared,
+verify it instead of recreating it. Never move a published version tag. This is
+one push invocation, not a guarantee of atomic updates across Nostr relays and
+Git servers: inspect any partial failure and finish only the missing updates.
+
+`stable` tracks the latest stable release commit, not subsequent development or
+documentation commits on `master`. Prerelease tags do not advance `stable`.
+
 ## Manual container backfill
 
 Replay `.ngit/nix/workflows/container_backfill.yaml` from a commit containing
