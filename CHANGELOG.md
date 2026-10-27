@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Make staging test commits deterministic across clock boundaries so owed-history
+  recovery checks do not fail when fixture creation crosses a second.
+
 - Keep test assertion output with Cargo diagnostics in CI log tails while
   preserving the test command's failure status.
 
