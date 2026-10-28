@@ -11,7 +11,7 @@ use std::time::Duration;
 use nostr_sdk::prelude::{Timestamp, Url};
 
 use crate::blossom::index::{DueWork, Index, IndexEffect, RefusedEntry, WorkItem};
-use crate::blossom::policy::{admit, pool_for, Admission};
+use crate::blossom::policy::pool_for;
 use crate::blossom::server::{
     blob_url_on, BlobDescriptor, BlossomError, BlossomServer, ClaimOutcome, Permanent,
     ReleaseOutcome, Retryable,
@@ -161,6 +161,12 @@ impl From<Attempt> for Report {
 struct Source {
     url: Url,
     host: String,
+}
+
+#[derive(Clone, Copy)]
+struct TransferLimit {
+    cap: u64,
+    bytes: u64,
 }
 
 enum Step {
@@ -362,28 +368,39 @@ impl Retainer {
             return self.refuse(sha, RefusalReason::SizeCap, now).await;
         }
         let pool = pool_for(reasons.iter().map(|reason| reason.author_role));
-        let allowance = self.index.policy().plans.default_plan().allowance(pool);
-        let usage = self.index.pool_usage(pool).await?;
-        if let Admission::Refuse(pool) = admit(pool, &usage, allowance, estimate) {
-            let entry = RefusedEntry {
-                usage_at_refusal: usage.bytes,
-                estimate,
-                examined_at: now,
-            };
-            let effects = self
-                .index
-                .set_outcome(
-                    sha,
-                    Outcome::refused(RefusalReason::Allowance(pool), now),
-                    Some(entry),
-                    now,
-                )
-                .await?;
-            return Ok(Report {
-                attempt: Attempt::RefusedAllowance(pool),
-                effects,
-            });
-        }
+        // Reserve as much of the class cap as fits. If only the declared
+        // estimate fits, enforce the reserved byte limit before uploading.
+        let reservation = match self
+            .index
+            .reserve(sha, pool, estimate, known.unwrap_or(cap))
+            .await?
+        {
+            Ok(reservation) => reservation,
+            Err(usage) => {
+                let entry = RefusedEntry {
+                    usage_at_refusal: usage.bytes,
+                    estimate,
+                    examined_at: now,
+                };
+                let effects = self
+                    .index
+                    .set_outcome(
+                        sha,
+                        Outcome::refused(RefusalReason::Allowance(pool), now),
+                        Some(entry),
+                        now,
+                    )
+                    .await?;
+                return Ok(Report {
+                    attempt: Attempt::RefusedAllowance(pool),
+                    effects,
+                });
+            }
+        };
+        let limit = TransferLimit {
+            cap,
+            bytes: reservation.budget,
+        };
         if item.origin == WorkOrigin::Backfill && head.is_none() {
             if let Err(delay) = self.limiter.spend_backfill_bytes(estimate) {
                 return self
@@ -393,14 +410,14 @@ impl Retainer {
         }
 
         if head.is_some() {
-            return self.claim_present(sha, item, &reasons, cap, now).await;
+            return self.claim_present(sha, item, &reasons, limit, now).await;
         }
         match self
-            .retain_from_sources(sha, item.clone(), &reasons, cap, now)
+            .retain_from_sources(sha, item.clone(), &reasons, limit, now)
             .await?
         {
             Step::Done(report) => Ok(report),
-            Step::Present => self.claim_present(sha, item, &reasons, cap, now).await,
+            Step::Present => self.claim_present(sha, item, &reasons, limit, now).await,
         }
     }
 
@@ -411,9 +428,10 @@ impl Retainer {
         sha: Sha256,
         item: WorkItem,
         reasons: &[Reference],
-        cap: u64,
+        limit: TransferLimit,
         now: Timestamp,
     ) -> anyhow::Result<Report> {
+        let cap = limit.cap;
         let _permit = match self.limiter.keeper() {
             Ok(permit) => permit,
             Err(delay) => {
@@ -432,7 +450,7 @@ impl Retainer {
                 Ok(ClaimOutcome::NotPresent) => {
                     // Gone between HEAD and claim: treat as absent.
                     return match self
-                        .retain_from_sources(sha, item.clone(), reasons, cap, now)
+                        .retain_from_sources(sha, item.clone(), reasons, limit, now)
                         .await?
                     {
                         Step::Done(report) => Ok(report),
@@ -554,9 +572,10 @@ impl Retainer {
         sha: Sha256,
         mut item: WorkItem,
         reasons: &[Reference],
-        cap: u64,
+        limit: TransferLimit,
         now: Timestamp,
     ) -> anyhow::Result<Step> {
+        let cap = limit.cap;
         let candidates = self.candidates(sha, reasons);
         if candidates.is_empty() {
             return Ok(Step::Done(
@@ -593,8 +612,9 @@ impl Retainer {
                     ))
                 }
             };
-            let mut reupload =
-                !self.server.configured().mirror || self.limiter.is_liar(&source.host);
+            let mut reupload = !self.server.configured().mirror
+                || self.limiter.is_liar(&source.host)
+                || limit.bytes < cap;
             let mut claimed = None;
             let cautious = self.caution.lock().expect("caution lock").is_cautious(now);
             if !reupload && cautious {
@@ -620,7 +640,11 @@ impl Retainer {
             }
 
             let result = if reupload {
-                match self.server.fetch_source(sha, &source.url, cap).await {
+                match self
+                    .server
+                    .fetch_source(sha, &source.url, limit.bytes)
+                    .await
+                {
                     Ok(body) => {
                         drop(permit);
                         self.server
@@ -634,6 +658,28 @@ impl Retainer {
                             tracing::warn!(host = %source.host, "Blossom source host served more than it claimed; re-uploading from it from now on");
                         }
                         if error.is_permanent(Permanent::SourceTooLarge) {
+                            if limit.bytes < cap {
+                                let pool =
+                                    pool_for(reasons.iter().map(|reason| reason.author_role));
+                                let usage = self.index.pool_usage(pool).await?;
+                                let effects = self
+                                    .index
+                                    .set_outcome(
+                                        sha,
+                                        Outcome::refused(RefusalReason::Allowance(pool), now),
+                                        Some(RefusedEntry {
+                                            usage_at_refusal: usage.bytes,
+                                            estimate: limit.bytes.saturating_add(1),
+                                            examined_at: now,
+                                        }),
+                                        now,
+                                    )
+                                    .await?;
+                                return Ok(Step::Done(Report {
+                                    attempt: Attempt::RefusedAllowance(pool),
+                                    effects,
+                                }));
+                            }
                             return Ok(Step::Done(
                                 self.refuse(sha, RefusalReason::SizeCap, now).await?,
                             ));
@@ -1538,5 +1584,54 @@ pub(crate) mod tests {
         assert!(caution.is_cautious(at(HOUR + 1)));
         assert!(caution.is_cautious(at(HOUR + 1 + DAY - 1)));
         assert!(!caution.is_cautious(at(HOUR + 1 + DAY)));
+    }
+    #[tokio::test]
+    async fn review_declared_size_cannot_overfill_pool() {
+        let h = harness(ServerCapabilities::ALL);
+        for (i, bytes) in [(1, &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[..]), (2, &b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"[..]), (3, &b"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"[..])] {
+            let (sha, source) = h.source(&format!("host{i}.example"), bytes);
+            h.serve(sha, vec![source], AuthorRole::Other, Some(bytes.len() as u64)).await;
+            assert_eq!(h.run_one().await, Attempt::Mirrored);
+        }
+        let (sha, source) = h.source("last.example", &[7u8; 100]);
+        h.serve(sha, vec![source], AuthorRole::Other, Some(1)).await;
+        assert_eq!(
+            h.run_one().await,
+            Attempt::RefusedAllowance(Pool::NonMember)
+        );
+        assert!(!h.server.keeper_owns(sha));
+        assert!(h.index.pool_usage(Pool::NonMember).await.unwrap().bytes <= 300);
+    }
+
+    #[tokio::test]
+    async fn review_concurrent_admission_reserves_pool() {
+        let mut h = harness(ServerCapabilities::ALL);
+        h.index = Index::new(
+            Arc::new(crate::blossom::index::lmdb::LmdbIndex::open_temporary().unwrap()),
+            IndexPolicy {
+                plans: PlanBook::single(small_plan()),
+                classes: Default::default(),
+            },
+        );
+        h.retainer.index = h.index.clone();
+        for byte in 1..=4 {
+            let bytes: &'static [u8] = Box::leak(vec![byte; 100].into_boxed_slice());
+            let (sha, source) = h.source(&format!("host{byte}.example"), bytes);
+            h.serve(sha, vec![source], AuthorRole::Other, Some(100))
+                .await;
+        }
+        let due = h
+            .index
+            .dequeue_due(h.now(), 4, 0, 0, h.now())
+            .await
+            .unwrap();
+        let results = futures_util::future::join_all(
+            due.into_iter().map(|work| h.retainer.run(work, h.now())),
+        )
+        .await;
+        for result in results {
+            result.unwrap();
+        }
+        assert!(h.index.pool_usage(Pool::NonMember).await.unwrap().bytes <= 300);
     }
 }

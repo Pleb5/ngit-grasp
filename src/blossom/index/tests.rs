@@ -948,3 +948,99 @@ async fn review_refused_walk_reaches_smaller_blob() {
         "smaller blob is permanently hidden behind the first refusal"
     );
 }
+
+#[tokio::test]
+async fn reservations_share_capacity_and_return_it_on_drop() {
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy {
+            plans: PlanBook::single(plan),
+            classes: Default::default(),
+        },
+    );
+    let first = index
+        .reserve(sha(1), Pool::NonMember, 60, 60)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+    let clone = index.clone();
+    assert!(clone
+        .reserve(sha(2), Pool::NonMember, 41, 41)
+        .await
+        .unwrap()
+        .is_err());
+    let second = clone
+        .reserve(sha(2), Pool::NonMember, 40, 40)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+    drop(first);
+    assert!(index
+        .reserve(sha(3), Pool::NonMember, 60, 60)
+        .await
+        .unwrap()
+        .is_ok());
+    drop(second);
+    assert!(index
+        .reserve(sha(4), Pool::NonMember, 100, 100)
+        .await
+        .unwrap()
+        .is_ok());
+    assert_eq!(usage(&index, Pool::NonMember).await.bytes, 0);
+}
+
+#[tokio::test]
+async fn reservation_still_counts_after_concurrent_uncharge() {
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy {
+            plans: PlanBook::single(plan),
+            classes: Default::default(),
+        },
+    );
+    let author = Keys::generate().public_key();
+    index
+        .record(
+            vec![served(sha(1), event(1), author, AuthorRole::Other, 100)],
+            ts(100),
+            WorkOrigin::Live,
+        )
+        .await
+        .unwrap();
+    index
+        .set_ownership(
+            sha(1),
+            Ownership::Owned { since: ts(100) },
+            Some(100),
+            ts(100),
+        )
+        .await
+        .unwrap();
+    let reservation = index
+        .reserve(sha(1), Pool::NonMember, 100, 100)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+    index
+        .set_ownership(sha(1), Ownership::NotOwned, None, ts(101))
+        .await
+        .unwrap();
+    assert!(index
+        .reserve(sha(2), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .is_err());
+    drop(reservation);
+    assert!(index
+        .reserve(sha(2), Pool::NonMember, 100, 100)
+        .await
+        .unwrap()
+        .is_ok());
+}

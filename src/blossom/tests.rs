@@ -832,7 +832,7 @@ async fn refused_for_allowance_retries_when_usage_drops() {
     world.advance(60); // The previous examination still observes the retry interval.
     let report = world.tick().await;
     assert_eq!(report.refused_requeued, 1);
-    assert_eq!(report.count(Attempt::Mirrored), 1);
+    assert_eq!(report.count(Attempt::Reuploaded), 1);
     assert!(world.server.keeper_owns(refused));
     assert_eq!(
         world.blob(refused).await.unwrap().outcome,

@@ -17,8 +17,8 @@ pub mod lmdb;
 pub mod memory;
 
 use std::any::Any;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nostr_sdk::prelude::{EventId, PublicKey, Timestamp};
@@ -893,6 +893,32 @@ impl<'a> Tx<'a> {
 pub struct Index {
     store: Arc<dyn BlobIndex>,
     policy: Arc<IndexPolicy>,
+    reservations: Arc<Mutex<Reservations>>,
+}
+
+/// Capacity held for the lifetime of a retain attempt. Dropping an attempt,
+/// including cancellation, returns its capacity. Durable ownership charges
+/// replace this reservation before a successful attempt returns.
+pub struct Reservation {
+    state: Arc<Mutex<Reservations>>,
+    id: u64,
+    pub budget: u64,
+}
+
+#[derive(Default)]
+struct Reservations {
+    next_id: u64,
+    active: BTreeMap<u64, (Sha256, Pool, u64)>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .expect("reservation lock")
+            .active
+            .remove(&self.id);
+    }
 }
 
 /// A lease long enough for any one attempt; a crash mid-attempt re-runs the
@@ -904,7 +930,66 @@ impl Index {
         Self {
             store,
             policy: Arc::new(policy),
+            reservations: Arc::new(Mutex::new(Reservations::default())),
         }
+    }
+
+    /// Reserve capacity atomically with reading live charges. The transaction
+    /// prevents a charge mutation racing the check; the mutex covers other
+    /// attempts through every clone of this index.
+    pub async fn reserve(
+        &self,
+        sha: Sha256,
+        pool: Pool,
+        bytes: u64,
+        cap: u64,
+    ) -> anyhow::Result<Result<Reservation, PoolUsage>> {
+        anyhow::ensure!(bytes <= cap, "reservation estimate exceeds cap");
+        let state = self.reservations.clone();
+        self.write(move |tx| {
+            let mut reserved = state.lock().expect("reservation lock");
+            let charged_bytes = |sha, pool| -> anyhow::Result<u64> {
+                Ok(tx
+                    .view()
+                    .blob(sha)?
+                    .and_then(|blob| blob.charged)
+                    .filter(|(charged_pool, _)| *charged_pool == pool)
+                    .map_or(0, |(_, bytes)| bytes))
+            };
+            let mut usage = tx.view().pool_usage(pool)?;
+            for (other_sha, other_pool, budget) in reserved.active.values() {
+                if *other_pool == pool {
+                    // Charge removal must not free capacity protected by an
+                    // active attempt. Recompute overlap in this transaction.
+                    usage.bytes = usage
+                        .bytes
+                        .saturating_add(budget.saturating_sub(charged_bytes(*other_sha, pool)?));
+                }
+            }
+            let charged = charged_bytes(sha, pool)?;
+            let additional = bytes.saturating_sub(charged);
+            let allowance = tx.policy.plans.default_plan().allowance(pool);
+            if matches!(
+                crate::blossom::policy::admit(pool, &usage, allowance, additional),
+                crate::blossom::policy::Admission::Refuse(_)
+            ) {
+                return Ok(Err(usage));
+            }
+            let budget = cap.min(allowance.map_or(u64::MAX, |limit| {
+                limit.saturating_sub(usage.bytes).saturating_add(charged)
+            }));
+            let id = reserved.next_id;
+            reserved.next_id = id
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("reservation id exhausted"))?;
+            reserved.active.insert(id, (sha, pool, budget));
+            Ok(Ok(Reservation {
+                state: state.clone(),
+                id,
+                budget,
+            }))
+        })
+        .await
     }
 
     pub fn policy(&self) -> &IndexPolicy {

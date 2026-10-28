@@ -609,13 +609,20 @@ Rules:
 
 - A blob is charged once, to one pool, for its keeper-server-reported size, from
   the moment ownership becomes `Owned` until it becomes `NotOwned`.
-- Admission is checked once per retain attempt before any transfer, with the
-  keeper server size from `head`, else the source `Content-Length`, else the declared
-  size, else the class cap. Refusal records `Outcome::Refused(Allowance(pool))`
-  on the blob and its references and enqueues nothing; the refused table
-  drives retries. Each refused attempt has already spent a `head` under the
-  keeper server limiter, so refusals count against outbound rate limits like any
-  other attempt.
+- Admission checks the keeper's `HEAD` size, otherwise the declaration, otherwise
+  the class cap, and atomically reserves capacity against live charges plus
+  other attempts. Absent blobs reserve up to the class cap or available pool
+  capacity, whichever is smaller. If that reservation is below the class cap,
+  the source must be fetched with a strict reserved-byte limit before upload;
+  a declaration alone never authorizes an unbounded mirror. Exceeding that
+  limit refuses for allowance, with the next byte as the minimum retry estimate.
+  Clones of the index share reservation guards; guards return capacity on every
+  exit, including cancellation. Successful ownership is charged at the verified
+  actual size before its reservation is dropped. Reservations are process-local;
+  restart recovery uses the existing work leases and ownership reconciliation.
+  Provider-side mirrors exceeding the class cap are still charged for their
+  actual bytes until their compensating release succeeds; those oversize bytes
+  and pool migrations can exceed an allowance.
 - Refused retries use a persistent cyclic walk across both pools, examining at
   most `sweep_batch` rows per tick and advancing past entries that cannot fit.
   A blob is examined no more often than `refused_retry_min_secs` (default 3600).
@@ -907,8 +914,8 @@ Start
  ├─ head(sha)
  │    ├─ Err retryable → Backoff
  │    ├─ Ok(Some(head)) → size = head.size → Admission
- │    └─ Ok(None)        → size = best estimate → Admission
- ├─ Admission: class cap check, then pool admit(size)
+ │    └─ Ok(None)        → size = declared size or class cap → Admission
+ ├─ Admission: class cap check, then reserve pool capacity(size)
  │    ├─ size > cap       → Refused(SizeCap), stop
  │    └─ Refuse(pool)     → Refused(Allowance(pool)), refused row, stop
  ├─ Present on keeper server
@@ -1047,7 +1054,7 @@ Instead the module watches for the symptom and changes mode:
 
 | Mode | Entered when | Behaviour |
 | --- | --- | --- |
-| Normal (default) | start, or 24 h after the last oversize outcome | `mirror` straight away; declared size used only for the pool admission estimate |
+| Normal (default) | start, or 24 h after the last oversize outcome | reserve capacity, then `mirror`; bounded re-upload if less than the class cap fits |
 | Cautious | three `Refused(SizeCap)` outcomes after transfer within one hour | Before any `mirror`, `HEAD` the source. `Content-Length` within the cap → `mirror`. Over the cap → `Refused(SizeCap)` without transfer. Missing → use the re-upload path, which enforces the cap while streaming. |
 | Liar host (per host, permanent until restart) | a source host whose `HEAD` or `Content-Length` claimed a size within the cap and whose body then exceeded it, in either mode | Every source on that host uses the re-upload path, where the relay sees the bytes and stops at the cap; the host can no longer make the keeper server download anything. |
 
@@ -1424,9 +1431,9 @@ the section it names.
   `Limiter::keeper_pressure`. Reading the purgatory throttle's cgroup
   snapshot and calling it is left to work package 3, which owns wiring.
 - **Admission (5.3).** `admit` takes the pool so a refusal can name it.
-  Without a keeper size or declared size the estimate is the class cap, so
-  a nearly full pool refuses unknown-size blobs until a declared size or
-  `HEAD` shows they fit.
+  Attempts reserve capacity atomically. When less than the class cap fits,
+  a declared size can admit a bounded fetch and upload, but never an unbounded
+  mirror. Actual uploaded bytes cannot exceed the reservation.
 - **Refused retries (5.3).** A refused blob is re-examined when its pool
   dropped by its estimate since the refusal or it now fits the allowance.
 - **Reconciliation (9.1).** A blob retained after the listing was taken is
