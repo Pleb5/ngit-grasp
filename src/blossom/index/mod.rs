@@ -387,6 +387,10 @@ impl<'a> Tx<'a> {
     }
 
     pub fn put_blob(&mut self, blob: &BlobRecord) -> anyhow::Result<()> {
+        // A partial sum cannot survive a change to a row it may have read.
+        if self.view().blob(blob.sha256)?.and_then(|old| old.charged) != blob.charged {
+            self.delete_meta(meta::USAGE_REBUILD)?;
+        }
         self.put(Table::Blobs, &codec::blob_key(blob.sha256), blob)
     }
 

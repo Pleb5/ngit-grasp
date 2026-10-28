@@ -815,3 +815,45 @@ async fn review_releasing_keeps_charge_until_delete_succeeds() {
         .unwrap();
     assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
 }
+
+#[tokio::test]
+async fn review_usage_rebuild_with_interleaved_release() {
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy::default(),
+    );
+    let author = Keys::generate().public_key();
+    for byte in 1..=2 {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    100,
+                )],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(byte),
+                Ownership::Owned { since: ts(100) },
+                Some(100),
+                ts(100),
+            )
+            .await
+            .unwrap();
+    }
+    index.put_meta(meta::USAGE_DIRTY, true).await.unwrap();
+    index.rebuild_usage_step(1).await.unwrap();
+    index
+        .set_ownership(sha(1), Ownership::NotOwned, None, ts(101))
+        .await
+        .unwrap();
+    while index.rebuild_usage_step(1).await.unwrap() {}
+    assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
+}

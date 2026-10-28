@@ -1445,6 +1445,10 @@ the section it names.
   a loopback stub; against `nak serve --blossom` the test asserts that nak
   accepts the keeper's upload and delete tokens.
 
+Usage rebuilding discards its partial cursor whenever a blob charge changes.
+Each batch and charge mutation is transactional, so the final totals can only
+replace live totals after a complete walk without intervening charge changes.
+
 ## Related documentation
 
 - [Blossom Blob Retention: Design](blossom-retention-design.md)
