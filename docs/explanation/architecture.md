@@ -512,7 +512,7 @@ pub struct Purgatory {
    - Concurrent creators reuse an atomically installed thin view only when its
      identifier family and object format match; existing refs are never replaced
    - Announcement promoted to database only when git data proves content exists
-   - Two-phase soft expiry: bare repo deleted at 30 min, event retained 24h for revival
+   - Two-phase soft expiry: unadmitted view deleted at 30 min, event retained 24h for revival
    - De-list replacements evict an owner's entry only when they win NIP-01
      ordering: later timestamp, or lower event ID at the same timestamp.
 
@@ -710,7 +710,7 @@ Configuration is loaded via **clap CLI > environment variables > .env > defaults
    └─ SyncManager upgrades to Full sync level
                 ↓
 7. If no git data within 30 minutes:
-   ├─ Bare repo deleted (soft expiry)
+   ├─ Unadmitted view deleted (soft expiry)
    ├─ Event retained 24h for potential revival
    └─ Eventually discarded if no git data arrives
 ```

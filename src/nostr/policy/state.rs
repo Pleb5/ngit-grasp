@@ -63,6 +63,12 @@ impl StatePolicy {
         let state =
             RepositoryState::from_event(event.clone()).context("Failed to parse state event")?;
 
+        let _activity = self
+            .ctx
+            .purgatory
+            .announcement_activity(&state.identifier)
+            .await;
+
         // Duplicate check in purgatory
         if self
             .ctx

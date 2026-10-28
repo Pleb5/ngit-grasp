@@ -206,7 +206,7 @@ pub struct AnnouncementPurgatoryEntry {
     #[serde(skip, default = "instant_now")]
     pub expires_at: Instant,
 
-    /// Whether the bare repo has been deleted (soft expiry)
+    /// Whether initial expiry completed (the view may be protected by admission).
     pub soft_expired: bool,
 }
 

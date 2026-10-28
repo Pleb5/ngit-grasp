@@ -663,6 +663,7 @@ pub async fn handle_receive_pack(
     promotion_hooks: Option<Arc<dyn PurgatoryPromotionHooks>>,
     metrics: Option<Arc<Metrics>>,
 ) -> Result<Response<GitResponseBody>, GitError> {
+    let announcement_activity = purgatory.announcement_activity(identifier).await;
     debug!("Handling receive-pack for {:?}", repo_path);
 
     if !repo_path.exists() {
@@ -836,6 +837,7 @@ pub async fn handle_receive_pack(
     let git_data_path = git_data_path.to_owned();
 
     tokio::spawn(async move {
+        let _announcement_activity = announcement_activity;
         // Own the subprocess and verification locks together before the first
         // upload await. Cancellation must stop Git before those locks release.
         stream_receive_pack_output(
