@@ -1044,3 +1044,148 @@ async fn reservation_still_counts_after_concurrent_uncharge() {
         .unwrap()
         .is_ok());
 }
+
+#[tokio::test]
+async fn usage_rebuild_finishes_while_scanned_charges_change() {
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy::default(),
+    );
+    let author = Keys::generate().public_key();
+    for byte in 1..=3 {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    100,
+                )],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(byte),
+                Ownership::Owned { since: ts(100) },
+                Some(100),
+                ts(100),
+            )
+            .await
+            .unwrap();
+    }
+    index.put_meta(meta::USAGE_DIRTY, true).await.unwrap();
+    for step in 0..5 {
+        index.rebuild_usage_step(1).await.unwrap();
+        index
+            .set_ownership(
+                sha(1),
+                Ownership::Owned { since: ts(100) },
+                Some(101 + step),
+                ts(100),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(!index
+        .meta::<bool>(meta::USAGE_DIRTY)
+        .await
+        .unwrap()
+        .unwrap_or(false));
+    assert_eq!(usage(&index, Pool::NonMember).await.bytes, 305);
+}
+
+#[tokio::test]
+async fn usage_rebuild_tracks_insertions_and_pool_migrations_behind_cursor() {
+    for store in [
+        Arc::new(super::memory::MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let index = Index::new(store, IndexPolicy::default());
+        let author = Keys::generate().public_key();
+        for byte in 1..=3 {
+            index
+                .record(
+                    vec![served(
+                        sha(byte),
+                        event(byte),
+                        author,
+                        AuthorRole::Other,
+                        100,
+                    )],
+                    ts(100),
+                    WorkOrigin::Live,
+                )
+                .await
+                .unwrap();
+            index
+                .set_ownership(
+                    sha(byte),
+                    Ownership::Owned { since: ts(100) },
+                    Some(100),
+                    ts(100),
+                )
+                .await
+                .unwrap();
+        }
+        index.put_meta(meta::USAGE_DIRTY, true).await.unwrap();
+        index.rebuild_usage_step(1).await.unwrap();
+        // A new charge before the cursor must be included without a rewind.
+        index
+            .record(
+                vec![served(sha(0), event(0), author, AuthorRole::Other, 100)],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(0),
+                Ownership::Owned { since: ts(100) },
+                Some(50),
+                ts(100),
+            )
+            .await
+            .unwrap();
+        // A counted charge changes pools; an unscanned charge disappears.
+        index
+            .record(
+                vec![served(sha(1), event(4), author, AuthorRole::Member, 100)],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(sha(2), Ownership::NotOwned, None, ts(100))
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            index.rebuild_usage_step(1).await.unwrap();
+        }
+        assert!(!index
+            .meta::<bool>(meta::USAGE_DIRTY)
+            .await
+            .unwrap()
+            .unwrap_or(false));
+        assert_eq!(
+            usage(&index, Pool::Member).await,
+            PoolUsage {
+                bytes: 100,
+                blobs: 1
+            }
+        );
+        assert_eq!(
+            usage(&index, Pool::NonMember).await,
+            PoolUsage {
+                bytes: 150,
+                blobs: 2
+            }
+        );
+        check(&index, ts(100)).await;
+    }
+}

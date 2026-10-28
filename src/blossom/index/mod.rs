@@ -387,9 +387,25 @@ impl<'a> Tx<'a> {
     }
 
     pub fn put_blob(&mut self, blob: &BlobRecord) -> anyhow::Result<()> {
-        // A partial sum cannot survive a change to a row it may have read.
-        if self.view().blob(blob.sha256)?.and_then(|old| old.charged) != blob.charged {
-            self.delete_meta(meta::USAGE_REBUILD)?;
+        let previous = self.view().blob(blob.sha256)?.and_then(|old| old.charged);
+        if previous != blob.charged {
+            if let Some(mut cursor) = self.view().meta::<UsageCursor>(meta::USAGE_REBUILD)? {
+                if cursor
+                    .after
+                    .as_ref()
+                    .is_some_and(|after| codec::blob_key(blob.sha256) <= *after)
+                {
+                    // Rows behind the cursor already contributed to the partial
+                    // sum. Apply their delta atomically instead of restarting.
+                    if let Some((pool, bytes)) = previous {
+                        cursor.pool_mut(pool).uncharge(bytes);
+                    }
+                    if let Some((pool, bytes)) = blob.charged {
+                        cursor.pool_mut(pool).charge(bytes);
+                    }
+                    self.put_meta(meta::USAGE_REBUILD, &cursor)?;
+                }
+            }
         }
         self.put(Table::Blobs, &codec::blob_key(blob.sha256), blob)
     }
@@ -1700,3 +1716,12 @@ struct UsageCursor {
 
 #[cfg(test)]
 pub mod tests;
+
+impl UsageCursor {
+    fn pool_mut(&mut self, pool: Pool) -> &mut PoolUsage {
+        match pool {
+            Pool::Member => &mut self.member,
+            Pool::NonMember => &mut self.non_member,
+        }
+    }
+}

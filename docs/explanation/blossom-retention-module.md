@@ -1451,9 +1451,11 @@ the section it names.
   a loopback stub; against `nak serve --blossom` the test asserts that nak
   accepts the keeper's upload and delete tokens.
 
-Usage rebuilding discards its partial cursor whenever a blob charge changes.
-Each batch and charge mutation is transactional, so the final totals can only
-replace live totals after a complete walk without intervening charge changes.
+Usage rebuilding applies charge deltas to its partial totals whenever a row
+at or behind the cursor changes, in the same transaction as the live charge.
+Rows ahead of the cursor are counted when reached. The cursor keeps advancing
+under concurrent accounting changes, and the final totals reflect both the walk
+and all changes to rows already scanned.
 
 Overlapping author holds append durable jobs behind the active VANISH cursor.
 Completing a batch promotes the next job atomically, so callers and the sweep
