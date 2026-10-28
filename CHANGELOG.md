@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.10] - 2026-10-28
+
 ### Security
 
 - Update `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.11 to reject
