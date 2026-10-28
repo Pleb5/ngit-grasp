@@ -1173,7 +1173,7 @@ impl Index {
     }
 
     /// Claim only after a keeper permit is available, fencing other recoverers
-    /// and the abandoned worker before issuing a cleanup request.
+    /// and the abandoned worker before retrying retention or cleaning up.
     pub async fn claim_reservation_recovery(
         &self,
         sha: Sha256,

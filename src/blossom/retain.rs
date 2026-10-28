@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::{Timestamp, Url};
 
-use crate::blossom::index::{DueWork, Index, IndexEffect, RefusedEntry, ReserveResult, WorkItem};
+use crate::blossom::index::{
+    DueWork, Index, IndexEffect, RefusedEntry, Reservation, ReserveResult, WorkItem,
+};
 use crate::blossom::policy::pool_for;
 use crate::blossom::server::{
     blob_url_on, BlobDescriptor, BlossomError, BlossomServer, ClaimOutcome, Permanent,
@@ -214,10 +216,22 @@ impl Retainer {
 
     /// Run one leased item.
     pub async fn run(&self, work: DueWork, now: Timestamp) -> anyhow::Result<AttemptReport> {
+        self.run_with_reservation(work, now, None).await
+    }
+
+    async fn run_with_reservation(
+        &self,
+        work: DueWork,
+        now: Timestamp,
+        reservation: Option<Reservation>,
+    ) -> anyhow::Result<AttemptReport> {
         let started = tokio::time::Instant::now();
         let attempt = async {
             match work.kind {
-                WorkKind::Retain => self.retain(work.sha256, work.item.clone(), now).await,
+                WorkKind::Retain => {
+                    self.retain(work.sha256, work.item.clone(), now, reservation)
+                        .await
+                }
                 WorkKind::Release => self.release(work.sha256, work.item.clone(), now).await,
                 WorkKind::Verify => self.verify(work.sha256, work.item.clone(), now).await,
             }
@@ -247,8 +261,8 @@ impl Retainer {
         })
     }
 
-    /// Reconcile abandoned attempts with a compensating DELETE. Public HEAD
-    /// cannot establish absence of keeper ownership, so it never frees quota.
+    /// Retry wanted blobs with their existing capacity. Only unwanted blobs
+    /// need compensating DELETE; public HEAD alone never frees quota.
     pub async fn recover_reservations(
         &self,
         now: Timestamp,
@@ -263,6 +277,20 @@ impl Retainer {
             let Some(reservation) = self.index.claim_reservation_recovery(sha, candidate.id, now).await? else {
                 return Ok(Vec::new());
             };
+            if self.load(sha, now).await?.is_some_and(|(blob, reasons)| {
+                !reasons.is_empty() && !blob.outcome.is_size_cap()
+            }) {
+                // The new generation fences the abandoned attempt. Keep its
+                // capacity while the normal claim/fallback path confirms ownership.
+                drop(_permit);
+                let report = self.run_with_reservation(
+                    DueWork { sha256: sha, kind: WorkKind::Retain, item: WorkItem::new(WorkOrigin::Reconcile) },
+                    now,
+                    Some(reservation),
+                ).await?;
+                crate::blossom::metrics::record_attempt(&report);
+                return Ok(report.effects);
+            }
             if reservation.uncertain {
                 match self.server.release(sha).await {
                     Ok(ReleaseOutcome::Released | ReleaseOutcome::NotOwned) => {}
@@ -393,11 +421,20 @@ impl Retainer {
             .unwrap_or(u64::MAX)
     }
 
-    async fn retain(&self, sha: Sha256, item: WorkItem, now: Timestamp) -> anyhow::Result<Report> {
+    async fn retain(
+        &self,
+        sha: Sha256,
+        item: WorkItem,
+        now: Timestamp,
+        reservation: Option<Reservation>,
+    ) -> anyhow::Result<Report> {
         let Some((blob, reasons)) = self.load(sha, now).await? else {
             return Ok(Attempt::Dropped.into());
         };
-        if reasons.is_empty() || blob.outcome.is_size_cap() || blob.ownership.is_owned() {
+        if reasons.is_empty()
+            || blob.outcome.is_size_cap()
+            || (blob.ownership.is_owned() && reservation.is_none())
+        {
             let effects = self.index.complete(sha, WorkKind::Retain, now).await?;
             return Ok(Report {
                 attempt: Attempt::Dropped,
@@ -440,11 +477,15 @@ impl Retainer {
         let pool = pool_for(reasons.iter().map(|reason| reason.author_role));
         // Reserve as much of the class cap as fits. If only the declared
         // estimate fits, enforce the reserved byte limit before uploading.
-        let reservation = match self
-            .index
-            .reserve(sha, pool, estimate, known.unwrap_or(cap), now)
-            .await?
-        {
+        let admission = match reservation {
+            Some(reservation) => ReserveResult::Ready(reservation),
+            None => {
+                self.index
+                    .reserve(sha, pool, estimate, known.unwrap_or(cap), now)
+                    .await?
+            }
+        };
+        let reservation = match admission {
             ReserveResult::Ready(reservation) => reservation,
             ReserveResult::Busy => {
                 return self
@@ -477,7 +518,7 @@ impl Retainer {
             started: tokio::time::Instant::now(),
             at: now,
             cap,
-            bytes: reservation.budget,
+            bytes: reservation.budget.min(cap),
         };
         let result = self
             .retain_reserved(sha, item, &reasons, limit, head.is_some(), now)
@@ -1793,7 +1834,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn successful_upload_failed_head_keeps_capacity_until_cleanup() {
+    async fn successful_upload_failed_head_keeps_capacity_through_retry() {
         let h = harness(ServerCapabilities::NONE);
         fill_two_blobs(&h).await;
         let (sha, source) = h.source("uncertain.example", &[33u8; 100]);
@@ -1818,11 +1859,11 @@ pub(crate) mod tests {
                 .unwrap(),
             ReserveResult::Full(_)
         ));
-        // Expiry alone, and a failed compensating DELETE, must not free bytes.
+        // Expiry alone, and another failed verification, must not free bytes.
         h.advance(crate::blossom::index::LEASE_SECS);
         h.server.fail(
-            Op::Release,
-            BlossomError::permanent(Permanent::Unauthorized, "no"),
+            Op::Head,
+            BlossomError::retryable(Retryable::Timeout, "still unavailable", false),
         );
         h.retainer.recover_reservations(h.now(), 10).await.unwrap();
         assert!(h.server.keeper_owns(sha));
@@ -1835,14 +1876,14 @@ pub(crate) mod tests {
         ));
         h.advance(crate::blossom::index::LEASE_SECS);
         h.retainer.recover_reservations(h.now(), 10).await.unwrap();
-        assert!(!h.server.keeper_owns(sha));
+        assert!(h.server.keeper_owns(sha));
+        assert_eq!(h.server.count(Op::Release), 0);
         assert!(h
             .index
             .read(move |view| view.reservation(sha))
             .await
             .unwrap()
             .is_none());
-        assert_eq!(h.run_one().await, Attempt::Reuploaded);
         assert_eq!(
             h.index.pool_usage(Pool::NonMember).await.unwrap().bytes,
             300
@@ -1919,7 +1960,7 @@ pub(crate) mod tests {
                 h.run_one(),
             )
             .await
-            .expect("attempt must end before recovery can DELETE");
+            .expect("attempt must end before recovery takes over");
             assert_eq!(report, Attempt::Backoff);
             assert_eq!(started.elapsed(), ATTEMPT_TIMEOUT);
             assert!(started.elapsed().as_secs() < crate::blossom::index::LEASE_SECS);
@@ -1944,13 +1985,61 @@ pub(crate) mod tests {
             assert_eq!(h.server.count(Op::Release), 0);
             h.advance(reservation.recover_after.as_secs() - h.now().as_secs());
             h.retainer.recover_reservations(h.now(), 10).await.unwrap();
-            assert_eq!(h.server.count(Op::Release), 1);
-            assert!(!h.server.keeper_owns(sha));
-            assert_eq!(h.run_one().await, Attempt::Reuploaded);
+            assert_eq!(h.server.count(Op::Release), 0);
+            assert!(h.server.keeper_owns(sha));
             assert_eq!(
                 h.index.pool_usage(Pool::NonMember).await.unwrap().bytes,
                 300
             );
+        }
+    }
+    #[tokio::test]
+    async fn recovery_preserves_only_wanted_copy_after_restart() {
+        for caps in [
+            ServerCapabilities::ALL,
+            ServerCapabilities {
+                hash_short_circuit: false,
+                ..ServerCapabilities::ALL
+            },
+            ServerCapabilities::NONE,
+        ] {
+            let mut h = harness(caps);
+            let user = Keys::generate().public_key();
+            let sha = h.server.user_upload(&b"only copy"[..], user, None);
+            h.serve(sha, vec![], AuthorRole::Other, None).await;
+            h.server.inject(Fault::Pass { op: Op::Head });
+            h.server.fail(
+                Op::Head,
+                BlossomError::retryable(
+                    Retryable::Timeout,
+                    "verification temporarily unavailable",
+                    true,
+                ),
+            );
+            assert_eq!(h.run_one().await, Attempt::Backoff);
+            assert!(h.server.keeper_owns(sha));
+            h.server.user_delete(sha, user);
+            assert!(h.server.has(sha));
+            h.index = Index::new(h.index.store().clone(), h.index.policy().clone());
+            h.retainer.index = h.index.clone();
+            h.retainer.limiter = Arc::new(Limiter::new(LimiterConfig {
+                server_concurrency: 1,
+                server_concurrency_max: 1,
+                ..LimiterConfig::default()
+            }));
+            h.advance(crate::blossom::index::LEASE_SECS);
+            h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+            assert_eq!(h.server.count(Op::Release), 0);
+            assert!(h.server.keeper_owns(sha));
+            assert_eq!(h.blob(sha).await.outcome, Outcome::Retained);
+            assert_eq!(h.index.pool_usage(Pool::NonMember).await.unwrap().bytes, 9);
+            assert!(h
+                .index
+                .read(move |view| view.reservation(sha))
+                .await
+                .unwrap()
+                .is_none());
+            invariants::check(&h.index, h.now()).await;
         }
     }
 }

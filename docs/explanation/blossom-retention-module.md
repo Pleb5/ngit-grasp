@@ -970,8 +970,8 @@ A reservation's 30-minute lease is a recovery deadline, not an expiration of its
 accounting. Each work attempt has a single 25-minute monotonic deadline covering
 all requests, legacy-auth retries, source fallbacks, and final verification.
 Expiry cancels the attempt and schedules backoff without freeing its reservation;
-uncertain capacity remains protected until recovery confirms cleanup. The
-five-minute margin keeps recovery from racing an active client attempt.
+uncertain capacity remains protected until recovery confirms ownership or release.
+The five-minute margin keeps recovery from racing an active client attempt.
 
 Active attempts renew the lease before each ownership mutation, using monotonic
 elapsed time so multi-source attempts do not retain their initial
@@ -982,13 +982,20 @@ and delayed old workers cannot complete or mutate that reservation with an old
 token. The recovery requests run concurrently under the keeper limiter rather
 than waiting through a serial batch with aging leases.
 
-If no ownership mutation started, recovery can discard the reservation safely.
-Otherwise it performs a compensating keeper DELETE, even if public HEAD is
-absent: HEAD cannot establish keeper ownership. A failed or cancelled DELETE
-keeps the reservation and retries after its new lease. Confirmed release removes
-both any old charge and the reservation transactionally, and settles remaining
-references so pending retains can resume. Permanent refusals remain refused.
-Reported ownership converts directly to a charge on successful verification.
+For a blob with live reasons that is not refused for its size cap, recovery
+retries retention using the existing reservation and its new generation token.
+It runs the normal HEAD, claim or fallback, and verification path under the same
+25-minute attempt deadline. It does not DELETE a wanted blob: an uncertain
+operation may already have succeeded, and the keeper may hold the only copy.
+Capacity stays reserved through failed or cancelled retries; confirmed ownership
+converts the reservation directly to a charge. Public HEAD alone does not prove
+keeper ownership.
+
+For an unwanted blob, recovery can discard a reservation safely if no ownership
+mutation started. Otherwise it performs a compensating keeper DELETE, even if
+public HEAD is absent. A failed or cancelled DELETE keeps the reservation and
+retries after its new lease. Confirmed release removes both any old charge and
+the reservation transactionally, and settles remaining references.
 
 Reservation totals count only budget not already covered by a charge in the
 same pool. Every charge change updates that overlap in the same transaction,

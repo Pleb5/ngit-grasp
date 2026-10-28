@@ -1049,9 +1049,9 @@ async fn tick_recovers_an_uncertain_transfer_after_lease_expiry() {
     assert_eq!(world.tick().await.count(Attempt::Backoff), 1);
     assert!(world.server.keeper_owns(sha));
     world.advance(super::index::LEASE_SECS);
-    let report = world.tick().await;
-    assert_eq!(world.server.count(Op::Release), 1);
-    assert_eq!(report.count(Attempt::Mirrored), 1);
+    world.tick().await;
+    assert_eq!(world.server.count(Op::Release), 0);
+    assert_eq!(world.server.count(Op::Claim), 1);
     assert!(world.server.keeper_owns(sha));
     assert!(world
         .retention
