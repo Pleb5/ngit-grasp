@@ -55,6 +55,15 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Inclusive lower bound strictly after one complete key. Appending zero
+/// advances even past an all-0xff key; unlike a prefix bound, it never wraps.
+/// For our fixed-width table keys, no row can equal this longer bound.
+pub fn after_key(key: &[u8]) -> Vec<u8> {
+    let mut next = key.to_vec();
+    next.push(0);
+    next
+}
+
 pub fn event_bytes(id: &EventId) -> [u8; 32] {
     id.to_bytes()
 }
@@ -258,6 +267,15 @@ mod tests {
         assert_eq!(decode::<Row>(&bytes).unwrap(), Row { a: 5 });
         assert!(decode::<Row>(br#"{"v":2,"value":{"a":5}}"#).is_err());
         assert!(decode::<Row>(b"garbage").is_err());
+    }
+
+    #[test]
+    fn after_key_advances_past_the_maximum_key() {
+        assert_eq!(after_key(&[0xff, 0xff]), vec![0xff, 0xff, 0]);
+        for key in [vec![0, 0], vec![1, 0xff], vec![0xff, 0xff]] {
+            assert!(after_key(&key) > key);
+        }
+        assert!(after_key(&[1, 0xff]) < vec![2, 0]);
     }
 
     #[test]

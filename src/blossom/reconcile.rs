@@ -272,7 +272,7 @@ impl Inner {
             .index
             .write(move |tx| {
                 let start = match &after {
-                    Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                    Some(after) => codec::after_key(after),
                     None => Vec::new(),
                 };
                 let blobs = tx.view().blobs_from(&start, batch)?;
@@ -319,7 +319,7 @@ impl Inner {
             .index
             .write(move |tx| {
                 let start = match &after {
-                    Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                    Some(after) => codec::after_key(after),
                     None => Vec::new(),
                 };
                 let rows = tx.view().range(Table::ReconSeen, &start, None, batch)?;
@@ -690,5 +690,85 @@ mod tests {
         assert!(world.server.keeper_owns(sha), "re-retained after loss");
         assert_eq!(world.server.count(Op::Mirror), 2);
         assert!(world.blob(stray).await.is_none());
+    }
+    #[tokio::test]
+    async fn maximum_hash_finishes_diff_and_stray_walks() {
+        use crate::blossom::index::tests::reference;
+        use crate::blossom::types::ReferenceState;
+        use nostr_sdk::prelude::EventId;
+        let world = world(ServerCapabilities::ALL).await;
+        let sha = Sha256([255; 32]);
+        let row = reference(
+            sha,
+            EventId::from_byte_array([255; 32]),
+            Keys::generate().public_key(),
+            AuthorRole::Other,
+            "other",
+            ReferenceState::Served,
+            world.now().as_secs(),
+        );
+        let inner = &world.retention.inner;
+        inner
+            .index
+            .record(vec![row], world.now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+        let mut report = ReconcileReport::default();
+        inner
+            .diffing_step(world.now(), world.now(), None, 1, &mut report)
+            .await
+            .unwrap();
+        inner
+            .diffing_step(
+                world.now(),
+                world.now(),
+                Some(codec::blob_key(sha)),
+                1,
+                &mut report,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            inner
+                .index
+                .meta::<ReconCursor>(meta::RECON)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            Phase::Strays { .. }
+        ));
+        inner
+            .index
+            .write(move |tx| {
+                tx.put(
+                    Table::ReconSeen,
+                    &codec::blob_key(sha),
+                    &Seen {
+                        uploaded: 1,
+                        size: 1,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        inner
+            .strays_step(world.now(), None, 1, &mut report)
+            .await
+            .unwrap();
+        inner
+            .strays_step(world.now(), Some(codec::blob_key(sha)), 1, &mut report)
+            .await
+            .unwrap();
+        assert!(matches!(
+            inner
+                .index
+                .meta::<ReconCursor>(meta::RECON)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            Phase::Clearing { .. }
+        ));
     }
 }

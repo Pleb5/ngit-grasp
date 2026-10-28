@@ -209,7 +209,7 @@ impl Inner {
             .index
             .read(move |view| {
                 let start = match &after {
-                    Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                    Some(after) => codec::after_key(after),
                     None => Vec::new(),
                 };
                 let blobs = view.blobs_from(&start, batch)?;
@@ -267,5 +267,39 @@ impl Inner {
             .is_cautious(now);
         metrics::set_source_mode(cautious, self.limiter.liar_count());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blossom::index::tests::reference;
+    use crate::blossom::server::ServerCapabilities;
+    use crate::blossom::tests::world;
+    use crate::blossom::types::{AuthorRole, ReferenceState, Sha256};
+    use nostr_sdk::prelude::{EventId, Keys};
+
+    #[tokio::test]
+    async fn maximum_hash_census_wraps_without_counting_twice() {
+        let world = world(ServerCapabilities::ALL).await;
+        let row = reference(
+            Sha256([255; 32]),
+            EventId::from_byte_array([255; 32]),
+            Keys::generate().public_key(),
+            AuthorRole::Other,
+            "other",
+            ReferenceState::Served,
+            world.now().as_secs(),
+        );
+        let inner = &world.retention.inner;
+        inner
+            .index
+            .record(vec![row], world.now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+        inner.census_step(world.now(), 1).await.unwrap();
+        assert!(inner.census.lock().unwrap().after.is_some());
+        inner.census_step(world.now(), 1).await.unwrap();
+        assert!(inner.census.lock().unwrap().after.is_none());
     }
 }

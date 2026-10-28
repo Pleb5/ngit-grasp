@@ -1411,3 +1411,82 @@ async fn active_transfer_renews_recovery_lease() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].1.id, row.id);
 }
+
+#[tokio::test]
+async fn hardening_maximum_blob_key_finishes_walks() {
+    for store in [
+        Arc::new(super::memory::MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let index = Index::new(store, IndexPolicy::default());
+        let author = Keys::generate().public_key();
+        index
+            .record(
+                vec![served(sha(255), event(255), author, AuthorRole::Other, 100)],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                sha(255),
+                Ownership::Owned { since: ts(100) },
+                Some(100),
+                ts(100),
+            )
+            .await
+            .unwrap();
+        index.put_meta(meta::USAGE_DIRTY, true).await.unwrap();
+        for _ in 0..2 {
+            index.rebuild_usage_step(1).await.unwrap();
+        }
+        assert!(!index
+            .meta::<bool>(meta::USAGE_DIRTY)
+            .await
+            .unwrap()
+            .unwrap_or(false));
+        assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
+        assert!(!index.verify_walk(ts(100), 1).await.unwrap().1);
+        assert!(index.verify_walk(ts(100), 1).await.unwrap().1);
+        check(&index, ts(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn hardening_maximum_reference_key_finishes_deadline_rebuild() {
+    for store in [
+        Arc::new(super::memory::MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let index = Index::new(store, IndexPolicy::default());
+        let author = Keys::generate().public_key();
+        index
+            .record(
+                vec![served(sha(255), event(255), author, AuthorRole::Other, 100)],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .put_meta(
+                meta::DEADLINE_REBUILD,
+                RebuildCursor {
+                    cleared: true,
+                    after: None,
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            index.rebuild_deadlines_step(ts(100), 1).await.unwrap();
+        }
+        assert!(index
+            .meta::<RebuildCursor>(meta::DEADLINE_REBUILD)
+            .await
+            .unwrap()
+            .is_none());
+        check(&index, ts(100)).await;
+    }
+}

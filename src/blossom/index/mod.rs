@@ -1148,7 +1148,7 @@ impl Index {
             let cursor: WalkCursor = tx.view().meta(RESERVATION_WALK)?.unwrap_or_default();
             let start = cursor
                 .after
-                .and_then(|key| codec::prefix_end(&key))
+                .map(|key| codec::after_key(&key))
                 .unwrap_or_default();
             let rows = tx.view().range(Table::Reservations, &start, None, batch)?;
             let after = if rows.len() < batch {
@@ -1337,7 +1337,7 @@ impl Index {
             };
             let prefix = codec::pubkey_bytes(&cursor.author);
             let start = match &cursor.after {
-                Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                Some(after) => codec::after_key(after),
                 None => prefix.to_vec(),
             };
             let end = codec::prefix_end(&prefix);
@@ -1648,7 +1648,7 @@ impl Index {
             let start = cursor
                 .after
                 .as_ref()
-                .and_then(|key| codec::prefix_end(key))
+                .map(|key| codec::after_key(key))
                 .unwrap_or_default();
             let rows = tx.view().range(Table::Refused, &start, None, batch)?;
             let after = if rows.len() < batch {
@@ -1710,7 +1710,7 @@ impl Index {
         self.write(move |tx| {
             let mut cursor: WalkCursor = tx.view().meta(meta::VERIFY)?.unwrap_or_default();
             let start = match &cursor.after {
-                Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                Some(after) => codec::after_key(after),
                 None => Vec::new(),
             };
             let blobs = tx.view().blobs_from(&start, budget.max(1))?;
@@ -1827,7 +1827,7 @@ impl Index {
                 return Ok((true, Vec::new()));
             }
             let start = match &cursor.after {
-                Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                Some(after) => codec::after_key(after),
                 None => Vec::new(),
             };
             let rows = tx.view().range(Table::Refs, &start, None, batch.max(1))?;
@@ -1865,7 +1865,7 @@ impl Index {
             }
             let mut cursor: UsageCursor = tx.view().meta(meta::USAGE_REBUILD)?.unwrap_or_default();
             let start = match &cursor.after {
-                Some(after) => codec::prefix_end(after).unwrap_or_else(|| after.clone()),
+                Some(after) => codec::after_key(after),
                 None => Vec::new(),
             };
             let blobs = tx.view().blobs_from(&start, batch.max(1))?;

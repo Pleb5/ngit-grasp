@@ -796,7 +796,10 @@ operation, against both backends:
 ### 6.8 Cursors
 
 All in `meta`, each a JSON object with the last processed key and a
-`started_at`; absent means idle.
+`started_at`; absent means idle. Key-based walks resume strictly after the
+last complete key by appending a zero byte to the inclusive lower bound. This
+also advances past an all-`ff` maximum key; an empty next batch completes or
+wraps the walk. Prefix bounds remain separate from cursor advancement.
 
 | Cursor | Walks | Used by |
 | --- | --- | --- |
