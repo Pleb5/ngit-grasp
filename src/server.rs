@@ -414,7 +414,8 @@ impl RelayServer {
             loop {
                 interval.tick().await;
                 let standard_removed = cleanup_purgatory.cleanup_standard_pr_refs(&cleanup_lifecycle, &cleanup_database).await;
-                let (announcement_removed, state_removed, pr_removed) = cleanup_purgatory.cleanup();
+                let announcement_removed = cleanup_purgatory.cleanup_announcements(&cleanup_lifecycle, &cleanup_database).await;
+                let (_, state_removed, pr_removed) = cleanup_purgatory.cleanup();
                 let pr_removed = pr_removed + standard_removed;
                 if announcement_removed > 0 || state_removed > 0 || pr_removed > 0 {
                     info!(

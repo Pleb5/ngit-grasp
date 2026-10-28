@@ -293,6 +293,16 @@ impl Nip34WritePolicy {
         event: &Event,
         context: SaveContext,
     ) -> anyhow::Result<AcceptedEventSaveOutcome> {
+        let _activity = if event.kind == Kind::GitRepoAnnouncement {
+            match event.tags.identifier() {
+                Some(identifier) => {
+                    Some(self.ctx.purgatory.announcement_activity(&identifier).await)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         match self
             .event_persistence()
             .save_accepted_event(event, context)
@@ -982,6 +992,23 @@ impl WritePolicy for Nip34WritePolicy {
                     );
                     return WritePolicyResult::reject(MachineReadablePrefix::Blocked, reason);
                 }
+            }
+
+            let mut activity_identifiers = match event.kind {
+                Kind::GitRepoAnnouncement | Kind::RepoState => {
+                    event.tags.identifier().into_iter().collect::<Vec<_>>()
+                }
+                Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                    Self::extract_repos_from_pr_event(event)
+                }
+                _ => Vec::new(),
+            };
+            activity_identifiers.sort();
+            activity_identifiers.dedup();
+            let mut _announcement_activity = Vec::new();
+            for identifier in activity_identifiers {
+                _announcement_activity
+                    .push(self.ctx.purgatory.announcement_activity(&identifier).await);
             }
 
             let durable_intent = matches!(

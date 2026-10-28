@@ -927,6 +927,8 @@ pub async fn process_newly_available_git_data(
         }
     };
 
+    let _activity = purgatory.announcement_activity(&identifier).await;
+
     debug!(
         identifier = %identifier,
         new_oids_count = new_oids.len(),
@@ -1313,6 +1315,12 @@ async fn process_purgatory_state_events(
                     // announcement was effectively satisfied.
                     for announcement in &db_repo_data.announcements {
                         let target_repo_path = git_data_path.join(announcement.repo_path());
+                        // Expiry may have removed another owner's view before
+                        // this processing pass acquired its activity guard.
+                        // A skipped copy is not evidence for admission.
+                        if !target_repo_path.is_dir() {
+                            continue;
+                        }
                         if target_repo_path == source_repo_path {
                             // This is the source repo — already handled by
                             // process_purgatory_announcements called before us.
@@ -1672,7 +1680,15 @@ pub(crate) async fn process_purgatory_announcements(
     git_data_path: &Path,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
 ) -> ProcessResult {
+    let _activity = purgatory.announcement_activity(identifier).await;
     let mut result = ProcessResult::default();
+
+    // Expiry can win before this activity guard is acquired. A notification
+    // about previously available Git data must not publish an announcement
+    // whose view was removed while promotion waited for the guard.
+    if !source_repo_path.is_dir() {
+        return result;
+    }
 
     // Extract owner pubkey from the source repo path
     let owner_pubkey = match extract_owner_from_repo_path(source_repo_path, git_data_path) {
@@ -2005,6 +2021,12 @@ mod tests {
                 .unwrap()
                 .repo_path(),
         );
+        crate::git::storage::LocalGitStorage::new(root.path())
+            .create_thin_view(
+                &crate::git::storage::FamilyKey::sha1("promotion-race").unwrap(),
+                &repo,
+            )
+            .unwrap();
         let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
         database.save_event(&old).await.unwrap();
         let purgatory = Arc::new(Purgatory::new(root.path().to_path_buf()));

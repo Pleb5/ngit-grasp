@@ -85,7 +85,7 @@ Timeline E: Announcement purgatory (no git data within 30 min)
   t=0s:    Announcement received → bare repo created, enters announcement purgatory
   t=0.5s:  Start hunting git servers for any content
   ...
-  t=1800s: 30 minutes expired → bare repo deleted, event retained (soft_expired=true)
+  t=1800s: 30 minutes expired → unadmitted view deleted, event retained (soft_expired=true)
   t=3600s: State event arrives (slow sync) → bare repo recreated, expiry reset ✅
   t=5400s: Git push arrives → announcement promoted to DB, served to clients ✅
   OR
@@ -381,7 +381,7 @@ Announcements use a different expiry strategy because they have an additional co
 
 **Phase 1 — Initial 30-minute expiry:**
 
-- Delete the bare git repo (frees disk space, respects the protocol's 30-minute expiry)
+- Delete views with no admitted announcement for the same owner/identifier
 - Set `soft_expired = true` on the entry
 - Extend `expires_at` by **24 hours** (`SOFT_EXPIRY_EXTENDED`)
 - Continue syncing state events for this repo (same as active purgatory)
@@ -398,7 +398,7 @@ The protocol's 30-minute expiry creates a dilemma for announcements:
 - **Option A: Add to `failed_events` at 30 min** → Permanently rejects future state events, losing potential revival when state events arrive late (e.g. from a slow sync)
 - **Option B: Remove entirely at 30 min** → The announcement gets re-fetched on every subsequent sync cycle, wasting bandwidth indefinitely
 
-Soft expiry is the solution: the bare repo is deleted at 30 minutes (respecting the protocol), but the event is retained for 24 hours. During this window, a late-arriving state event can **revive** the announcement—`extend_announcement_expiry()` recreates the bare repo, clears `soft_expired`, and resets the 30-minute timer. After 24 hours with no revival, the event is added to `expired_events` and fully removed.
+Soft expiry is the solution: an unadmitted view is deleted at 30 minutes, but the event is retained for 24 hours. During this window, a late-arriving state event can **revive** the announcement—`extend_announcement_expiry()` recreates the bare repo, clears `soft_expired`, and resets the 30-minute timer. After 24 hours with no revival, the event is added to `expired_events` and fully removed.
 
 **Why 24 hours specifically?** This covers the worst-case sync delay. A relay that was offline for up to 24 hours will re-sync state events when it reconnects. The 24-hour window ensures announcements remain revivable throughout that period without permanently occupying disk space.
 

@@ -20,6 +20,14 @@ pin to obtain patched OpenSSL, then rebuild and activate your NixOS configuratio
 The ngit-grasp NixOS module uses OpenSSL from your deployment's nixpkgs, so
 bumping only ngit-grasp does not update it.
 
+### Fixed
+
+- Restrict announcement-expiry deletion to repositories with no admitted
+  announcement. Preserve admitted maintainer views, coordinate cleanup
+  with uploads and promotion, and recheck replacements and extended deadlines.
+  Retry database or deletion failures; apply the same admission check to older
+  checkpoints and both expiry phases. Already missing views are not restored.
+
 ### Documentation
 
 - Require local and remote `stable` updates in the stable-release checklist,
