@@ -616,12 +616,11 @@ Rules:
   drives retries. Each refused attempt has already spent a `head` under the
   keeper server limiter, so refusals count against outbound rate limits like any
   other attempt.
-- Refused retries are paced, not polled: a refused blob is re-examined only
-  when its pool's usage has dropped by at least its estimated size since the
-  refusal, and never more often than `refused_retry_min_secs` (default
-  3600). Each `tick` re-examines at most `sweep_batch` refused blobs, oldest
-  refusal first. A refusal that is re-examined and refused again keeps its
-  original `refused` key, so it does not jump the queue.
+- Refused retries use a persistent cyclic walk across both pools, examining at
+  most `sweep_batch` rows per tick and advancing past entries that cannot fit.
+  A blob is examined no more often than `refused_retry_min_secs` (default 3600).
+  It is requeued if usage has dropped by its estimate or it now fits. Refusing
+  again preserves the original key and therefore its order within a traversal.
 - When the set of live reasons changes so that `pool_for` changes, the charge
   moves between pools in the same transaction. Migration never refuses and may
   push a pool over its allowance; new admissions into that pool are refused
@@ -1452,6 +1451,10 @@ replace live totals after a complete walk without intervening charge changes.
 Overlapping author holds append durable jobs behind the active VANISH cursor.
 Completing a batch promotes the next job atomically, so callers and the sweep
 can share progress without overwriting another author or losing work on restart.
+
+Allowance retries persist a cyclic cursor over both pools, advancing past every
+examined refusal, including entries that cannot fit. Each step examines at most
+the batch limit; wrapping preserves eventual access to later, smaller blobs.
 
 ## Related documentation
 

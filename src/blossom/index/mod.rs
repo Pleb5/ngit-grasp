@@ -1334,49 +1334,55 @@ impl Index {
     ) -> anyhow::Result<usize> {
         self.write(move |tx| {
             let mut queued = 0;
-            for pool in Pool::ALL {
+            let cursor: WalkCursor = tx.view().meta("refused_walk")?.unwrap_or_default();
+            let start = cursor
+                .after
+                .as_ref()
+                .and_then(|key| codec::prefix_end(key))
+                .unwrap_or_default();
+            let rows = tx.view().range(Table::Refused, &start, None, batch)?;
+            let after = if rows.len() < batch {
+                None
+            } else {
+                rows.last().map(|(key, _)| key.clone())
+            };
+            tx.put_meta("refused_walk", &WalkCursor { after })?;
+            for (key, value) in rows {
+                let Some((pool, _, sha)) = codec::parse_refused_key(&key) else {
+                    continue;
+                };
                 let allowance = tx.policy.plans.default_plan().allowance(pool);
                 let usage = tx.view().pool_usage(pool)?;
-                let rows = tx.view().prefix(Table::Refused, &[pool.code()], batch)?;
-                for (key, value) in rows {
-                    if queued >= batch {
-                        return Ok(queued);
-                    }
-                    let Some((_, _, sha)) = codec::parse_refused_key(&key) else {
-                        continue;
-                    };
-                    let Some(mut entry) = decode_row::<RefusedEntry>(Table::Refused, &key, &value)
-                    else {
-                        continue;
-                    };
-                    if now.as_secs() < entry.examined_at.as_secs().saturating_add(min_secs) {
-                        continue;
-                    }
-                    let dropped =
-                        usage.bytes.saturating_add(entry.estimate) <= entry.usage_at_refusal;
-                    let fits = allowance.is_none_or(|allowance| {
-                        usage.bytes.saturating_add(entry.estimate) <= allowance
-                    });
-                    if !(dropped || fits) {
-                        continue;
-                    }
-                    let Some(mut blob) = tx.view().blob(sha)? else {
-                        continue;
-                    };
-                    if blob.work.is_some() {
-                        continue;
-                    }
-                    entry.examined_at = now;
-                    tx.put(Table::Refused, &key, &entry)?;
-                    tx.set_work(
-                        &mut blob,
-                        WorkKind::Retain,
-                        now,
-                        &WorkItem::new(WorkOrigin::Live),
-                    )?;
-                    tx.put_blob(&blob)?;
-                    queued += 1;
+                let Some(mut entry) = decode_row::<RefusedEntry>(Table::Refused, &key, &value)
+                else {
+                    continue;
+                };
+                if now.as_secs() < entry.examined_at.as_secs().saturating_add(min_secs) {
+                    continue;
                 }
+                entry.examined_at = now;
+                tx.put(Table::Refused, &key, &entry)?;
+                let dropped = usage.bytes.saturating_add(entry.estimate) <= entry.usage_at_refusal;
+                let fits = allowance.is_none_or(|allowance| {
+                    usage.bytes.saturating_add(entry.estimate) <= allowance
+                });
+                if !(dropped || fits) {
+                    continue;
+                }
+                let Some(mut blob) = tx.view().blob(sha)? else {
+                    continue;
+                };
+                if blob.work.is_some() {
+                    continue;
+                }
+                tx.set_work(
+                    &mut blob,
+                    WorkKind::Retain,
+                    now,
+                    &WorkItem::new(WorkOrigin::Live),
+                )?;
+                tx.put_blob(&blob)?;
+                queued += 1;
             }
             Ok(queued)
         })

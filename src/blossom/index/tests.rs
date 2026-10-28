@@ -898,3 +898,53 @@ async fn review_concurrent_author_holds() {
         );
     }
 }
+
+#[tokio::test]
+async fn review_refused_walk_reaches_smaller_blob() {
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy {
+            plans: PlanBook::single(plan),
+            classes: Default::default(),
+        },
+    );
+    let author = Keys::generate().public_key();
+    for (byte, estimate) in [(1, 101), (2, 10)] {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    100,
+                )],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+        index
+            .set_outcome(
+                sha(byte),
+                Outcome::refused(RefusalReason::Allowance(Pool::NonMember), ts(100)),
+                Some(RefusedEntry {
+                    usage_at_refusal: 100,
+                    estimate,
+                    examined_at: ts(100),
+                }),
+                ts(100),
+            )
+            .await
+            .unwrap();
+    }
+    for now in 200..205 {
+        index.retry_refused(ts(now), 0, 1).await.unwrap();
+    }
+    assert!(
+        blob(&index, sha(2)).await.work.is_some(),
+        "smaller blob is permanently hidden behind the first refusal"
+    );
+}
