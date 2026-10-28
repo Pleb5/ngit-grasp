@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Update `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.11 to reject
   distrusted emSign certificate paths (RUSTSEC-2026-0382 and RUSTSEC-2026-0381)
   in outbound Nostr TLS connections.
+- Update OpenSSL to 3.5.9 LTS in Nix builds and Linux release archives,
+  including the September 2026 security fixes.
+
+**NixOS operators: update OpenSSL as well.** Update your deployment's nixpkgs
+pin to obtain patched OpenSSL, then rebuild and activate your NixOS configuration.
+The ngit-grasp NixOS module uses OpenSSL from your deployment's nixpkgs, so
+bumping only ngit-grasp does not update it.
 
 ### Documentation
 
