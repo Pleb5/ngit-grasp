@@ -283,17 +283,19 @@ impl BlossomRetention {
             },
         );
         let keeper = server.keeper();
-        let stored: Option<PublicKey> = index.meta(meta::KEEPER).await?;
-        match stored {
-            Some(stored) if stored != keeper => anyhow::bail!(
-                "Blossom index belongs to keeper {stored}, not {keeper}; the keeper key must not change"
-            ),
-            Some(_) => {}
-            None => {
-                index.put_meta(meta::KEEPER, keeper).await?;
-                index.put_meta(meta::VERSION, INDEX_VERSION).await?;
+        index.write(move |tx| {
+            match tx.view().meta::<PublicKey>(meta::KEEPER)? {
+                Some(stored) if stored != keeper => anyhow::bail!(
+                    "Blossom index belongs to keeper {stored}, not {keeper}; the keeper key must not change"
+                ),
+                Some(_) => {}
+                None => {
+                    tx.put_meta(meta::KEEPER, &keeper)?;
+                    tx.put_meta(meta::VERSION, &INDEX_VERSION)?;
+                }
             }
-        }
+            Ok(())
+        }).await?;
         if index.check_plan_fingerprint().await? {
             tracing::info!("Blossom plan durations changed; rebuilding the deadline view");
         }

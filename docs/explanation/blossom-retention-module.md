@@ -659,6 +659,11 @@ serialised behind a single writer.
 Directory: `<relay_data_path>/blossom-index`. Map size 64 GiB of address
 space, 16 named databases, durable commits (default `heed` sync).
 
+Opening the facade checks the keeper identity and initializes it together with
+index version metadata in one write transaction. Concurrent first opens with
+different identities cannot both succeed; matching identities may reopen the
+same index without replacing its metadata.
+
 ### 6.2 Tables and key encodings
 
 All keys are fixed-width big-endian byte strings so range scans mean the same

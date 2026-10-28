@@ -1061,3 +1061,97 @@ async fn tick_recovers_an_uncertain_transfer_after_lease_expiry() {
         .unwrap()
         .is_none());
 }
+
+// Force both pre-fix read/check operations to finish before either caller can
+// initialize the keeper. Transactional initialization bypasses these reads.
+struct InitialReadBarrier {
+    store: Arc<dyn BlobIndex>,
+    reads: std::sync::atomic::AtomicUsize,
+    barrier: tokio::sync::Barrier,
+}
+
+#[async_trait::async_trait]
+impl BlobIndex for InitialReadBarrier {
+    async fn read(&self, op: index::ReadFn) -> anyhow::Result<index::Erased> {
+        let result = self.store.read(op).await;
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            self.barrier.wait().await;
+        }
+        result
+    }
+
+    async fn write(&self, op: index::WriteFn) -> anyhow::Result<index::Erased> {
+        self.store.write(op).await
+    }
+
+    async fn flush(&self) -> anyhow::Result<()> {
+        self.store.flush().await
+    }
+}
+
+#[tokio::test]
+async fn hardening_concurrent_keeper_initialization_has_one_winner() {
+    for store in [
+        Arc::new(MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(index::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let gated: Arc<dyn BlobIndex> = Arc::new(InitialReadBarrier {
+            store: store.clone(),
+            reads: Default::default(),
+            barrier: tokio::sync::Barrier::new(2),
+        });
+        let first = Arc::new(FakeBlossomServer::new(
+            Keys::generate(),
+            ServerCapabilities::ALL,
+        ));
+        let second = Arc::new(FakeBlossomServer::new(
+            Keys::generate(),
+            ServerCapabilities::ALL,
+        ));
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                BlossomRetention::open(
+                    config(),
+                    first.clone(),
+                    gated.clone(),
+                    Arc::new(SinglePlanResolver)
+                ),
+                BlossomRetention::open(
+                    config(),
+                    second.clone(),
+                    gated,
+                    Arc::new(SinglePlanResolver)
+                ),
+            )
+        })
+        .await
+        .unwrap();
+        let (winner, error) = match (a, b) {
+            (Ok(_), Err(error)) => (first, error),
+            (Err(error), Ok(_)) => (second, error),
+            _ => panic!("exactly one keeper may initialize an index"),
+        };
+        assert!(error.to_string().contains("keeper key must not change"));
+        let index = index::Index::new(store.clone(), index::IndexPolicy::default());
+        assert_eq!(
+            index.meta::<PublicKey>(index::meta::KEEPER).await.unwrap(),
+            Some(winner.keeper())
+        );
+        assert_eq!(
+            index.meta::<u32>(index::meta::VERSION).await.unwrap(),
+            Some(INDEX_VERSION)
+        );
+        // Matching identities may reopen concurrently without replacing metadata.
+        let (a, b) = tokio::join!(
+            BlossomRetention::open(
+                config(),
+                winner.clone(),
+                store.clone(),
+                Arc::new(SinglePlanResolver)
+            ),
+            BlossomRetention::open(config(), winner, store, Arc::new(SinglePlanResolver)),
+        );
+        a.unwrap();
+        b.unwrap();
+    }
+}
