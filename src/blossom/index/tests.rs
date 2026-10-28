@@ -268,12 +268,12 @@ async fn scripted_operations(index: Index) {
         .unwrap())
     .is_none());
 
-    // 15. Releasing uncharges.
+    // 15. Releasing keeps its charge until deletion succeeds.
     step!(index
         .set_ownership(sha(1), Ownership::Releasing, None, ts(now))
         .await
         .unwrap());
-    assert_eq!(usage(&index, Pool::NonMember).await, PoolUsage::default());
+    assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
 
     // 16. Released: NotOwned, references remain so the row stays.
     step!(index
@@ -281,6 +281,8 @@ async fn scripted_operations(index: Index) {
         .await
         .unwrap());
     assert!(blob(&index, sha(1)).await.work.is_none());
+
+    assert_eq!(usage(&index, Pool::NonMember).await, PoolUsage::default());
 
     // 17. Ending every reference forgets the blob.
     step!(index.end(event(1), ts(now)).await.unwrap());
@@ -780,4 +782,36 @@ async fn dequeue_serves_live_first(index: Index) {
         .unwrap();
     assert_eq!(later.len(), 3);
     check(&index, ts(now + 60)).await;
+}
+
+#[tokio::test]
+async fn review_releasing_keeps_charge_until_delete_succeeds() {
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy::default(),
+    );
+    let author = Keys::generate().public_key();
+    index
+        .record(
+            vec![served(sha(1), event(1), author, AuthorRole::Other, 100)],
+            ts(100),
+            WorkOrigin::Live,
+        )
+        .await
+        .unwrap();
+    index
+        .set_ownership(
+            sha(1),
+            Ownership::Owned { since: ts(100) },
+            Some(100),
+            ts(100),
+        )
+        .await
+        .unwrap();
+    index.hold(event(1), ts(101), ts(101)).await.unwrap();
+    index
+        .set_ownership(sha(1), Ownership::Releasing, None, ts(101))
+        .await
+        .unwrap();
+    assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
 }

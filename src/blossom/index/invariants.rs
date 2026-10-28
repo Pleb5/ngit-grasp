@@ -125,8 +125,15 @@ pub fn violations(view: &View, now: Timestamp) -> Vec<String> {
         let stray = blob.stray_since.is_some();
         let kind = blob.work.map(|(kind, _)| kind);
 
-        // 3. Owned ⇔ charged, strays excepted (owned, not charged).
-        match (blob.ownership.is_owned(), blob.charged.is_some(), stray) {
+        // 3. Owned or releasing ⇔ charged, strays excepted.
+        match (
+            matches!(
+                blob.ownership,
+                Ownership::Owned { .. } | Ownership::Releasing
+            ),
+            blob.charged.is_some(),
+            stray,
+        ) {
             (true, true, false) | (false, false, _) | (true, false, true) => {}
             _ => out.push(format!(
                 "3: {sha} ownership {:?} charged {:?}",

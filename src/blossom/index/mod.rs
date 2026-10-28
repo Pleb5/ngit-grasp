@@ -847,10 +847,8 @@ impl<'a> Tx<'a> {
                 }
                 blob.last_verified_at = Some(now);
             }
-            Ownership::NotOwned
-            | Ownership::Releasing
-            | Ownership::Lost { .. }
-            | Ownership::Unknown => {
+            Ownership::Releasing => {}
+            Ownership::NotOwned | Ownership::Lost { .. } | Ownership::Unknown => {
                 self.uncharge(&mut blob)?;
                 if matches!(ownership, Ownership::NotOwned | Ownership::Lost { .. })
                     && blob.outcome == Outcome::Retained

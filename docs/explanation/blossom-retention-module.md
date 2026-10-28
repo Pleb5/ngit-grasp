@@ -719,7 +719,9 @@ retain for blobs that became wanted and release for those that stopped.
 | `Releasing` | `DELETE` sent, result uncertain | release attempt with uncertain error |
 | `Lost { at }` | Index said owned, keeper server disagrees | reconcile, verify |
 
-`charged` is `Some` exactly when ownership is `Owned`.
+Except for strays, `charged` is `Some` while ownership is `Owned` or
+`Releasing`. Failed or uncertain deletion keeps the charge until ownership
+is confirmed absent.
 
 ### 6.5 Public operations and their transitions
 
@@ -763,7 +765,7 @@ operation, against both backends:
 2. `deadlines` contains a row for every reference with
    `state ∈ {Served, History}` and a finite deadline under the current plan,
    and no other rows.
-3. For every blob that is not a stray: `ownership == Owned ⇔
+3. For every blob that is not a stray: `ownership ∈ {Owned, Releasing} ⇔
    charged.is_some()`. Strays are owned and uncharged.
 4. `pools[p].bytes == Σ charged bytes of blobs charged to p` and
    `pools[p].blobs == count`.
