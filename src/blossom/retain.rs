@@ -21,6 +21,11 @@ use crate::blossom::types::{
 };
 use crate::outbound::{OutboundTargetKind, OutboundTargetPolicy};
 
+// Bound the whole attempt, including legacy-auth retries, source fallbacks,
+// and verification. Leave headroom before a recovery worker can claim its lease.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25 * 60);
+const _: () = assert!(ATTEMPT_TIMEOUT.as_secs() < crate::blossom::index::LEASE_SECS);
+
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
 /// Oversize outcomes within an hour that switch to cautious mode.
@@ -209,10 +214,28 @@ impl Retainer {
 
     /// Run one leased item.
     pub async fn run(&self, work: DueWork, now: Timestamp) -> anyhow::Result<AttemptReport> {
-        let report = match work.kind {
-            WorkKind::Retain => self.retain(work.sha256, work.item.clone(), now).await?,
-            WorkKind::Release => self.release(work.sha256, work.item.clone(), now).await?,
-            WorkKind::Verify => self.verify(work.sha256, work.item.clone(), now).await?,
+        let started = tokio::time::Instant::now();
+        let attempt = async {
+            match work.kind {
+                WorkKind::Retain => self.retain(work.sha256, work.item.clone(), now).await,
+                WorkKind::Release => self.release(work.sha256, work.item.clone(), now).await,
+                WorkKind::Verify => self.verify(work.sha256, work.item.clone(), now).await,
+            }
+        };
+        let report = match tokio::time::timeout(ATTEMPT_TIMEOUT, attempt).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // Cancellation leaves any reservation intact, including uncertainty
+                // persisted before a remote mutation. Only recovery may free it.
+                let at = Timestamp::from(now.as_secs().saturating_add(started.elapsed().as_secs()));
+                let error = BlossomError::retryable(
+                    Retryable::Timeout,
+                    "Blossom attempt exceeded its overall deadline",
+                    true,
+                );
+                self.backoff(work.sha256, work.kind, work.item.clone(), &error, at)
+                    .await?
+            }
         };
         Ok(AttemptReport {
             sha256: work.sha256,
@@ -1863,5 +1886,71 @@ pub(crate) mod tests {
                 .unwrap(),
             ReserveResult::Ready(_)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempt_deadline_precedes_recovery_and_preserves_uncertain_capacity() {
+        for verification in [false, true] {
+            let h = harness(ServerCapabilities::NONE);
+            fill_two_blobs(&h).await;
+            let (sha, source) = h.source("deadline.example", &[35u8; 100]);
+            // Spend part of the shared deadline fetching, before hanging in
+            // upload or verification. A fresh per-step timeout would be unsafe.
+            h.server.set_min_bytes_per_minute(0);
+            h.server.add_source_with(
+                source.clone(),
+                FakeSource::Drip {
+                    bytes: Bytes::from_static(&[35u8; 100]),
+                    chunk: 100,
+                    interval: Duration::from_secs(10 * 60),
+                },
+            );
+            h.serve(sha, vec![source], AuthorRole::Other, Some(100))
+                .await;
+            if verification {
+                h.server.inject(Fault::Pass { op: Op::Head });
+            }
+            h.server.inject(Fault::Hang {
+                op: if verification { Op::Head } else { Op::Upload },
+            });
+            let started = tokio::time::Instant::now();
+            let report = tokio::time::timeout(
+                Duration::from_secs(crate::blossom::index::LEASE_SECS),
+                h.run_one(),
+            )
+            .await
+            .expect("attempt must end before recovery can DELETE");
+            assert_eq!(report, Attempt::Backoff);
+            assert_eq!(started.elapsed(), ATTEMPT_TIMEOUT);
+            assert!(started.elapsed().as_secs() < crate::blossom::index::LEASE_SECS);
+            h.advance(started.elapsed().as_secs());
+            let reservation = h
+                .index
+                .read(move |view| view.reservation(sha))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reservation.uncertain);
+            assert!(reservation.recover_after > h.now());
+            assert_eq!(h.server.keeper_owns(sha), verification);
+            assert!(matches!(
+                h.index
+                    .reserve(Sha256([99; 32]), Pool::NonMember, 1, 1, h.now())
+                    .await
+                    .unwrap(),
+                ReserveResult::Full(_)
+            ));
+            h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+            assert_eq!(h.server.count(Op::Release), 0);
+            h.advance(reservation.recover_after.as_secs() - h.now().as_secs());
+            h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+            assert_eq!(h.server.count(Op::Release), 1);
+            assert!(!h.server.keeper_owns(sha));
+            assert_eq!(h.run_one().await, Attempt::Reuploaded);
+            assert_eq!(
+                h.index.pool_usage(Pool::NonMember).await.unwrap().bytes,
+                300
+            );
+        }
     }
 }

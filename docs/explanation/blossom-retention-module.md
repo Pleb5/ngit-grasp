@@ -967,8 +967,14 @@ continues to the claim step.
 ### 8.1.1 Uncertain transfer recovery
 
 A reservation's 30-minute lease is a recovery deadline, not an expiration of its
-accounting. Active attempts renew it before each ownership mutation, using
-monotonic elapsed time so multi-source attempts do not retain their initial
+accounting. Each work attempt has a single 25-minute monotonic deadline covering
+all requests, legacy-auth retries, source fallbacks, and final verification.
+Expiry cancels the attempt and schedules backoff without freeing its reservation;
+uncertain capacity remains protected until recovery confirms cleanup. The
+five-minute margin keeps recovery from racing an active client attempt.
+
+Active attempts renew the lease before each ownership mutation, using monotonic
+elapsed time so multi-source attempts do not retain their initial
 deadline throughout. Every tick walks at most `sweep_batch` reservation rows, including
 ones with no remaining references or work item. Candidates acquire a keeper
 permit and a new durable generation token before recovery; other coordinators
@@ -993,8 +999,8 @@ old blob rows.
 
 As with ordinary release recovery, cleanup relies on the keeper's DELETE
 semantics. Index tokens fence local workers, not remote requests already sent;
-the Blossom API has no remote operation-generation fence. Client request
-budgets are shorter than the recovery lease, but providers must not apply an
+the Blossom API has no remote operation-generation fence. The overall attempt
+budget is shorter than the recovery lease, but providers must not apply an
 abandoned mutation after confirming its cleanup.
 
 ### 8.2 Release
