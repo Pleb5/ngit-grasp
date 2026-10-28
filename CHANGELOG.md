@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Update `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.11 to reject
+  distrusted emSign certificate paths (RUSTSEC-2026-0382 and RUSTSEC-2026-0381)
+  in outbound Nostr TLS connections.
+
 ### Documentation
 
 - Require local and remote `stable` updates in the stable-release checklist,
