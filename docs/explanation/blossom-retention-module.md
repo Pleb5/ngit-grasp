@@ -1449,6 +1449,10 @@ Usage rebuilding discards its partial cursor whenever a blob charge changes.
 Each batch and charge mutation is transactional, so the final totals can only
 replace live totals after a complete walk without intervening charge changes.
 
+Overlapping author holds append durable jobs behind the active VANISH cursor.
+Completing a batch promotes the next job atomically, so callers and the sweep
+can share progress without overwriting another author or losing work on restart.
+
 ## Related documentation
 
 - [Blossom Blob Retention: Design](blossom-retention-design.md)

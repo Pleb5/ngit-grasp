@@ -857,3 +857,44 @@ async fn review_usage_rebuild_with_interleaved_release() {
     while index.rebuild_usage_step(1).await.unwrap() {}
     assert_eq!(usage(&index, Pool::NonMember).await.bytes, 100);
 }
+
+#[tokio::test]
+async fn review_concurrent_author_holds() {
+    let index = Index::new(
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()),
+        IndexPolicy::default(),
+    );
+    let alice = Keys::generate().public_key();
+    let bob = Keys::generate().public_key();
+    for (byte, author) in [(1, alice), (2, bob)] {
+        index
+            .record(
+                vec![served(
+                    sha(byte),
+                    event(byte),
+                    author,
+                    AuthorRole::Other,
+                    100,
+                )],
+                ts(100),
+                WorkOrigin::Live,
+            )
+            .await
+            .unwrap();
+    }
+    let (a, b) = tokio::join!(
+        index.hold_author(alice, ts(101), ts(101), 1),
+        index.hold_author(bob, ts(101), ts(101), 1)
+    );
+    a.unwrap();
+    b.unwrap();
+    for byte in 1..=2 {
+        assert!(
+            matches!(
+                index.refs(sha(byte)).await.unwrap()[0].state,
+                ReferenceState::Held { .. }
+            ),
+            "author {byte} was not held"
+        );
+    }
+}

@@ -993,14 +993,19 @@ impl Index {
     ) -> anyhow::Result<Vec<IndexEffect>> {
         let mut effects = Vec::new();
         self.write(move |tx| {
-            tx.put_meta(
-                meta::VANISH,
-                &VanishCursor {
-                    author,
-                    since,
-                    after: None,
-                },
-            )?;
+            let job = VanishCursor {
+                author,
+                since,
+                after: None,
+            };
+            if tx.view().meta::<VanishCursor>(meta::VANISH)?.is_some() {
+                let mut pending: Vec<VanishCursor> =
+                    tx.view().meta("vanish_pending")?.unwrap_or_default();
+                pending.push(job);
+                tx.put_meta("vanish_pending", &pending)?;
+            } else {
+                tx.put_meta(meta::VANISH, &job)?;
+            }
             Ok(())
         })
         .await?;
@@ -1038,7 +1043,15 @@ impl Index {
                 last = Some(key);
             }
             if done {
-                tx.delete_meta(meta::VANISH)?;
+                let mut pending: Vec<VanishCursor> =
+                    tx.view().meta("vanish_pending")?.unwrap_or_default();
+                if pending.is_empty() {
+                    tx.delete_meta(meta::VANISH)?;
+                } else {
+                    let next = pending.remove(0);
+                    tx.put_meta(meta::VANISH, &next)?;
+                    tx.put_meta("vanish_pending", &pending)?;
+                }
             } else {
                 tx.put_meta(
                     meta::VANISH,
