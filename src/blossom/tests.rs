@@ -1028,3 +1028,36 @@ async fn index_of_another_keeper_is_refused() {
         .unwrap_err();
     assert!(error.to_string().contains("keeper key must not change"));
 }
+
+#[tokio::test]
+async fn tick_recovers_an_uncertain_transfer_after_lease_expiry() {
+    use super::server::fake::{Fault, Op};
+    use super::server::{BlossomError, Retryable};
+    let world = world(ServerCapabilities::ALL).await;
+    let (sha, url) = world.source(b"uncertain tick");
+    let event = sized_note(&Keys::generate(), &url, 14);
+    world
+        .retention
+        .event_served(&event, &world.ctx(AuthorRole::Other))
+        .await
+        .unwrap();
+    world.server.inject(Fault::Pass { op: Op::Head });
+    world.server.fail(
+        Op::Head,
+        BlossomError::retryable(Retryable::Timeout, "verification failed", true),
+    );
+    assert_eq!(world.tick().await.count(Attempt::Backoff), 1);
+    assert!(world.server.keeper_owns(sha));
+    world.advance(super::index::LEASE_SECS);
+    let report = world.tick().await;
+    assert_eq!(world.server.count(Op::Release), 1);
+    assert_eq!(report.count(Attempt::Mirrored), 1);
+    assert!(world.server.keeper_owns(sha));
+    assert!(world
+        .retention
+        .index()
+        .read(move |view| view.reservation(sha))
+        .await
+        .unwrap()
+        .is_none());
+}

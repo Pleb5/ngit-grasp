@@ -2,7 +2,7 @@
 //!
 //! Two layers:
 //!
-//! - [`BlobIndex`] is the storage backend: ten named tables of byte keys and
+//! - [`BlobIndex`] is the storage backend: eleven named tables of byte keys and
 //!   values, written in atomic transactions. [`memory::MemoryIndex`] and the
 //!   LMDB backend implement it.
 //! - [`Index`] is the retention logic over any backend: every public
@@ -17,8 +17,8 @@ pub mod lmdb;
 pub mod memory;
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use nostr_sdk::prelude::{EventId, PublicKey, Timestamp};
@@ -31,7 +31,7 @@ use crate::blossom::types::{
     WorkKind, WorkOrigin,
 };
 
-/// The ten tables.
+/// The eleven tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Table {
     Meta,
@@ -44,10 +44,11 @@ pub enum Table {
     Refused,
     Pools,
     ReconSeen,
+    Reservations,
 }
 
 impl Table {
-    pub const ALL: [Table; 10] = [
+    pub const ALL: [Table; 11] = [
         Table::Meta,
         Table::Blobs,
         Table::Refs,
@@ -58,6 +59,7 @@ impl Table {
         Table::Refused,
         Table::Pools,
         Table::ReconSeen,
+        Table::Reservations,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,6 +74,7 @@ impl Table {
             Table::Refused => "refused",
             Table::Pools => "pools",
             Table::ReconSeen => "recon_seen",
+            Table::Reservations => "reservations",
         }
     }
 }
@@ -235,6 +238,22 @@ impl<'a> View<'a> {
         Self { txn, policy }
     }
 
+    fn accounting_meta<T: DeserializeOwned + Default>(&self, name: &str) -> anyhow::Result<T> {
+        self.txn
+            .get(Table::Meta, &codec::meta_key(name))?
+            .map(|bytes| codec::decode(&bytes).map_err(anyhow::Error::msg))
+            .transpose()
+            .map(|value| value.unwrap_or_default())
+    }
+
+    pub fn reservation(&self, sha: Sha256) -> anyhow::Result<Option<Reservation>> {
+        // Fail closed on corrupt accounting instead of silently skipping it.
+        self.txn
+            .get(Table::Reservations, &codec::blob_key(sha))?
+            .map(|bytes| codec::decode(&bytes).map_err(anyhow::Error::msg))
+            .transpose()
+    }
+
     pub fn policy(&self) -> &IndexPolicy {
         self.policy
     }
@@ -386,9 +405,49 @@ impl<'a> Tx<'a> {
         self.delete(Table::Meta, &codec::meta_key(name)).map(|_| ())
     }
 
+    fn next_reservation_id(&mut self) -> anyhow::Result<u64> {
+        let id: u64 = self.view().accounting_meta(RESERVATION_ID)?;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("reservation id exhausted"))?;
+        self.put_meta(RESERVATION_ID, &next)?;
+        Ok(id)
+    }
+
+    fn adjust_reservation_total(&mut self, pool: Pool, old: u64, new: u64) -> anyhow::Result<()> {
+        let mut totals: [u64; 2] = self.view().accounting_meta(RESERVATION_TOTALS)?;
+        let slot = pool_slot(pool);
+        totals[slot] = totals[slot]
+            .checked_sub(old)
+            .and_then(|sum| sum.checked_add(new))
+            .ok_or_else(|| anyhow::anyhow!("reservation accounting overflow or underflow"))?;
+        self.put_meta(RESERVATION_TOTALS, &totals)
+    }
+
+    fn put_reservation(&mut self, sha: Sha256, new: Option<&Reservation>) -> anyhow::Result<()> {
+        let charge = self.view().blob(sha)?.and_then(|blob| blob.charged);
+        if let Some(old) = self.view().reservation(sha)? {
+            self.adjust_reservation_total(old.pool, reservation_extra(&old, charge), 0)?;
+        }
+        if let Some(new) = new {
+            self.adjust_reservation_total(new.pool, 0, reservation_extra(new, charge))?;
+            self.put(Table::Reservations, &codec::blob_key(sha), new)?;
+        } else {
+            self.delete(Table::Reservations, &codec::blob_key(sha))?;
+        }
+        Ok(())
+    }
+
     pub fn put_blob(&mut self, blob: &BlobRecord) -> anyhow::Result<()> {
         let previous = self.view().blob(blob.sha256)?.and_then(|old| old.charged);
         if previous != blob.charged {
+            if let Some(reservation) = self.view().reservation(blob.sha256)? {
+                self.adjust_reservation_total(
+                    reservation.pool,
+                    reservation_extra(&reservation, previous),
+                    reservation_extra(&reservation, blob.charged),
+                )?;
+            }
             if let Some(mut cursor) = self.view().meta::<UsageCursor>(meta::USAGE_REBUILD)? {
                 if cursor
                     .after
@@ -909,32 +968,41 @@ impl<'a> Tx<'a> {
 pub struct Index {
     store: Arc<dyn BlobIndex>,
     policy: Arc<IndexPolicy>,
-    reservations: Arc<Mutex<Reservations>>,
 }
 
-/// Capacity held for the lifetime of a retain attempt. Dropping an attempt,
-/// including cancellation, returns its capacity. Durable ownership charges
-/// replace this reservation before a successful attempt returns.
+/// Durable capacity for a retain attempt. Expiry authorizes recovery, never
+/// uncharging. Tokens fence delayed workers after recovery takes over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reservation {
-    state: Arc<Mutex<Reservations>>,
-    id: u64,
+    pub id: u64,
+    pub pool: Pool,
     pub budget: u64,
+    pub recover_after: Timestamp,
+    pub uncertain: bool,
 }
 
-#[derive(Default)]
-struct Reservations {
-    next_id: u64,
-    active: BTreeMap<u64, (Sha256, Pool, u64)>,
+pub enum ReserveResult {
+    Ready(Reservation),
+    Busy,
+    Full(PoolUsage),
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.state
-            .lock()
-            .expect("reservation lock")
-            .active
-            .remove(&self.id);
+const RESERVATION_TOTALS: &str = "reservation_totals";
+const RESERVATION_ID: &str = "reservation_id";
+const RESERVATION_WALK: &str = "reservation_walk";
+
+fn pool_slot(pool: Pool) -> usize {
+    match pool {
+        Pool::Member => 0,
+        Pool::NonMember => 1,
     }
+}
+
+fn reservation_extra(reservation: &Reservation, charge: Option<(Pool, u64)>) -> u64 {
+    let charged = charge
+        .filter(|(pool, _)| *pool == reservation.pool)
+        .map_or(0, |(_, bytes)| bytes);
+    reservation.budget.saturating_sub(charged)
 }
 
 /// A lease long enough for any one attempt; a crash mid-attempt re-runs the
@@ -946,64 +1014,205 @@ impl Index {
         Self {
             store,
             policy: Arc::new(policy),
-            reservations: Arc::new(Mutex::new(Reservations::default())),
         }
     }
 
-    /// Reserve capacity atomically with reading live charges. The transaction
-    /// prevents a charge mutation racing the check; the mutex covers other
-    /// attempts through every clone of this index.
+    /// Allocate persisted capacity in the same transaction as admission.
     pub async fn reserve(
         &self,
         sha: Sha256,
         pool: Pool,
         bytes: u64,
         cap: u64,
-    ) -> anyhow::Result<Result<Reservation, PoolUsage>> {
+        now: Timestamp,
+    ) -> anyhow::Result<ReserveResult> {
         anyhow::ensure!(bytes <= cap, "reservation estimate exceeds cap");
-        let state = self.reservations.clone();
         self.write(move |tx| {
-            let mut reserved = state.lock().expect("reservation lock");
-            let charged_bytes = |sha, pool| -> anyhow::Result<u64> {
-                Ok(tx
-                    .view()
-                    .blob(sha)?
-                    .and_then(|blob| blob.charged)
-                    .filter(|(charged_pool, _)| *charged_pool == pool)
-                    .map_or(0, |(_, bytes)| bytes))
-            };
-            let mut usage = tx.view().pool_usage(pool)?;
-            for (other_sha, other_pool, budget) in reserved.active.values() {
-                if *other_pool == pool {
-                    // Charge removal must not free capacity protected by an
-                    // active attempt. Recompute overlap in this transaction.
-                    usage.bytes = usage
-                        .bytes
-                        .saturating_add(budget.saturating_sub(charged_bytes(*other_sha, pool)?));
-                }
+            if tx.view().reservation(sha)?.is_some() {
+                return Ok(ReserveResult::Busy);
             }
-            let charged = charged_bytes(sha, pool)?;
-            let additional = bytes.saturating_sub(charged);
+            let mut usage = tx.view().pool_usage(pool)?;
+            let totals: [u64; 2] = tx.view().accounting_meta(RESERVATION_TOTALS)?;
+            usage.bytes = usage.bytes.saturating_add(totals[pool_slot(pool)]);
+            let charged = tx
+                .view()
+                .blob(sha)?
+                .and_then(|blob| blob.charged)
+                .filter(|(charged_pool, _)| *charged_pool == pool)
+                .map_or(0, |(_, bytes)| bytes);
             let allowance = tx.policy.plans.default_plan().allowance(pool);
             if matches!(
-                crate::blossom::policy::admit(pool, &usage, allowance, additional),
+                crate::blossom::policy::admit(
+                    pool,
+                    &usage,
+                    allowance,
+                    bytes.saturating_sub(charged)
+                ),
                 crate::blossom::policy::Admission::Refuse(_)
             ) {
-                return Ok(Err(usage));
+                return Ok(ReserveResult::Full(usage));
             }
             let budget = cap.min(allowance.map_or(u64::MAX, |limit| {
                 limit.saturating_sub(usage.bytes).saturating_add(charged)
             }));
-            let id = reserved.next_id;
-            reserved.next_id = id
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("reservation id exhausted"))?;
-            reserved.active.insert(id, (sha, pool, budget));
-            Ok(Ok(Reservation {
-                state: state.clone(),
-                id,
+            let reservation = Reservation {
+                id: tx.next_reservation_id()?,
+                pool,
                 budget,
-            }))
+                recover_after: Timestamp::from(now.as_secs().saturating_add(LEASE_SECS)),
+                uncertain: false,
+            };
+            tx.put_reservation(sha, Some(&reservation))?;
+            Ok(ReserveResult::Ready(reservation))
+        })
+        .await
+    }
+
+    /// Persist uncertainty before issuing any ownership-changing request.
+    pub async fn transfer_started(
+        &self,
+        sha: Sha256,
+        id: u64,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        self.write(move |tx| {
+            let mut reservation = tx
+                .view()
+                .reservation(sha)?
+                .filter(|row| row.id == id)
+                .ok_or_else(|| anyhow::anyhow!("retain reservation superseded"))?;
+            reservation.uncertain = true;
+            reservation.recover_after = Timestamp::from(now.as_secs().saturating_add(LEASE_SECS));
+            tx.put_reservation(sha, Some(&reservation))
+        })
+        .await
+    }
+
+    /// A successful descriptor protects its actual bytes even if HEAD fails.
+    pub async fn transfer_reported(&self, sha: Sha256, id: u64, size: u64) -> anyhow::Result<()> {
+        self.write(move |tx| {
+            let mut reservation = tx
+                .view()
+                .reservation(sha)?
+                .filter(|row| row.id == id)
+                .ok_or_else(|| anyhow::anyhow!("retain reservation superseded"))?;
+            reservation.budget = reservation.budget.max(size);
+            tx.put_reservation(sha, Some(&reservation))
+        })
+        .await
+    }
+
+    pub async fn finish_safe_reservation(&self, sha: Sha256, id: u64) -> anyhow::Result<()> {
+        self.write(move |tx| {
+            if tx
+                .view()
+                .reservation(sha)?
+                .is_some_and(|row| row.id == id && !row.uncertain)
+            {
+                tx.put_reservation(sha, None)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Convert capacity to an ownership charge without an accounting gap.
+    pub async fn finish_retain(
+        &self,
+        sha: Sha256,
+        id: u64,
+        size: u64,
+        now: Timestamp,
+    ) -> anyhow::Result<Option<Vec<IndexEffect>>> {
+        self.write(move |tx| {
+            if tx.view().reservation(sha)?.is_none_or(|row| row.id != id) {
+                return Ok(None);
+            }
+            if tx.view().blob(sha)?.is_none() {
+                return Ok(None);
+            }
+            tx.set_ownership(sha, Ownership::Owned { since: now }, Some(size), now)?;
+            tx.put_reservation(sha, None)?;
+            Ok(Some(tx.take_effects()))
+        })
+        .await
+    }
+
+    /// Find candidates with a bounded cyclic walk. Expiry never frees capacity.
+    pub async fn reservation_recovery(
+        &self,
+        now: Timestamp,
+        batch: usize,
+    ) -> anyhow::Result<Vec<(Sha256, Reservation)>> {
+        self.write(move |tx| {
+            let cursor: WalkCursor = tx.view().meta(RESERVATION_WALK)?.unwrap_or_default();
+            let start = cursor
+                .after
+                .and_then(|key| codec::prefix_end(&key))
+                .unwrap_or_default();
+            let rows = tx.view().range(Table::Reservations, &start, None, batch)?;
+            let after = if rows.len() < batch {
+                None
+            } else {
+                rows.last().map(|(key, _)| key.clone())
+            };
+            tx.put_meta(RESERVATION_WALK, &WalkCursor { after })?;
+            let mut jobs = Vec::new();
+            for (key, value) in rows {
+                let sha = codec::parse_blob_key(&key)
+                    .ok_or_else(|| anyhow::anyhow!("invalid reservation key"))?;
+                let row: Reservation = codec::decode(&value).map_err(anyhow::Error::msg)?;
+                if row.recover_after > now {
+                    continue;
+                }
+                jobs.push((sha, row));
+            }
+            Ok(jobs)
+        })
+        .await
+    }
+
+    /// Claim only after a keeper permit is available, fencing other recoverers
+    /// and the abandoned worker before issuing a cleanup request.
+    pub async fn claim_reservation_recovery(
+        &self,
+        sha: Sha256,
+        id: u64,
+        now: Timestamp,
+    ) -> anyhow::Result<Option<Reservation>> {
+        self.write(move |tx| {
+            let Some(mut row) = tx
+                .view()
+                .reservation(sha)?
+                .filter(|row| row.id == id && row.recover_after <= now)
+            else {
+                return Ok(None);
+            };
+            row.id = tx.next_reservation_id()?;
+            row.recover_after = Timestamp::from(now.as_secs().saturating_add(LEASE_SECS));
+            tx.put_reservation(sha, Some(&row))?;
+            Ok(Some(row))
+        })
+        .await
+    }
+
+    /// Called only after successful DELETE, or when no mutation was started.
+    pub async fn finish_reservation_recovery(
+        &self,
+        sha: Sha256,
+        id: u64,
+        now: Timestamp,
+    ) -> anyhow::Result<Vec<IndexEffect>> {
+        self.write(move |tx| {
+            let Some(row) = tx.view().reservation(sha)?.filter(|row| row.id == id) else {
+                return Ok(Vec::new());
+            };
+            if row.uncertain {
+                tx.set_ownership(sha, Ownership::NotOwned, None, now)?;
+            }
+            tx.put_reservation(sha, None)?;
+            tx.settle(sha, now, WorkOrigin::Live, false)?;
+            Ok(tx.take_effects())
         })
         .await
     }

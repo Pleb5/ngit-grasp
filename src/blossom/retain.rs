@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::{Timestamp, Url};
 
-use crate::blossom::index::{DueWork, Index, IndexEffect, RefusedEntry, WorkItem};
+use crate::blossom::index::{DueWork, Index, IndexEffect, RefusedEntry, ReserveResult, WorkItem};
 use crate::blossom::policy::pool_for;
 use crate::blossom::server::{
     blob_url_on, BlobDescriptor, BlossomError, BlossomServer, ClaimOutcome, Permanent,
@@ -165,8 +165,21 @@ struct Source {
 
 #[derive(Clone, Copy)]
 struct TransferLimit {
+    reservation_id: u64,
+    started: tokio::time::Instant,
+    at: Timestamp,
     cap: u64,
     bytes: u64,
+}
+
+impl TransferLimit {
+    fn lease_now(self) -> Timestamp {
+        Timestamp::from(
+            self.at
+                .as_secs()
+                .saturating_add(self.started.elapsed().as_secs()),
+        )
+    }
 }
 
 enum Step {
@@ -209,6 +222,40 @@ impl Retainer {
             origin: work.item.origin,
             effects: report.effects,
         })
+    }
+
+    /// Reconcile abandoned attempts with a compensating DELETE. Public HEAD
+    /// cannot establish absence of keeper ownership, so it never frees quota.
+    pub async fn recover_reservations(
+        &self,
+        now: Timestamp,
+        batch: usize,
+    ) -> anyhow::Result<Vec<IndexEffect>> {
+        let candidates = self.index.reservation_recovery(now, batch).await?;
+        let results = futures_util::future::join_all(candidates.into_iter().map(|(sha, candidate)| async move {
+            let _permit = match self.limiter.keeper() {
+                Ok(permit) => permit,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let Some(reservation) = self.index.claim_reservation_recovery(sha, candidate.id, now).await? else {
+                return Ok(Vec::new());
+            };
+            if reservation.uncertain {
+                match self.server.release(sha).await {
+                    Ok(ReleaseOutcome::Released | ReleaseOutcome::NotOwned) => {}
+                    Err(error) => {
+                        tracing::warn!(%sha, %error, "Uncertain Blossom transfer cleanup failed; retaining reservation");
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            self.index.finish_reservation_recovery(sha, reservation.id, now).await
+        })).await;
+        let mut effects = Vec::new();
+        for result in results {
+            effects.extend(result?);
+        }
+        Ok(effects)
     }
 
     async fn requeue_after(
@@ -372,11 +419,16 @@ impl Retainer {
         // estimate fits, enforce the reserved byte limit before uploading.
         let reservation = match self
             .index
-            .reserve(sha, pool, estimate, known.unwrap_or(cap))
+            .reserve(sha, pool, estimate, known.unwrap_or(cap), now)
             .await?
         {
-            Ok(reservation) => reservation,
-            Err(usage) => {
+            ReserveResult::Ready(reservation) => reservation,
+            ReserveResult::Busy => {
+                return self
+                    .requeue_after(sha, WorkKind::Retain, item, now, Duration::from_secs(60))
+                    .await;
+            }
+            ReserveResult::Full(usage) => {
                 let entry = RefusedEntry {
                     usage_at_refusal: usage.bytes,
                     estimate,
@@ -398,26 +450,47 @@ impl Retainer {
             }
         };
         let limit = TransferLimit {
+            reservation_id: reservation.id,
+            started: tokio::time::Instant::now(),
+            at: now,
             cap,
             bytes: reservation.budget,
         };
-        if item.origin == WorkOrigin::Backfill && head.is_none() {
-            if let Err(delay) = self.limiter.spend_backfill_bytes(estimate) {
+        let result = self
+            .retain_reserved(sha, item, &reasons, limit, head.is_some(), now)
+            .await;
+        self.index
+            .finish_safe_reservation(sha, reservation.id)
+            .await?;
+        result
+    }
+
+    async fn retain_reserved(
+        &self,
+        sha: Sha256,
+        item: WorkItem,
+        reasons: &[Reference],
+        limit: TransferLimit,
+        present: bool,
+        now: Timestamp,
+    ) -> anyhow::Result<Report> {
+        if item.origin == WorkOrigin::Backfill && !present {
+            if let Err(delay) = self.limiter.spend_backfill_bytes(limit.bytes) {
                 return self
                     .requeue_after(sha, WorkKind::Retain, item, now, delay)
                     .await;
             }
         }
 
-        if head.is_some() {
-            return self.claim_present(sha, item, &reasons, limit, now).await;
+        if present {
+            return self.claim_present(sha, item, reasons, limit, now).await;
         }
         match self
-            .retain_from_sources(sha, item.clone(), &reasons, limit, now)
+            .retain_from_sources(sha, item.clone(), reasons, limit, now)
             .await?
         {
             Step::Done(report) => Ok(report),
-            Step::Present => self.claim_present(sha, item, &reasons, limit, now).await,
+            Step::Present => self.claim_present(sha, item, reasons, limit, now).await,
         }
     }
 
@@ -441,10 +514,22 @@ impl Retainer {
             }
         };
         if self.server.configured().hash_short_circuit {
+            self.index
+                .transfer_started(sha, limit.reservation_id, limit.lease_now())
+                .await?;
             match self.server.claim(sha).await {
                 Ok(ClaimOutcome::Claimed(descriptor)) => {
                     return self
-                        .own(sha, item, &descriptor, reasons, None, Attempt::Claimed, now)
+                        .own(
+                            sha,
+                            item,
+                            &descriptor,
+                            reasons,
+                            None,
+                            Attempt::Claimed,
+                            limit,
+                            now,
+                        )
                         .await
                 }
                 Ok(ClaimOutcome::NotPresent) => {
@@ -477,10 +562,22 @@ impl Retainer {
         // Claim fallback: the keeper server mirrors its own public copy.
         if self.server.configured().mirror {
             let own = blob_url_on(self.server.base_url(), sha);
+            self.index
+                .transfer_started(sha, limit.reservation_id, limit.lease_now())
+                .await?;
             match self.server.mirror(sha, &own).await {
                 Ok(descriptor) => {
                     return self
-                        .own(sha, item, &descriptor, reasons, None, Attempt::Claimed, now)
+                        .own(
+                            sha,
+                            item,
+                            &descriptor,
+                            reasons,
+                            None,
+                            Attempt::Claimed,
+                            limit,
+                            now,
+                        )
                         .await
                 }
                 Err(error) if error.is_retryable() => {
@@ -507,6 +604,9 @@ impl Retainer {
                     .await
             }
         };
+        self.index
+            .transfer_started(sha, limit.reservation_id, limit.lease_now())
+            .await?;
         match self.server.upload(body).await {
             Ok(descriptor) => {
                 self.own(
@@ -516,6 +616,7 @@ impl Retainer {
                     reasons,
                     None,
                     Attempt::Reuploaded,
+                    limit,
                     now,
                 )
                 .await
@@ -647,6 +748,9 @@ impl Retainer {
                 {
                     Ok(body) => {
                         drop(permit);
+                        self.index
+                            .transfer_started(sha, limit.reservation_id, limit.lease_now())
+                            .await?;
                         self.server
                             .upload(body)
                             .await
@@ -703,6 +807,9 @@ impl Retainer {
                     }
                 }
             } else {
+                self.index
+                    .transfer_started(sha, limit.reservation_id, limit.lease_now())
+                    .await?;
                 let result = self
                     .server
                     .mirror(sha, &source.url)
@@ -716,8 +823,17 @@ impl Retainer {
                 Ok((descriptor, attempt)) => {
                     let liar_host = claimed.map(|_| source.host.clone());
                     return Ok(Step::Done(
-                        self.own(sha, item, &descriptor, reasons, liar_host, attempt, now)
-                            .await?,
+                        self.own(
+                            sha,
+                            item,
+                            &descriptor,
+                            reasons,
+                            liar_host,
+                            attempt,
+                            limit,
+                            now,
+                        )
+                        .await?,
                     ));
                 }
                 Err(error) if error.is_retryable() => {
@@ -755,11 +871,18 @@ impl Retainer {
         reasons: &[Reference],
         claimed_by: Option<String>,
         attempt: Attempt,
+        limit: TransferLimit,
         now: Timestamp,
     ) -> anyhow::Result<Report> {
+        self.index
+            .transfer_reported(sha, limit.reservation_id, descriptor.size)
+            .await?;
         let size = match self.server.head(sha).await {
             Ok(Some(head)) if head.size == descriptor.size => head.size,
             Ok(Some(head)) => {
+                self.index
+                    .transfer_reported(sha, limit.reservation_id, head.size)
+                    .await?;
                 let error = BlossomError::retryable(
                     Retryable::ServerError,
                     format!(
@@ -780,10 +903,13 @@ impl Retainer {
             }
             Err(error) => return self.backoff(sha, WorkKind::Retain, item, &error, now).await,
         };
-        let mut effects = self
+        let Some(mut effects) = self
             .index
-            .set_ownership(sha, Ownership::Owned { since: now }, Some(size), now)
-            .await?;
+            .finish_retain(sha, limit.reservation_id, size, now)
+            .await?
+        else {
+            return Ok(Attempt::Deferred.into());
+        };
         if size > self.cap_for(reasons, Some(size)) {
             tracing::warn!(%sha, size, "Blossom blob exceeds its class cap after transfer; releasing");
             self.caution
@@ -1633,5 +1759,109 @@ pub(crate) mod tests {
             result.unwrap();
         }
         assert!(h.index.pool_usage(Pool::NonMember).await.unwrap().bytes <= 300);
+    }
+    async fn fill_two_blobs(h: &Harness) {
+        for bytes in [&[31u8; 100][..], &[32u8; 100][..]] {
+            let (sha, source) = h.source("filler.example", bytes);
+            h.serve(sha, vec![source], AuthorRole::Other, Some(100))
+                .await;
+            assert_eq!(h.run_one().await, Attempt::Reuploaded);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_upload_failed_head_keeps_capacity_until_cleanup() {
+        let h = harness(ServerCapabilities::NONE);
+        fill_two_blobs(&h).await;
+        let (sha, source) = h.source("uncertain.example", &[33u8; 100]);
+        h.serve(sha, vec![source], AuthorRole::Other, Some(100))
+            .await;
+        h.server.inject(Fault::Pass { op: Op::Head });
+        h.server.fail(
+            Op::Head,
+            BlossomError::retryable(Retryable::Timeout, "verification failed", true),
+        );
+        assert_eq!(h.run_one().await, Attempt::Backoff);
+        assert!(h.server.keeper_owns(sha));
+        assert_eq!(
+            h.index.pool_usage(Pool::NonMember).await.unwrap().bytes,
+            200
+        );
+        let other = Sha256([99; 32]);
+        assert!(matches!(
+            h.index
+                .reserve(other, Pool::NonMember, 1, 1, h.now())
+                .await
+                .unwrap(),
+            ReserveResult::Full(_)
+        ));
+        // Expiry alone, and a failed compensating DELETE, must not free bytes.
+        h.advance(crate::blossom::index::LEASE_SECS);
+        h.server.fail(
+            Op::Release,
+            BlossomError::permanent(Permanent::Unauthorized, "no"),
+        );
+        h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+        assert!(h.server.keeper_owns(sha));
+        assert!(matches!(
+            h.index
+                .reserve(other, Pool::NonMember, 1, 1, h.now())
+                .await
+                .unwrap(),
+            ReserveResult::Full(_)
+        ));
+        h.advance(crate::blossom::index::LEASE_SECS);
+        h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+        assert!(!h.server.keeper_owns(sha));
+        assert!(h
+            .index
+            .read(move |view| view.reservation(sha))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(h.run_one().await, Attempt::Reuploaded);
+        assert_eq!(
+            h.index.pool_usage(Pool::NonMember).await.unwrap().bytes,
+            300
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_verification_keeps_capacity_after_coordinator_restart() {
+        let mut h = harness(ServerCapabilities::NONE);
+        fill_two_blobs(&h).await;
+        let (sha, source) = h.source("cancelled.example", &[34u8; 100]);
+        h.serve(sha, vec![source], AuthorRole::Other, Some(100))
+            .await;
+        h.server.inject(Fault::Pass { op: Op::Head });
+        h.server.inject(Fault::Hang { op: Op::Head });
+        assert!(tokio::time::timeout(Duration::from_secs(1), h.run_one())
+            .await
+            .is_err());
+        assert!(h.server.keeper_owns(sha));
+        h.index = Index::new(h.index.store().clone(), h.index.policy().clone());
+        h.retainer.index = h.index.clone();
+        assert!(matches!(
+            h.index
+                .reserve(Sha256([99; 32]), Pool::NonMember, 1, 1, h.now())
+                .await
+                .unwrap(),
+            ReserveResult::Full(_)
+        ));
+        // Even ending every reference must leave uncertain capacity recoverable.
+        h.index
+            .end(EventId::from_byte_array([3; 32]), h.now())
+            .await
+            .unwrap();
+        h.advance(crate::blossom::index::LEASE_SECS);
+        h.retainer.recover_reservations(h.now(), 10).await.unwrap();
+        assert!(!h.server.keeper_owns(sha));
+        assert!(matches!(
+            h.index
+                .reserve(Sha256([99; 32]), Pool::NonMember, 100, 100, h.now())
+                .await
+                .unwrap(),
+            ReserveResult::Ready(_)
+        ));
     }
 }

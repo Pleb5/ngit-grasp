@@ -75,6 +75,9 @@ impl Inner {
         let batch = self.cfg.sweep_batch.max(1);
         let mut report = TickReport::default();
 
+        let effects = self.retainer.recover_reservations(now, batch).await?;
+        self.spawn_effects(effects);
+
         // Plan change: rebuild the deadline view before trusting it.
         let timer = metrics::sweep_timer("rebuild");
         let (rebuilding, effects) = self.index.rebuild_deadlines_step(now, batch).await?;

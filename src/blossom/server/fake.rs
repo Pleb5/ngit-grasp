@@ -47,6 +47,10 @@ pub struct Call {
 /// An injected failure, consumed by the next matching call.
 #[derive(Debug, Clone)]
 pub enum Fault {
+    /// Allow one matching call, so later faults can target a specific step.
+    Pass {
+        op: Op,
+    },
     Fail {
         op: Op,
         error: BlossomError,
@@ -66,7 +70,10 @@ pub enum Fault {
 impl Fault {
     fn op(&self) -> Op {
         match self {
-            Fault::Fail { op, .. } | Fault::FailAfter { op, .. } | Fault::Hang { op } => *op,
+            Fault::Pass { op }
+            | Fault::Fail { op, .. }
+            | Fault::FailAfter { op, .. }
+            | Fault::Hang { op } => *op,
         }
     }
 
@@ -327,7 +334,7 @@ impl FakeBlossomServer {
                 .and_then(|index| faults.remove(index))
         };
         match fault {
-            None | Some(Fault::FailAfter { .. }) => Ok(()),
+            None | Some(Fault::Pass { .. } | Fault::FailAfter { .. }) => Ok(()),
             Some(Fault::Fail { error, .. }) => Err(error),
             Some(Fault::Hang { .. }) => std::future::pending().await,
         }

@@ -950,7 +950,7 @@ async fn review_refused_walk_reaches_smaller_blob() {
 }
 
 #[tokio::test]
-async fn reservations_share_capacity_and_return_it_on_drop() {
+async fn reservations_share_capacity_and_require_explicit_completion() {
     let mut plan = Plan::starting_default();
     plan.total_non_member_bytes = Some(100);
     let index = Index::new(
@@ -960,33 +960,38 @@ async fn reservations_share_capacity_and_return_it_on_drop() {
             classes: Default::default(),
         },
     );
-    let first = index
-        .reserve(sha(1), Pool::NonMember, 60, 60)
+    let first = reserve_for_test(&index, sha(1), Pool::NonMember, 60, 60)
         .await
         .unwrap()
         .ok()
         .unwrap();
     let clone = index.clone();
-    assert!(clone
-        .reserve(sha(2), Pool::NonMember, 41, 41)
+    assert!(reserve_for_test(&clone, sha(2), Pool::NonMember, 41, 41)
         .await
         .unwrap()
         .is_err());
-    let second = clone
-        .reserve(sha(2), Pool::NonMember, 40, 40)
+    let second = reserve_for_test(&clone, sha(2), Pool::NonMember, 40, 40)
         .await
         .unwrap()
         .ok()
         .unwrap();
-    drop(first);
-    assert!(index
-        .reserve(sha(3), Pool::NonMember, 60, 60)
+    index
+        .finish_safe_reservation(sha(1), first.id)
+        .await
+        .unwrap();
+    let third = reserve_for_test(&index, sha(3), Pool::NonMember, 60, 60)
         .await
         .unwrap()
-        .is_ok());
-    drop(second);
-    assert!(index
-        .reserve(sha(4), Pool::NonMember, 100, 100)
+        .unwrap();
+    index
+        .finish_safe_reservation(sha(3), third.id)
+        .await
+        .unwrap();
+    index
+        .finish_safe_reservation(sha(2), second.id)
+        .await
+        .unwrap();
+    assert!(reserve_for_test(&index, sha(4), Pool::NonMember, 100, 100)
         .await
         .unwrap()
         .is_ok());
@@ -1022,8 +1027,7 @@ async fn reservation_still_counts_after_concurrent_uncharge() {
         )
         .await
         .unwrap();
-    let reservation = index
-        .reserve(sha(1), Pool::NonMember, 100, 100)
+    let reservation = reserve_for_test(&index, sha(1), Pool::NonMember, 100, 100)
         .await
         .unwrap()
         .ok()
@@ -1032,14 +1036,15 @@ async fn reservation_still_counts_after_concurrent_uncharge() {
         .set_ownership(sha(1), Ownership::NotOwned, None, ts(101))
         .await
         .unwrap();
-    assert!(index
-        .reserve(sha(2), Pool::NonMember, 1, 1)
+    assert!(reserve_for_test(&index, sha(2), Pool::NonMember, 1, 1)
         .await
         .unwrap()
         .is_err());
-    drop(reservation);
-    assert!(index
-        .reserve(sha(2), Pool::NonMember, 100, 100)
+    index
+        .finish_safe_reservation(sha(1), reservation.id)
+        .await
+        .unwrap();
+    assert!(reserve_for_test(&index, sha(2), Pool::NonMember, 100, 100)
         .await
         .unwrap()
         .is_ok());
@@ -1096,6 +1101,116 @@ async fn usage_rebuild_finishes_while_scanned_charges_change() {
         .unwrap()
         .unwrap_or(false));
     assert_eq!(usage(&index, Pool::NonMember).await.bytes, 305);
+}
+
+#[tokio::test]
+async fn independent_coordinators_share_reservations() {
+    let store = Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap());
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let policy = IndexPolicy {
+        plans: PlanBook::single(plan),
+        classes: Default::default(),
+    };
+    let first = Index::new(store.clone(), policy.clone());
+    let second = Index::new(store, policy);
+    let _reservation = reserve_for_test(&first, sha(1), Pool::NonMember, 100, 100)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+    assert!(reserve_for_test(&second, sha(2), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .is_err());
+}
+
+async fn reserve_for_test(
+    index: &Index,
+    sha: Sha256,
+    pool: Pool,
+    bytes: u64,
+    cap: u64,
+) -> anyhow::Result<Result<Reservation, PoolUsage>> {
+    Ok(match index.reserve(sha, pool, bytes, cap, ts(100)).await? {
+        ReserveResult::Ready(row) => Ok(row),
+        ReserveResult::Full(usage) => Err(usage),
+        ReserveResult::Busy => panic!("unexpected existing reservation"),
+    })
+}
+
+#[tokio::test]
+async fn reservation_survives_lmdb_reopen_and_fences_old_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let policy = IndexPolicy {
+        plans: PlanBook::single(plan),
+        classes: Default::default(),
+    };
+    let first = Index::new(
+        Arc::new(super::lmdb::LmdbIndex::open(dir.path()).unwrap()),
+        policy.clone(),
+    );
+    let row = reserve_for_test(&first, sha(1), Pool::NonMember, 100, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    first
+        .transfer_started(sha(1), row.id, ts(100))
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    drop(first);
+    let reopened = Index::new(
+        Arc::new(super::lmdb::LmdbIndex::open(dir.path()).unwrap()),
+        policy,
+    );
+    assert!(reserve_for_test(&reopened, sha(2), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .is_err());
+    let now = ts(100 + LEASE_SECS);
+    let jobs = reopened.reservation_recovery(now, 10).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let recovery = reopened
+        .claim_reservation_recovery(sha(1), jobs[0].1.id, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(recovery.id, row.id);
+    assert!(reopened
+        .claim_reservation_recovery(sha(1), jobs[0].1.id, now)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(reopened
+        .transfer_started(sha(1), row.id, ts(100))
+        .await
+        .is_err());
+    assert!(reopened
+        .finish_retain(sha(1), row.id, 100, now)
+        .await
+        .unwrap()
+        .is_none());
+    reopened
+        .finish_safe_reservation(sha(1), row.id)
+        .await
+        .unwrap();
+    assert!(reserve_for_test(&reopened, sha(2), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .is_err());
+    reopened
+        .finish_reservation_recovery(sha(1), recovery.id, now)
+        .await
+        .unwrap();
+    assert!(
+        reserve_for_test(&reopened, sha(2), Pool::NonMember, 100, 100)
+            .await
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1188,4 +1303,111 @@ async fn usage_rebuild_tracks_insertions_and_pool_migrations_behind_cursor() {
         );
         check(&index, ts(100)).await;
     }
+}
+
+#[tokio::test]
+async fn reservation_recovery_walk_skips_unexpired_rows() {
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy::default(),
+    );
+    assert!(matches!(
+        index
+            .reserve(sha(1), Pool::NonMember, 1, 1, ts(100))
+            .await
+            .unwrap(),
+        ReserveResult::Ready(_)
+    ));
+    assert!(matches!(
+        index
+            .reserve(sha(2), Pool::NonMember, 1, 1, ts(0))
+            .await
+            .unwrap(),
+        ReserveResult::Ready(_)
+    ));
+    assert!(index
+        .reservation_recovery(ts(LEASE_SECS), 1)
+        .await
+        .unwrap()
+        .is_empty());
+    let jobs = index.reservation_recovery(ts(LEASE_SECS), 1).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0, sha(2));
+    let row = index
+        .claim_reservation_recovery(sha(2), jobs[0].1.id, ts(LEASE_SECS))
+        .await
+        .unwrap()
+        .unwrap();
+    // No remote mutation was begun, so cleanup needs no DELETE.
+    index
+        .finish_reservation_recovery(sha(2), row.id, ts(LEASE_SECS))
+        .await
+        .unwrap();
+    assert!(index
+        .read(|view| view.reservation(sha(2)))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(index
+        .read(|view| view.reservation(sha(1)))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn reported_transfer_size_remains_reserved_through_usage_rebuild() {
+    let mut plan = Plan::starting_default();
+    plan.total_non_member_bytes = Some(100);
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy {
+            plans: PlanBook::single(plan),
+            classes: Default::default(),
+        },
+    );
+    let row = reserve_for_test(&index, sha(1), Pool::NonMember, 10, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    index
+        .transfer_started(sha(1), row.id, ts(100))
+        .await
+        .unwrap();
+    index.transfer_reported(sha(1), row.id, 100).await.unwrap();
+    index.finish_safe_reservation(sha(1), row.id).await.unwrap();
+    index.put_meta(meta::USAGE_DIRTY, true).await.unwrap();
+    index.rebuild_usage_step(1).await.unwrap();
+    assert!(reserve_for_test(&index, sha(2), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .is_err());
+    check(&index, ts(100)).await;
+}
+
+#[tokio::test]
+async fn active_transfer_renews_recovery_lease() {
+    let index = Index::new(
+        Arc::new(super::memory::MemoryIndex::new()),
+        IndexPolicy::default(),
+    );
+    let row = reserve_for_test(&index, sha(1), Pool::NonMember, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    index
+        .transfer_started(sha(1), row.id, ts(100 + LEASE_SECS - 1))
+        .await
+        .unwrap();
+    assert!(index
+        .reservation_recovery(ts(100 + LEASE_SECS), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let jobs = index
+        .reservation_recovery(ts(100 + 2 * LEASE_SECS), 10)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].1.id, row.id);
 }

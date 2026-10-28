@@ -216,6 +216,22 @@ pub fn violations(view: &View, now: Timestamp) -> Vec<String> {
             ));
         }
     }
+    let mut reserved = [0u64; 2];
+    for (key, value) in all(view, Table::Reservations) {
+        let sha = codec::parse_blob_key(&key).expect("reservation key");
+        let row: super::Reservation = codec::decode(&value).expect("reservation decodes");
+        let charge = view.blob(sha).expect("blob").and_then(|blob| blob.charged);
+        reserved[super::pool_slot(row.pool)] += super::reservation_extra(&row, charge);
+    }
+    let totals: [u64; 2] = view
+        .accounting_meta(super::RESERVATION_TOTALS)
+        .expect("reservation totals");
+    if totals != reserved {
+        out.push(format!(
+            "reservations: totals {totals:?}, row sum {reserved:?}"
+        ));
+    }
+
     // 7. No orphan work rows.
     for key in work_rows.keys() {
         if !named_work.contains(key) {

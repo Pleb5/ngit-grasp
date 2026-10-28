@@ -616,10 +616,13 @@ Rules:
   the source must be fetched with a strict reserved-byte limit before upload;
   a declaration alone never authorizes an unbounded mirror. Exceeding that
   limit refuses for allowance, with the next byte as the minimum retry estimate.
-  Clones of the index share reservation guards; guards return capacity on every
-  exit, including cancellation. Successful ownership is charged at the verified
-  actual size before its reservation is dropped. Reservations are process-local;
-  restart recovery uses the existing work leases and ownership reconciliation.
+  Reservations and their per-pool totals are persisted transactionally in the
+  index, shared by all coordinators using that database. Before any ownership
+  mutation the row is marked uncertain; cancellation and restart leave it intact.
+  Successful descriptors raise its budget to at least the reported actual size,
+  even if the following HEAD fails. Verified ownership converts the reservation
+  to a charge atomically. Only an attempt that never started a mutation may
+  discard its reservation on an ordinary return.
   Provider-side mirrors exceeding the class cap are still charged for their
   actual bytes until their compensating release succeeds; those oversize bytes
   and pool migrations can exceed an allowance.
@@ -666,7 +669,7 @@ decoded by `codec.rs` until removed.
 
 | Table | Key | Value | Purpose |
 | --- | --- | --- | --- |
-| `meta` | UTF-8 name | JSON | `version`, `keeper`, `plan_fingerprint`, `usage_dirty`, cursors (section 6.8) |
+| `meta` | UTF-8 name | JSON | `version`, `keeper`, `plan_fingerprint`, `usage_dirty`, `reservation_totals`, `reservation_id`, cursors (section 6.8) |
 | `blobs` | `sha256` (32) | `BlobRecord` | One row per blob ever referenced and not yet forgotten |
 | `refs` | `sha256 ‖ event_id` (64) | `Reference` | Source of truth |
 | `event_refs` | `event_id ‖ sha256` (64) | empty | Reverse index for event-keyed operations |
@@ -675,6 +678,7 @@ decoded by `codec.rs` until removed.
 | `work` | `due_secs u64 ‖ kind u8 ‖ sha256` (41) | `WorkItem { attempts, last_error, source_index, origin }` | Retain, release, verify queue; `origin` is `Live`, `Backfill`, or `Reconcile` |
 | `refused` | `pool u8 ‖ refused_secs u64 ‖ sha256` (41) | `RefusedEntry { usage_at_refusal, estimate, examined_at }` | Refused-for-allowance retry order and pacing |
 | `pools` | `pool u8` | `PoolUsage` | Cache of charged bytes and blob count |
+| `reservations` | `sha256` (32) | `{ id, pool, budget, recover_after, uncertain }` | Capacity and recovery fencing for an unfinished retain; may outlive the blob/reference rows |
 | `recon_seen` | `sha256` | `{ uploaded, size }` | Scratch set of keeper-server-listed hashes during one reconciliation |
 
 ```rust
@@ -798,6 +802,7 @@ All in `meta`, each a JSON object with the last processed key and a
 | --- | --- | --- |
 | `deadline_rebuild` | `refs` by key | plan change |
 | `usage_rebuild` | `blobs` by key | `usage_dirty` |
+| `reservation_walk` | `reservations` by key, wrapping | abandoned transfer recovery |
 | `vanish` | `author_refs` under one pubkey | `hold_author` over many references |
 | `verify` | `blobs` by key, wrapping | daily verification sample |
 | `recon` | `{ phase: Listing{page} \| Diffing{sha} \| HeadOnly{sha}, started_at }` | reconciliation |
@@ -805,7 +810,7 @@ All in `meta`, each a JSON object with the last processed key and a
 
 ### 6.9 In-memory variant
 
-`MemoryIndex` keeps the same ten tables as `BTreeMap<Vec<u8>, Vec<u8>>` behind
+`MemoryIndex` keeps the same eleven tables as `BTreeMap<Vec<u8>, Vec<u8>>` behind
 one `std::sync::Mutex`, encoding keys and values with `codec.rs`. It is used
 with the memory relay backend and in tests. It is not persisted: the memory
 relay backend loses its main database on restart, so persisted references
@@ -950,6 +955,39 @@ marked `Refused(SizeCap)`.
 Uncertain errors (`uncertain = true`) on `mirror` or `upload` run `head`
 before backing off: a 200 means the keeper server stored it and the attempt
 continues to the claim step.
+
+### 8.1.1 Uncertain transfer recovery
+
+A reservation's 30-minute lease is a recovery deadline, not an expiration of its
+accounting. Active attempts renew it before each ownership mutation, using
+monotonic elapsed time so multi-source attempts do not retain their initial
+deadline throughout. Every tick walks at most `sweep_batch` reservation rows, including
+ones with no remaining references or work item. Candidates acquire a keeper
+permit and a new durable generation token before recovery; other coordinators
+and delayed old workers cannot complete or mutate that reservation with an old
+token. The recovery requests run concurrently under the keeper limiter rather
+than waiting through a serial batch with aging leases.
+
+If no ownership mutation started, recovery can discard the reservation safely.
+Otherwise it performs a compensating keeper DELETE, even if public HEAD is
+absent: HEAD cannot establish keeper ownership. A failed or cancelled DELETE
+keeps the reservation and retries after its new lease. Confirmed release removes
+both any old charge and the reservation transactionally, and settles remaining
+references so pending retains can resume. Permanent refusals remain refused.
+Reported ownership converts directly to a charge on successful verification.
+
+Reservation totals count only budget not already covered by a charge in the
+same pool. Every charge change updates that overlap in the same transaction,
+so releasing or migrating a charge cannot expose reserved capacity to another
+admission. Rebuilding usage counts ownership charges only and leaves reservation
+accounting intact. LMDB creates the new table on open; it needs no migration of
+old blob rows.
+
+As with ordinary release recovery, cleanup relies on the keeper's DELETE
+semantics. Index tokens fence local workers, not remote requests already sent;
+the Blossom API has no remote operation-generation fence. Client request
+budgets are shorter than the recovery lease, but providers must not apply an
+abandoned mutation after confirming its cleanup.
 
 ### 8.2 Release
 
