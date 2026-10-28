@@ -236,8 +236,15 @@ impl Inner {
                 Ok(repeated)
             })
             .await?;
+        if repeated {
+            let error = BlossomError::permanent(
+                super::server::Permanent::BadDescriptor,
+                "Blossom list repeated an entry; ownership listing is incomplete",
+            );
+            return self.abandon(started_at, &error, report).await;
+        }
         let next = match result.next {
-            Some(next) if !short && !repeated && !result.blobs.is_empty() => Phase::Listing {
+            Some(next) if !short && !result.blobs.is_empty() => Phase::Listing {
                 until: next.until,
                 cursor: next.cursor,
             },
@@ -770,5 +777,109 @@ mod tests {
                 .phase,
             Phase::Clearing { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn incomplete_http_listing_preserves_ownership_and_quota() {
+        use crate::blossom::index::memory::MemoryIndex;
+        use crate::blossom::index::tests::reference;
+        use crate::blossom::policy::SinglePlanResolver;
+        use crate::blossom::server::http::tests::{client_for, descriptor_json, reply, Stub};
+        use crate::blossom::types::ReferenceState;
+        use crate::blossom::BlossomRetention;
+        use nostr_sdk::prelude::{EventId, Url};
+
+        // An invalid descriptor and a provider repeating a full page must
+        // both abandon reconciliation, never diff against a partial listing.
+        for invalid_descriptor in [true, false] {
+            let base = Url::parse("https://keeper.example").unwrap();
+            let first: serde_json::Value =
+                serde_json::from_str(&descriptor_json(&base, Sha256([1; 32]), 10)).unwrap();
+            let mut last: serde_json::Value =
+                serde_json::from_str(&descriptor_json(&base, Sha256([3; 32]), 10)).unwrap();
+            if invalid_descriptor {
+                last["url"] = serde_json::json!("https://keeper.example/wrong-hash");
+            }
+            let body = serde_json::to_vec(&vec![first, last]).unwrap();
+            // Ignores the cursor, repeating the same full page on every call.
+            let stub = Stub::start(move |_| reply(200).body(body.clone())).await;
+            let server = Arc::new(client_for(&stub, ServerCapabilities::ALL));
+            let retention = BlossomRetention::open(
+                BlossomConfig {
+                    sweep_batch: 2,
+                    ..config()
+                },
+                server,
+                Arc::new(MemoryIndex::new()),
+                Arc::new(SinglePlanResolver),
+            )
+            .await
+            .unwrap();
+            retention.set_immediate_attempts(false);
+            let before = Timestamp::from(100);
+            let now = Timestamp::from(200);
+            let index = retention.index();
+            for byte in [1, 2] {
+                let sha = Sha256([byte; 32]);
+                index
+                    .record(
+                        vec![reference(
+                            sha,
+                            EventId::from_byte_array([byte; 32]),
+                            Keys::generate().public_key(),
+                            AuthorRole::Other,
+                            "other",
+                            ReferenceState::Served,
+                            before.as_secs(),
+                        )],
+                        before,
+                        WorkOrigin::Live,
+                    )
+                    .await
+                    .unwrap();
+                index
+                    .set_ownership(sha, Ownership::Owned { since: before }, Some(10), before)
+                    .await
+                    .unwrap();
+            }
+            let usage = index.pool_usage(Pool::NonMember).await.unwrap();
+            assert_eq!(usage.bytes, 20);
+            let mut finished = false;
+            for _ in 0..10 {
+                let report = retention.inner.reconcile_step(now).await.unwrap().unwrap();
+                assert_eq!(
+                    report.lost, 0,
+                    "an incomplete listing is not evidence of loss"
+                );
+                if index
+                    .meta::<ReconCursor>(meta::RECON)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    assert!(report.abandoned);
+                    assert!(!report.completed);
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(
+                finished,
+                "abandoned scratch rows must be cleared in bounded steps"
+            );
+            assert_eq!(index.pool_usage(Pool::NonMember).await.unwrap(), usage);
+            for byte in [1, 2] {
+                let blob = index.blob(Sha256([byte; 32])).await.unwrap().unwrap();
+                assert_eq!(blob.ownership, Ownership::Owned { since: before });
+                assert_eq!(blob.charged, Some((Pool::NonMember, 10)));
+                assert!(blob.work.is_none());
+            }
+            assert!(index
+                .read(|view| view.range(Table::ReconSeen, &[], None, 1))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(index.blob(Sha256([3; 32])).await.unwrap().is_none());
+        }
     }
 }

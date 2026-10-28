@@ -1128,7 +1128,10 @@ Phases are resumable through the `recon` cursor; each `tick` advances at most
 1. **Listing.** Page `list` newest-first. Each descriptor's hash goes into
    `recon_seen` with its `uploaded`. Stop on an empty or short page. Any
    retryable error pauses the phase until the next tick; a permanent error
-   abandons the run, clears `recon_seen`, and logs.
+   abandons the run, clears `recon_seen`, and logs. Invalid descriptors reject
+   the page rather than being filtered out; repeated entries also abandon the
+   run. Neither case provides a complete listing, so existing ownership and
+   quota charges remain unchanged instead of entering the diff phase.
 2. **Diffing.** Walk `blobs` in key order.
    - Blob `Owned` and absent from `recon_seen` → `Lost`; if it has reasons,
      enqueue `Retain`; else `NotOwned` and uncharge. Finding `lost`.

@@ -697,12 +697,10 @@ impl BlossomServer for HttpBlossomServer {
         })?;
         let mut blobs = Vec::with_capacity(raw.len());
         for descriptor in raw.into_iter().take(page.limit.max(1)) {
-            match validate_blob_url(&descriptor.url, descriptor.sha256) {
-                Ok(()) => blobs.push(descriptor),
-                Err(error) => {
-                    tracing::warn!(sha = %descriptor.sha256, %error, "Skipping invalid Blossom list entry")
-                }
-            }
+            // A filtered page is not a complete ownership listing: treating
+            // it as short would falsely uncharge blobs on subsequent pages.
+            validate_blob_url(&descriptor.url, descriptor.sha256)?;
+            blobs.push(descriptor);
         }
         let next = (blobs.len() >= page.limit && page.limit > 0).then(|| {
             let last = blobs.last().expect("non-empty page");
