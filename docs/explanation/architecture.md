@@ -395,6 +395,79 @@ State events undergo authorization checks at multiple points:
 - **On announcement acceptance**: Purgatory re-evaluation of waiting state events
 - **On git data arrival**: Final authorization before database save
 
+#### Pending event persistence
+
+Admission saves accepted events before returning success to the local relay.
+Direct writes return a successful policy response that stops the library from
+saving again; sync and hot-cache callers only run their post-save hooks.
+Sync and purgatory promotion use the same persistence facade. Transient write
+errors create durable pending work in `<git-data-path>/.grasp/pending-saves/`;
+Git admission and purgatory promotions write their intent **before** changing
+Git refs or lifecycle state. Ordinary comments need an intent only if their
+write fails. A failed save is not acknowledged as stored or broadcast.
+Ephemeral direct submissions retain their non-persistent relay behavior.
+
+The journal uses atomically replaced, fsynced records independently of the
+periodic purgatory checkpoint. Startup transfers matching checkpoint entries to
+this journal before cleanup begins. The background worker runs every second,
+uses exponential retry delays of 1, 2, 4, 8, 16, 32, then 60 seconds, and preserves
+a fixed 30-minute deadline across retries and restarts. Retries verify journal
+payloads and run current admission policy again. Git-ready announcement retries
+can promote from existing local refs without another push. Backend rejection
+is distinct from a write error and schedules cleanup instead of repeated writes.
+
+At expiry, admission guards exclude concurrent writes. Cleanup checks Main,
+holding, and replaceable-history storage under the lifecycle lock before
+removing anything. A committed event wins over expiry, including a crash after
+its database commit. Unsaved PR cleanup compare-deletes only that event's ref
+and its source-ref/OID family retention and advertisement roots; other events'
+roots remain intact. Cleanup failures retain the journal for retry. No signed
+deletion or permanent ID tombstone is created. Shared branch/tag refs and prior
+lifecycle actions are not rolled back: this retry mechanism does not make Git
+and LMDB one transaction. Family object storage remains append-only; removing
+a retention ref does not introduce family garbage collection.
+
+The offline `event-integrity-check` also inspects these pending-save records.
+Keep both data directories in backups; the Git directory contains the durable
+retry journal as well as repository storage.
+
+#### Sync event authenticity
+
+Sync first checks stored duplicates and runs read-only policy rejection checks.
+Discarded rejections skip cryptographic verification and return nonterminal
+`Rejected(Other)` without recording a verdict against the claimed ID. Candidates
+for admission, and rejected payloads retained for dependency recovery, verify
+the event ID and signature before admission side effects, persistence, dependency
+processing, or broadcasting. Announcement validation remains after verification
+because it can evict purgatory entries. Direct client submissions are verified
+by the relay library before our policy runs.
+The SDK's claimed-ID verification cache is not an authenticity boundary.
+Transient fetches also verify before collecting events by ID. A failed check
+returns a nonterminal `Rejected(Other)` outcome without caching a rejection for
+the claimed ID, allowing a genuine copy to be recovered later. Existing database
+entries still take the duplicate fast path; upgrades do not re-verify historical
+storage or undo side effects of previously accepted events. The offline
+`event-integrity-check` operator command scans existing LMDB event stores and
+pending-event checkpoints, and optionally purges invalid payloads through exact
+ID removal and deletion-lifecycle cleanup. It avoids creating NIP-09 tombstones
+for untrusted claimed IDs and never follows forged tags into Git cleanup.
+See [stored-event repair](../how-to/verify-stored-events.md).
+
+#### Outbound sync destinations
+
+Event-directed targets must satisfy the shared outbound address policy. For
+well-known NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`), this includes checking
+the embedded IPv4 address. Local-use NAT64 (`64:ff9b:1::/48`) is rejected as a
+whole because its IPv4 embedding depends on the network's translation prefix.
+Operator-configured targets and the explicit development override retain their
+existing non-global-address exception.
+
+Both pre-dial and connected-session NIP-11 probes authorize their destination,
+pin HTTP DNS resolution to that attempt's resolved addresses, disable redirects
+and environment proxies, and retain at most 256 KiB of response data. The
+three-second deadline includes authorization, DNS, connection and body reads.
+Probe failures fall back to default hints without relaxing relay dial policy.
+
 ### 5. Purgatory System ([`src/purgatory/`](../../src/purgatory/))
 
 The purgatory system solves two related problems:
@@ -439,7 +512,7 @@ pub struct Purgatory {
    - Concurrent creators reuse an atomically installed thin view only when its
      identifier family and object format match; existing refs are never replaced
    - Announcement promoted to database only when git data proves content exists
-   - Two-phase soft expiry: bare repo deleted at 30 min, event retained 24h for revival
+   - Two-phase soft expiry: unadmitted view deleted at 30 min, event retained 24h for revival
    - De-list replacements evict an owner's entry only when they win NIP-01
      ordering: later timestamp, or lower event ID at the same timestamp.
 
@@ -637,7 +710,7 @@ Configuration is loaded via **clap CLI > environment variables > .env > defaults
    └─ SyncManager upgrades to Full sync level
                 ↓
 7. If no git data within 30 minutes:
-   ├─ Bare repo deleted (soft expiry)
+   ├─ Unadmitted view deleted (soft expiry)
    ├─ Event retained 24h for potential revival
    └─ Eventually discarded if no git data arrives
 ```

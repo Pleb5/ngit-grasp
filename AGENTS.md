@@ -29,6 +29,18 @@ nix develop -c cargo test  -p grasp-audit
 > It is structured to be split into its own crate/repo if an external consumer
 > ever starts driving its roadmap. Do **not** publish to crates.io yet.
 
+## Stable Releases
+
+Follow [the release checklist](docs/how-to/publish-release.md#stable-release-checklist)
+when preparing or publishing a stable version. A stable release is not complete
+until both local and remote `stable` point to the release commit. Prepare the
+version bump after implementation CI passes, keep it last, fast-forward local
+`stable`, and publish `master`, `stable`, and the version tag together when
+publication is authorized. Verify the remote branch tips and peeled tag match
+the release commit. Never move an already published version tag; prereleases do
+not advance `stable`. Later development commits on `master` do not advance
+`stable` either.
+
 ## Build & Test
 
 ### Nix Flakes (Non-Standard)

@@ -60,7 +60,8 @@ in {
       export HOME="$CARGO_TARGET_DIR/test-home"
       mkdir -p "$HOME"
       ${builtins.readFile ./ci-hostile-git.sh}
-      cargo test --workspace --locked --offline
+      # Keep libtest failure details with Cargo diagnostics in the CI log tail.
+      cargo test --workspace --locked --offline 1>&2
     '';
   };
   container = import ./ci-container.nix { inherit pkgs version; };

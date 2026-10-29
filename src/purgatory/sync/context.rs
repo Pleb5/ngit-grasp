@@ -1087,6 +1087,12 @@ impl SyncContext for RealSyncContext {
         oids: &[String],
         role: GitFetchRole,
     ) -> Result<Vec<String>> {
+        let identifier =
+            crate::git::sync::extract_identifier_from_repo_path(repo_path, &self.git_data_path);
+        let _activity = match identifier.as_deref() {
+            Some(identifier) => Some(self.purgatory.announcement_activity(identifier).await),
+            None => None,
+        };
         if oids.is_empty() {
             return Ok(vec![]);
         }

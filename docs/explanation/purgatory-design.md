@@ -31,7 +31,7 @@ When a repository announcement arrives, we must create the bare git repo immedia
 
 1. **Announcement arrives** → Create bare repo immediately, add announcement to purgatory
 2. **Git data arrives** → Promote announcement from purgatory to active (now served to clients)
-3. **No git data before expiry** → Delete bare repo, discard announcement (never served)
+3. **No git data before expiry** → Delete only a view owned by the unadmitted candidate; expire pending metadata
 
 This ensures we only serve announcements for repos that actually have content.
 
@@ -70,7 +70,7 @@ terminated while its replacement is being written.
 
 **Downtime accounting:** Expiry deadlines are stored as duration offsets from the save timestamp. On restore, elapsed downtime is subtracted from each deadline. Entries that expired during downtime are immediately swept by the next cleanup tick.
 
-**Soft-expired announcements are excluded:** Their bare repos have already been deleted, so they cannot be meaningfully restored. They will be re-fetched via background sync if needed.
+**Soft-expired announcements remain excluded:** Their revival window is in-memory only. Their views may have been deleted or protected by an admitted announcement. Background sync can re-fetch the metadata if needed.
 
 ### 2. Separate Storage for Each Event Type
 
@@ -184,7 +184,7 @@ pub struct AnnouncementPurgatoryEntry {
     /// Expiry deadline (30 min from creation, may be extended)
     pub expires_at: Instant,
 
-    /// Whether the bare repo has been deleted (soft expiry phase)
+    /// Whether initial expiry completed (an admitted view is preserved)
     pub soft_expired: bool,
 }
 ```
@@ -350,12 +350,37 @@ The protocol specifies 30-minute expiry for announcements. We implement a two-ph
 **Phase 1 — Initial 30-minute expiry (`soft_expired == false`):**
 - Defer the expiry sweep while a concrete background Git sync for the
   repository is actively running
-- Delete the bare git repo (frees disk space, respects protocol expiry)
+- Delete the view if no announcement for the same owner/identifier is admitted
 - Set `soft_expired = true`
 - Extend `expires_at` by 24 hours (`SOFT_EXPIRY_EXTENDED`)
 - Continue syncing state events (same as active purgatory)
 
+Before deletion, `cleanup_announcements` takes the owner's repository lifecycle
+write lock (shared with HTTP and recovery), then tries an exclusive identifier
+activity guard. Admission, state processing, pushes, background fetching, and
+promotion hold shared activity guards. Cleanup never queues this writer, so
+nested processing and recovery cannot deadlock against it. After querying the
+main database, cleanup rechecks the event ID and deadline under the map entry
+lock. A changed entry is left for the next sweep. Database or filesystem errors
+leave the entry eligible for retry. Promotion rechecks view existence after
+acquiring its activity guard, including cross-owner state-copy targets: a
+notification queued before expiry cannot advertise a view that expiry removed.
+
+A committed announcement at the same owner/identifier protects the view, even
+when it is older than the pending replacement. If the pending event is already
+committed or superseded, only its stale purgatory entry is removed; its ID is
+not marked expired. Otherwise metadata follows the two expiry phases while the
+admitted view remains intact.
+
+Current admission, checked under the lifecycle and activity guards, determines
+whether the view is retained. Checkpoint age and which admission originally
+created the directory do not exempt it from cleanup. This prevents stale
+checkpoints from deleting admitted views without leaving unadmitted directories
+behind. Already missing admitted views are not repaired by this sweep.
+
 **Phase 2 — 24-hour soft expiry (`soft_expired == true`):**
+- Recheck admission and remove any unadmitted view before discarding metadata;
+  failures retain the entry for retry, just as in phase 1
 - Add event ID to `expired_events` (prevents re-sync loops)
 - Remove entry completely from `announcement_purgatory`
 
@@ -403,7 +428,7 @@ Announcement ──> ACTIVE ─────────────────�
                     │                                     │
                     v                                     │
                SOFT_EXPIRED ──────────────────────────────┘
-               (bare repo deleted,        ^
+               (unadmitted view deleted,        ^
                 event retained)           │
                     │                     │
                     ├── State event arrives (revival)
@@ -414,7 +439,7 @@ Announcement ──> ACTIVE ─────────────────�
 | Exit | Trigger | Action |
 |------|---------|--------|
 | **Promotion** | Git data arrives | Move to database, sync upgrades to Full |
-| **Soft expiry** | Initial 30-min timeout | Delete bare repo, retain event, continue sync |
+| **Soft expiry** | Initial 30-min timeout | Delete unadmitted view; retain event, continue sync |
 | **Full expiry** | 24-hour soft expiry | Add to expired_events, remove from purgatory |
 | **Deletion** | Kind 5 event | Delete bare repo, remove from purgatory |
 | **Replacement** | Newer announcement (same pubkey, identifier) | Replace entry, extend expiry |
@@ -802,9 +827,11 @@ impl Purgatory {
 
 ```rust
 impl Purgatory {
-    /// Remove expired entries (called every 60 seconds)
-    /// Handles two-phase soft expiry for announcements
-    pub fn cleanup(&self);
+    /// Expire announcements after database and lifecycle checks (every 60 seconds).
+    pub async fn cleanup_announcements(&self, lifecycle: &RepositoryLifecycle, database: &SharedDatabase) -> usize;
+
+    /// Independently expire state and PR entries.
+    pub fn cleanup(&self) -> (usize, usize, usize);
     
     /// Extend expiry for state/PR entries about to be processed
     pub fn extend_expiry(&self, identifier: &str, event_ids: &[EventId], duration: Duration);
@@ -938,7 +965,7 @@ Located in each module:
 Located in [`tests/`](../../tests/):
 
 - **Announcement purgatory flow** - Announcement enters purgatory, git data promotes it
-- **Announcement soft expiry** - Bare repo deleted after 30 min, event retained 24h
+- **Announcement soft expiry** - Unadmitted view deleted after 30 min, event retained 24h
 - **Announcement revival** - State event revives soft-expired announcement
 - **State event purgatory flow** - Event arrives, git push releases it
 - **PR event purgatory flow** - Event arrives, git push releases it
@@ -994,7 +1021,7 @@ PR events can arrive before or after git data:
 
 **Solution:** Store each deadline as a `u64` second offset from a `saved_at: SystemTime` reference. On restore, subtract elapsed downtime from each offset to compute the new `Instant`. Entries whose deadline already passed during downtime get `expires_at = now` and are swept by the next cleanup tick.
 
-**Soft-expired announcements are excluded from persistence** because their bare repos have been deleted. Restoring them would leave purgatory entries pointing at non-existent repos. They are simply dropped; background sync will re-fetch the announcement event if needed.
+**Soft-expired announcements remain excluded from persistence.** Their in-memory revival window ends on restart, whether the view was deleted or protected. Background sync can re-fetch the announcement if needed.
 
 ---
 

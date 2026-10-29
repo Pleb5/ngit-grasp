@@ -71,7 +71,7 @@ pub struct GitArchiveMetadata {
 
 #[derive(Clone)]
 pub struct HoldingStore {
-    db: Arc<dyn NostrDatabase>,
+    pub(super) db: Arc<dyn NostrDatabase>,
     metadata_signer: Keys,
     archive_root: Option<PathBuf>,
 }

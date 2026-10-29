@@ -1,4 +1,5 @@
 pub mod deletion;
+pub mod event_integrity;
 mod history;
 mod holding;
 mod repository_locks;

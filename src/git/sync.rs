@@ -837,6 +837,22 @@ pub fn extract_identifier_from_pr_event(event: &Event) -> Option<String> {
 /// git/purgatory lifecycle events.
 #[async_trait]
 pub trait PurgatoryPromotionHooks: Send + Sync {
+    /// Reserve durable retry ownership before any promotion side effects.
+    async fn begin_promotion(
+        &self,
+        _event: &Event,
+    ) -> anyhow::Result<Option<Box<dyn Send + Sync>>> {
+        Ok(None)
+    }
+
+    async fn save_event(
+        &self,
+        database: &SharedDatabase,
+        event: &Event,
+    ) -> anyhow::Result<SaveEventStatus> {
+        Ok(database.save_event(event).await?)
+    }
+
     /// Called immediately before an accepted purgatory event is saved to the
     /// main database.
     async fn before_event_saved(&self, _event: &Event, _context: PurgatorySaveContext) {}
@@ -872,10 +888,19 @@ async fn save_promoted_event(
         hooks.before_event_saved(event, context).await;
     }
 
-    database
-        .save_event(event)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to save promoted event {}: {e}", event.id))
+    let status = if let Some(hooks) = promotion_hooks {
+        hooks.save_event(database, event).await?
+    } else {
+        database.save_event(event).await?
+    };
+    match status {
+        SaveEventStatus::Success
+        | SaveEventStatus::Rejected(nostr_sdk::prelude::RejectedReason::Duplicate) => Ok(status),
+        SaveEventStatus::Rejected(reason) => Err(anyhow::anyhow!(
+            "Promoted event {} was not saved: {reason:?}",
+            event.id
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,6 +926,8 @@ pub async fn process_newly_available_git_data(
             return Ok(result);
         }
     };
+
+    let _activity = purgatory.announcement_activity(&identifier).await;
 
     debug!(
         identifier = %identifier,
@@ -1119,6 +1146,16 @@ async fn process_purgatory_state_events(
             continue;
         }
 
+        let _pending = match promotion_hooks {
+            Some(hooks) => match hooks.begin_promotion(&entry.event).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    result.errors.push(error.to_string());
+                    continue;
+                }
+            },
+            None => None,
+        };
         // Parse the state event
         let state = match RepositoryState::from_event(entry.event.clone()) {
             Ok(s) => s,
@@ -1278,12 +1315,32 @@ async fn process_purgatory_state_events(
                     // announcement was effectively satisfied.
                     for announcement in &db_repo_data.announcements {
                         let target_repo_path = git_data_path.join(announcement.repo_path());
+                        // Expiry may have removed another owner's view before
+                        // this processing pass acquired its activity guard.
+                        // A skipped copy is not evidence for admission.
+                        if !target_repo_path.is_dir() {
+                            continue;
+                        }
                         if target_repo_path == source_repo_path {
                             // This is the source repo — already handled by
                             // process_purgatory_announcements called before us.
                             continue;
                         }
                         let owner = &announcement.event.pubkey;
+                        let _pending = if let (Some(hooks), Some(entry)) = (
+                            promotion_hooks,
+                            purgatory.find_announcement(owner, identifier),
+                        ) {
+                            match hooks.begin_promotion(&entry.event).await {
+                                Ok(guard) => guard,
+                                Err(error) => {
+                                    result.errors.push(error.to_string());
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         if let (Some(hooks), Some(entry)) = (
                             promotion_hooks,
                             purgatory.find_announcement(owner, identifier),
@@ -1512,6 +1569,17 @@ async fn process_purgatory_pr_events(
             continue;
         }
 
+        let _pending = match promotion_hooks {
+            Some(hooks) => match hooks.begin_promotion(event).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    result.errors.push(error.to_string());
+                    continue;
+                }
+            },
+            None => None,
+        };
+
         // Extract owner pubkey. For `/prs/` sources this returns None — the
         // submitter in the URL is the contributor, not a maintainer of any
         // announced repo. We pass an empty string so the tagged-owner sync
@@ -1603,7 +1671,7 @@ async fn process_purgatory_pr_events(
 /// for that repository should be promoted to the database and served to clients.
 ///
 #[allow(clippy::too_many_arguments)]
-async fn process_purgatory_announcements(
+pub(crate) async fn process_purgatory_announcements(
     identifier: &str,
     source_repo_path: &Path,
     database: &SharedDatabase,
@@ -1612,7 +1680,15 @@ async fn process_purgatory_announcements(
     git_data_path: &Path,
     promotion_hooks: Option<&dyn PurgatoryPromotionHooks>,
 ) -> ProcessResult {
+    let _activity = purgatory.announcement_activity(identifier).await;
     let mut result = ProcessResult::default();
+
+    // Expiry can win before this activity guard is acquired. A notification
+    // about previously available Git data must not publish an announcement
+    // whose view was removed while promotion waited for the guard.
+    if !source_repo_path.is_dir() {
+        return result;
+    }
 
     // Extract owner pubkey from the source repo path
     let owner_pubkey = match extract_owner_from_repo_path(source_repo_path, git_data_path) {
@@ -1641,6 +1717,21 @@ async fn process_purgatory_announcements(
                 .push(format!("Failed to parse owner pubkey: {}", e));
             return result;
         }
+    };
+
+    let _pending = if let (Some(hooks), Some(entry)) = (
+        promotion_hooks,
+        purgatory.find_announcement(&owner, identifier),
+    ) {
+        match hooks.begin_promotion(&entry.event).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                result.errors.push(error.to_string());
+                return result;
+            }
+        }
+    } else {
+        None
     };
 
     if let (Some(hooks), Some(entry)) = (
@@ -1930,6 +2021,12 @@ mod tests {
                 .unwrap()
                 .repo_path(),
         );
+        crate::git::storage::LocalGitStorage::new(root.path())
+            .create_thin_view(
+                &crate::git::storage::FamilyKey::sha1("promotion-race").unwrap(),
+                &repo,
+            )
+            .unwrap();
         let database: SharedDatabase = Arc::new(nostr_memory::MemoryDatabase::unbounded());
         database.save_event(&old).await.unwrap();
         let purgatory = Arc::new(Purgatory::new(root.path().to_path_buf()));

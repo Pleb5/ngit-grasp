@@ -41,6 +41,9 @@ enum Cli {
     /// This is an operator/admin maintenance command and is idempotent.
     HoldingEject(nostr::lifecycle::HoldingEjectArgs),
 
+    /// Verify persisted event IDs/signatures; stop the relay before running.
+    EventIntegrityCheck(nostr::lifecycle::event_integrity::EventIntegrityArgs),
+
     /// Queue storage- and event-authorization integrity checks in the running relay.
     IntegrityCheck(ngit_grasp::git::integrity::IntegrityCheckArgs),
 }
@@ -75,6 +78,7 @@ async fn main() -> Result<()> {
         "cleanup-empty-repos",
         "holding-eject",
         "integrity-check",
+        "event-integrity-check",
         "help",
     ];
     let has_subcommand = args.get(1).is_some_and(|a| {
@@ -88,6 +92,7 @@ async fn main() -> Result<()> {
     match Cli::parse_from(args) {
         Cli::CleanupEmptyRepos(cleanup_args) => cleanup_empty_repos::run(&cleanup_args).await,
         Cli::HoldingEject(eject_args) => nostr::lifecycle::run_holding_eject(eject_args).await,
+        Cli::EventIntegrityCheck(args) => nostr::lifecycle::event_integrity::run(&args).await,
         Cli::IntegrityCheck(integrity_args) => {
             let path = ngit_grasp::git::integrity::enqueue_manual_check(&integrity_args)?;
             println!(

@@ -37,7 +37,7 @@ pub struct SupersededRecord {
 
 #[derive(Clone)]
 pub struct ReplaceableHistoryStore {
-    db: Arc<dyn NostrDatabase>,
+    pub(super) db: Arc<dyn NostrDatabase>,
     metadata_signer: Keys,
 }
 

@@ -12,7 +12,10 @@
 //! - **Automatic expiry**: Entries expire after 30 minutes by default
 //! - **Separate stores**: State events and PR events use different indexing strategies
 
+mod announcement_expiry;
+pub(crate) mod event_integrity;
 mod helpers;
+pub mod pending_saves;
 pub mod persistence;
 pub mod promotion_hooks;
 pub mod sync;
@@ -44,7 +47,7 @@ pub(crate) const DEFAULT_EXPIRY: Duration = Duration::from_secs(1800);
 
 /// Extended expiry for soft-expired announcements (24 hours).
 ///
-/// After the initial 30-minute expiry, the bare repo is deleted but the event is
+/// After initial expiry, an unadmitted view can be deleted; the event is
 /// retained for this additional period. This allows revival if a state event arrives
 /// late (e.g. slow sync), without permanently blocking the repository.
 const SOFT_EXPIRY_EXTENDED: Duration = Duration::from_secs(86400);
@@ -110,8 +113,8 @@ struct SerializablePrPurgatoryEntry {
 /// Stores `Instant` fields as `Duration` offsets from the `saved_at` timestamp
 /// in `PurgatoryState`, allowing state to be persisted and restored across restarts.
 ///
-/// Note: soft-expired entries (bare repo deleted) are NOT persisted — they have
-/// no git repo on disk and would be immediately cleaned up on restore anyway.
+/// Note: soft-expired entries are NOT persisted; their revival window remains
+/// in-memory only, whether their view was deleted or protected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SerializableAnnouncementPurgatoryEntry {
     /// The nostr announcement event (kind 30617)
@@ -185,6 +188,9 @@ pub struct Purgatory {
     /// Key: (PublicKey, String) where String is the repository identifier.
     announcement_purgatory: Arc<DashMap<(PublicKey, String), AnnouncementPurgatoryEntry>>,
 
+    /// Admission/promotion activity, shared across all owners of an identifier.
+    announcement_activity: Arc<DashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+
     /// State events (kind 30618) indexed by repository identifier.
     /// Multiple state events can wait for the same identifier (different maintainers).
     state_events: Arc<DashMap<String, Vec<StatePurgatoryEntry>>>,
@@ -232,6 +238,7 @@ impl Purgatory {
     pub fn new(git_data_path: impl Into<PathBuf>) -> Self {
         Self {
             announcement_purgatory: Arc::new(DashMap::new()),
+            announcement_activity: Arc::new(DashMap::new()),
             state_events: Arc::new(DashMap::new()),
             pr_events: Arc::new(DashMap::new()),
             sync_queue: Arc::new(DashMap::new()),
@@ -1292,7 +1299,7 @@ impl Purgatory {
     ///
     /// # Arguments
     /// * `event_id` - The event ID to mark as expired
-    fn mark_expired(&self, event_id: EventId) {
+    pub(crate) fn mark_expired(&self, event_id: EventId) {
         self.expired_events.insert(event_id, Instant::now());
     }
 
@@ -1330,7 +1337,8 @@ impl Purgatory {
             .collect()
     }
 
-    /// Remove expired entries from purgatory.
+    /// Remove expired state and PR entries from purgatory.
+    /// Announcement expiry is handled separately by `cleanup_announcements`.
     ///
     /// Should be called periodically (every 60 seconds) by background task to clean up
     /// entries that have exceeded their expiry deadline.
@@ -1343,98 +1351,14 @@ impl Purgatory {
     /// to support migration scripts and operational monitoring.
     ///
     /// # Returns
-    /// Tuple of (num_announcement_removed, num_state_removed, num_pr_removed)
+    /// Tuple of (0, num_state_removed, num_pr_removed). The first slot is
+    /// retained for compatibility; `cleanup_announcements` returns its own count.
     pub fn cleanup(&self) -> (usize, usize, usize) {
         let now = Instant::now();
 
-        // Process expired announcements with two-phase soft expiry:
-        //
-        // Phase 1 (initial expiry, !soft_expired): Delete bare repo, set soft_expired=true,
-        //   extend expiry by SOFT_EXPIRY_EXTENDED so the event is retained for revival.
-        // Phase 2 (extended expiry, soft_expired): Fully remove from purgatory.
-        //
-        // Collect entries that have passed their expires_at deadline.
-        let expired_announcements: Vec<(PublicKey, String, PathBuf, EventId, bool)> = self
-            .announcement_purgatory
-            .iter()
-            .filter(|entry| {
-                entry.value().expires_at <= now && !self.identifier_sync_in_progress(&entry.key().1)
-            })
-            .map(|entry| {
-                let key = entry.key();
-                let v = entry.value();
-                (
-                    key.0,
-                    key.1.clone(),
-                    v.repo_path.clone(),
-                    v.event.id,
-                    v.soft_expired,
-                )
-            })
-            .collect();
-
-        let mut announcement_removed = 0;
-        for (owner, identifier, repo_path, event_id, already_soft_expired) in expired_announcements
-        {
-            if already_soft_expired {
-                // Phase 2: fully remove
-                self.mark_expired(event_id);
-                self.announcement_purgatory
-                    .remove(&(owner, identifier.clone()));
-                announcement_removed += 1;
-                tracing::info!(
-                    owner = %owner,
-                    identifier = %identifier,
-                    "Announcement fully expired from purgatory (soft expiry period elapsed)"
-                );
-            } else {
-                // Phase 1: soft expiry — delete bare repo, retain event.
-                //
-                // Only transition to soft_expired if the directory is gone (or never
-                // existed). If removal fails we leave the entry untouched so the next
-                // cleanup cycle retries the deletion automatically.
-                let repo_gone = if repo_path.exists() {
-                    match std::fs::remove_dir_all(&repo_path) {
-                        Ok(()) => {
-                            tracing::info!(
-                                path = %repo_path.display(),
-                                owner = %owner,
-                                identifier = %identifier,
-                                "Deleted bare repository during soft expiry (event retained for revival)"
-                            );
-                            true
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %repo_path.display(),
-                                error = %e,
-                                "Failed to delete bare repository during soft expiry; will retry next cleanup cycle"
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    // Already gone (e.g. deleted externally)
-                    true
-                };
-
-                if repo_gone {
-                    // Mark soft_expired and extend expiry
-                    if let Some(mut entry) = self
-                        .announcement_purgatory
-                        .get_mut(&(owner, identifier.clone()))
-                    {
-                        entry.soft_expired = true;
-                        entry.expires_at = now + SOFT_EXPIRY_EXTENDED;
-                    }
-                    tracing::debug!(
-                        owner = %owner,
-                        identifier = %identifier,
-                        "Announcement soft-expired: bare repo deleted, event retained for 24h"
-                    );
-                }
-            }
-        }
+        // Announcement expiry requires asynchronous database and lifecycle checks;
+        // the server calls cleanup_announcements before this independent sweep.
+        let announcement_removed = 0;
 
         let mut state_removed = 0;
 
@@ -1760,8 +1684,8 @@ impl Purgatory {
         let now_instant = Instant::now();
 
         // Convert announcement_purgatory to serializable format.
-        // Skip soft-expired entries: their bare repos have been deleted, so they
-        // cannot be meaningfully restored (the repo path no longer exists on disk).
+        // Keep the existing in-memory-only revival window for soft-expired entries.
+        // Their repository may have been removed or protected by admission.
         let mut announcement_purgatory = HashMap::new();
         for entry in self.announcement_purgatory.iter() {
             let e = entry.value();
@@ -2360,8 +2284,13 @@ fn test_cleanup_preserves_non_expired_entries() {
     assert_eq!(pr_count, 1);
 }
 
-#[test]
-fn cleanup_defers_expiry_only_while_repository_sync_is_active() {
+#[tokio::test]
+async fn cleanup_defers_expiry_only_while_repository_sync_is_active() {
+    let database: crate::nostr::SharedDatabase =
+        Arc::new(nostr_memory::MemoryDatabase::unbounded());
+    let lifecycle = crate::nostr::lifecycle::RepositoryLifecycle::new(
+        crate::nostr::lifecycle::RepositoryLifecycleLocks::in_memory(),
+    );
     let purgatory = Purgatory::new(PathBuf::new());
     let keys = Keys::generate();
     let identifier = "large-repository";
@@ -2405,6 +2334,7 @@ fn cleanup_defers_expiry_only_while_repository_sync_is_active() {
         .unwrap()
         .in_progress = true;
 
+    purgatory.cleanup_announcements(&lifecycle, &database).await;
     let removed = purgatory.cleanup();
     assert_eq!(removed, (0, 0, 0));
     assert!(
@@ -2423,6 +2353,7 @@ fn cleanup_defers_expiry_only_while_repository_sync_is_active() {
         .get_mut(identifier)
         .unwrap()
         .in_progress = false;
+    purgatory.cleanup_announcements(&lifecycle, &database).await;
     let removed = purgatory.cleanup();
     assert_eq!(removed, (0, 1, 1));
     assert!(

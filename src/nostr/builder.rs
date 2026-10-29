@@ -4,6 +4,8 @@
 /// Deletion behaviour is owned by the `nostr::lifecycle` subsystem;
 /// this module keeps top-level `admit_event`
 /// dispatch and non-deletion admission/router policy logic.
+mod pending_saves;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -78,6 +80,7 @@ pub struct Nip34WritePolicy {
     state_policy: StatePolicy,
     pr_event_policy: PrEventPolicy,
     related_event_policy: RelatedEventPolicy,
+    pending_saves: crate::purgatory::pending_saves::PendingSaves,
     proactive_participant_authors: SharedProactiveParticipantAuthorIndex,
     deletion: DeletionService,
     rejected_events_index: Arc<RwLock<Option<Arc<RejectedEventsIndex>>>>,
@@ -137,6 +140,9 @@ impl Nip34WritePolicy {
             state_policy: StatePolicy::new(ctx.clone()),
             pr_event_policy: PrEventPolicy::new(ctx.clone(), repo_init_locks),
             related_event_policy: RelatedEventPolicy::new(ctx.clone()),
+            pending_saves: crate::purgatory::pending_saves::PendingSaves::new(
+                ctx.git_data_path.clone(),
+            ),
             proactive_participant_authors:
                 crate::nostr::policy::ProactiveParticipantAuthorIndex::shared(),
             deletion: DeletionService::new(deletion_ctx),
@@ -158,6 +164,53 @@ impl Nip34WritePolicy {
             IdentityAdmission::NotIdentity => {
                 reject_invalid("Proactive identity policy received a non-identity event")
             }
+        }
+    }
+
+    /// Read-only rejection checks for untrusted sync payloads. Acceptance here
+    /// is provisional: normal admission must still run after verification.
+    /// Announcement validation is deliberately excluded: it can evict purgatory
+    /// entries. Likewise, Git checks and deletion handlers may mutate state.
+    pub(crate) async fn precheck_synced_event(&self, event: &Event) -> Option<WritePolicyResult> {
+        let owner = self.relay_owner_pubkey == Some(event.pubkey);
+        if !owner {
+            if let Some(reason) = self.check_event_blacklist(event) {
+                return Some(WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    reason,
+                ));
+            }
+        }
+        let result = match event.kind {
+            Kind::Metadata | Kind::RelayList if !owner => {
+                self.handle_proactive_identity(event).await
+            }
+            Kind::RepoState => match self.state_policy.validate(event) {
+                StateResult::Reject(reason) => reject_invalid(reason),
+                StateResult::Accept => return None,
+            },
+            Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                if PrEventPolicy::commit(event).is_none() {
+                    return Some(reject_invalid("PR event has no 'c' tag"));
+                }
+                if crate::grasp06::policy::event_qualifies_for_pr_relaxation(
+                    event,
+                    &self.ctx.config,
+                ) {
+                    return None;
+                }
+                self.handle_related_event(event, "PR").await
+            }
+            Kind::GitRepoAnnouncement
+            | Kind::GitUserGraspList
+            | Kind::EventDeletion
+            | Kind::RequestToVanish => return None,
+            _ if owner => return None,
+            _ => self.handle_related_event(event, "Event").await,
+        };
+        match result {
+            WritePolicyResult::Accept => None,
+            rejection => Some(rejection),
         }
     }
 
@@ -240,9 +293,42 @@ impl Nip34WritePolicy {
         event: &Event,
         context: SaveContext,
     ) -> anyhow::Result<AcceptedEventSaveOutcome> {
-        self.event_persistence()
+        let _activity = if event.kind == Kind::GitRepoAnnouncement {
+            match event.tags.identifier() {
+                Some(identifier) => {
+                    Some(self.ctx.purgatory.announcement_activity(&identifier).await)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        match self
+            .event_persistence()
             .save_accepted_event(event, context)
             .await
+        {
+            Ok(outcome) => {
+                if let Err(error) = self.pending_saves.finish(event.id) {
+                    tracing::warn!(event_id = %event.id, %error, "Saved event; pending intent will reconcile on retry");
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                if error
+                    .downcast_ref::<crate::nostr::persistence::SaveRejected>()
+                    .is_some()
+                {
+                    self.pending_saves.abandon(event.id)?;
+                    return Err(error);
+                }
+                self.pending_saves.failed(event).map_err(|journal_error| {
+                    anyhow::anyhow!("{error}; could not journal pending save: {journal_error}")
+                })?;
+                self.detach_pending_event(event);
+                Err(error)
+            }
+        }
     }
 
     /// Extract repository identifier from event's 'd' tag.
@@ -301,7 +387,11 @@ impl Nip34WritePolicy {
     }
 
     /// Handle repository announcement event
-    async fn handle_announcement(&self, event: &Event) -> WritePolicyResult {
+    async fn handle_announcement(
+        &self,
+        event: &Event,
+        committed: &mut Option<AcceptedEventSaveOutcome>,
+    ) -> WritePolicyResult {
         let event_id_str = event.id.to_bech32().unwrap_or_else(|_| event.id.to_hex());
 
         let admission = self.announcement_policy.validate(event).await;
@@ -422,16 +512,22 @@ impl Nip34WritePolicy {
                         );
                         // Don't create bare repository for external announcements
 
-                        // Persist the announcement before re-evaluating state:
-                        // membership is computed from the database and this may
-                        // be an invited maintainer's acceptance. The relay
-                        // builder's later save is an idempotent duplicate.
-                        if let Err(e) = self.ctx.database.save_event(event).await {
-                            tracing::warn!(
-                                event_id = %event_id_str,
-                                error = %e,
-                                "Failed to pre-save maintainer announcement before reconciliation"
-                            );
+                        // Membership reconciliation needs the committed announcement.
+                        // Carry that outcome to the admission caller rather than
+                        // performing a second write after reconciliation.
+                        match self
+                            .save_accepted_event(event, SaveContext::DirectWritePolicyAcceptance)
+                            .await
+                        {
+                            Ok(outcome) => {
+                                *committed = Some(outcome);
+                                if outcome == AcceptedEventSaveOutcome::Replaced {
+                                    return WritePolicyResult::Accept;
+                                }
+                            }
+                            Err(error) => {
+                                return reject_error(format!("Event persistence failed: {error}"))
+                            }
                         }
 
                         // Check purgatory for state events that might now be authorized
@@ -898,6 +994,44 @@ impl WritePolicy for Nip34WritePolicy {
                 }
             }
 
+            let mut activity_identifiers = match event.kind {
+                Kind::GitRepoAnnouncement | Kind::RepoState => {
+                    event.tags.identifier().into_iter().collect::<Vec<_>>()
+                }
+                Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                    Self::extract_repos_from_pr_event(event)
+                }
+                _ => Vec::new(),
+            };
+            activity_identifiers.sort();
+            activity_identifiers.dedup();
+            let mut _announcement_activity = Vec::new();
+            for identifier in activity_identifiers {
+                _announcement_activity
+                    .push(self.ctx.purgatory.announcement_activity(&identifier).await);
+            }
+
+            let durable_intent = matches!(
+                event.kind,
+                Kind::GitRepoAnnouncement
+                    | Kind::RepoState
+                    | Kind::GitPullRequest
+                    | Kind::GitPullRequestUpdate
+                    | Kind::EventDeletion
+                    | Kind::RequestToVanish
+            );
+            let admission = if durable_intent {
+                self.pending_saves.begin(event)
+            } else {
+                self.pending_saves.lease(event)
+            };
+            let _admission = match admission {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return reject_error(format!("Cannot prepare event persistence: {error}"))
+                }
+            };
+
             // Deletion / vanish gate.
             //
             // The relay-builder library has a `check_id` gate that runs *before*
@@ -909,6 +1043,7 @@ impl WritePolicy for Nip34WritePolicy {
             // own persistent `Tombstones` store so deleted events (and events
             // from vanished pubkeys) stay rejected across restarts.
             if let Some(rejection) = self.deletion.gate(event).await {
+                self.finish_rejected_intent(event, &rejection);
                 return rejection;
             }
 
@@ -916,6 +1051,7 @@ impl WritePolicy for Nip34WritePolicy {
             // Sync uses localhost:0 as a dummy address
             let is_synced = addr.ip().is_loopback() && addr.port() == 0;
 
+            let mut committed = None;
             let result = match event.kind {
                 // The relay's own identity events are always welcome: the
                 // startup seeding path stores them directly, and the
@@ -931,7 +1067,7 @@ impl WritePolicy for Nip34WritePolicy {
                     WritePolicyResult::Accept
                 }
                 Kind::Metadata | Kind::RelayList => self.handle_proactive_identity(event).await,
-                Kind::GitRepoAnnouncement => self.handle_announcement(event).await,
+                Kind::GitRepoAnnouncement => self.handle_announcement(event, &mut committed).await,
                 Kind::RepoState => self.handle_state(event, is_synced).await,
                 Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
                     self.handle_pr_event(event, is_synced).await
@@ -967,7 +1103,51 @@ impl WritePolicy for Nip34WritePolicy {
                 _ => self.handle_related_event(event, "Event").await,
             };
 
-            result
+            match result {
+                WritePolicyResult::Accept if event.kind.is_ephemeral() => {
+                    if is_synced {
+                        reject_invalid("ephemeral events are not persisted through sync")
+                    } else {
+                        WritePolicyResult::Accept
+                    }
+                }
+                WritePolicyResult::Accept => {
+                    let saved = match committed {
+                        Some(outcome) => Ok(outcome),
+                        None => {
+                            self.save_accepted_event(
+                                event,
+                                SaveContext::DirectWritePolicyAcceptance,
+                            )
+                            .await
+                        }
+                    };
+                    match saved {
+                        Ok(AcceptedEventSaveOutcome::Replaced) => {
+                            duplicate("superseded by a newer event")
+                        }
+                        Ok(outcome) => {
+                            if !is_synced {
+                                if outcome == AcceptedEventSaveOutcome::Saved {
+                                    if let Some(relay) = self.local_relay() {
+                                        relay.notify_event(event.clone());
+                                    }
+                                }
+                                // Stop the framework here: a second write could
+                                // resurrect this event after a concurrent deletion.
+                                duplicate("event stored")
+                            } else {
+                                WritePolicyResult::Accept
+                            }
+                        }
+                        Err(error) => reject_error(format!("Event persistence failed: {error}")),
+                    }
+                }
+                rejection => {
+                    self.finish_rejected_intent(event, &rejection);
+                    rejection
+                }
+            }
         })
     }
 }

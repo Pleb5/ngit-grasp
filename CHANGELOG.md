@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.10] - 2026-10-28
+
+### Security
+
+- Update `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.11 to reject
+  distrusted emSign certificate paths (RUSTSEC-2026-0382 and RUSTSEC-2026-0381)
+  in outbound Nostr TLS connections.
+- Update OpenSSL to 3.5.9 LTS in Nix builds and Linux release archives,
+  including the September 2026 security fixes.
+
+**NixOS operators: update OpenSSL as well.** Update your deployment's nixpkgs
+pin to obtain patched OpenSSL, then rebuild and activate your NixOS configuration.
+The ngit-grasp NixOS module uses OpenSSL from your deployment's nixpkgs, so
+bumping only ngit-grasp does not update it.
+
+### Fixed
+
+- Restrict announcement-expiry deletion to repositories with no admitted
+  announcement. Preserve admitted maintainer views, coordinate cleanup
+  with uploads and promotion, and recheck replacements and extended deadlines.
+  Retry database or deletion failures; apply the same admission check to older
+  checkpoints and both expiry phases. Already missing views are not restored.
+
+### Documentation
+
+- Require local and remote `stable` updates in the stable-release checklist,
+  alongside `master` and the version tag, with post-push verification.
+
+## [3.0.9] - 2026-10-27
+
+### Security
+
+- Independently verify synced event IDs and signatures after read-only rejection
+  checks and before admission side effects. Rejected events retained for dependency
+  recovery still verify before caching. Verify transient fetch results before
+  deduplication. Forged
+  copies cannot poison recovery for the genuine event with the same claimed ID.
+- Reject non-global IPv4 destinations embedded in well-known NAT64 and 6to4
+  addresses. Reject the deployment-specific local-use NAT64 prefix entirely.
+- Constrain both NIP-11 probe paths to authorized, pinned destination addresses;
+  disable redirects and environment proxies; cap response bodies at 256 KiB.
+
+Thanks to Cameron / SovTech for reporting these issues and describing fixes.
+
+**Optional stored-event check:** these issues were found by code review; no
+exploitation has been reported to us. Upgrading enables the admission checks
+without requiring a historical scan. Operators who want to check previously
+retained data can stop the upgraded relay, back up its data, and run
+`ngit-grasp event-integrity-check --relay-data-path <relay-dir> --git-data-path <git-dir>`.
+Inspect the report before deciding whether to rerun with `--execute` to purge
+invalid payloads. Keep the relay stopped throughout inspection and repair;
+this is not a live background scan. After any repair, run the report-only
+command again before restarting. See [stored-event verification and repair](docs/how-to/verify-stored-events.md)
+for complete commands and recovery limits. This does not undo historical Git
+or deletion side effects automatically.
+
+### Fixed
+
+- Make staging test commits deterministic across clock boundaries so owed-history
+  recovery checks do not fail when fixture creation crosses a second.
+- Keep test assertion output with Cargo diagnostics in CI log tails while
+  preserving the test command's failure status.
+
+- Journal pending event saves before Git admission side effects, and retry
+  transient database failures with capped exponential backoff for up to 30 minutes.
+  Revalidate policy on retry, recover pending work after restart, and expire
+  unsaved PR refs and their event-specific family retention through lifecycle
+  cleanup. Direct submissions acknowledge completed writes or explicit duplicates;
+  purgatory promotions no longer mistake a backend rejection for a saved event.
+
+### Added
+
+- Add `event-integrity-check` to report and optionally purge invalid stored
+  event payloads across the relay's databases and pending-event checkpoints.
+  Include deletion-lifecycle cleanup and reset unverifiable negative caches
+  so genuine events can be recovered after repair.
+
 ## [3.0.8] - 2026-10-18
 
 Harden NIP-77 reconciliation, escape reflected 404 paths, tighten tag push

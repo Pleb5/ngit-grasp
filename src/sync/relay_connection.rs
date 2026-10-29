@@ -38,6 +38,32 @@ const NEGENTROPY_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
 /// NIP-11 is advisory and must not hold up a connected relay indefinitely.
 const NIP11_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Bound the bytes retained from an untrusted advisory document.
+const NIP11_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Never fall back to a second DNS lookup after policy authorization.
+#[derive(Debug)]
+struct Nip11Resolver {
+    host: String,
+    addresses: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for Nip11Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let matches = name
+            .as_str()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&self.host);
+        let addresses = self.addresses.clone();
+        Box::pin(async move {
+            if !matches || addresses.is_empty() {
+                return Err(std::io::Error::other("unvetted NIP-11 host").into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// Conservative subscription budget when NIP-11 omits `max_subscriptions`.
 const FALLBACK_SUBSCRIPTION_BUDGET: usize = 20;
 
@@ -1053,20 +1079,58 @@ impl RelayConnection {
         }
 
         let fetch = async {
-            let response = reqwest::Client::new()
+            let policy = OutboundTargetPolicy {
+                allow_non_global: self.policy.allow_non_global
+                    || self.source == RelayTargetSource::OperatorConfigured,
+            };
+            let resolved = policy
+                .authorize_resolved(OutboundTargetKind::EventRelay, &self.url)
+                .await?;
+            let addresses = if resolved.addresses.is_empty() {
+                // Explicitly trusted/local targets still resolve only once.
+                tokio::net::lookup_host((resolved.target.host.as_str(), resolved.target.port))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .collect()
+            } else {
+                resolved
+                    .addresses
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(ip, resolved.target.port))
+                    .collect()
+            };
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(std::sync::Arc::new(Nip11Resolver {
+                    host: resolved.target.host,
+                    addresses,
+                }))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut response = client
                 .get(document_url)
                 .header(reqwest::header::ACCEPT, "application/nostr+json")
                 .send()
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             if !response.status().is_success() {
-                tracing::debug!(
-                    relay = %self.url,
-                    status = %response.status(),
-                    "NIP-11 fetch returned a non-success status"
-                );
+                return Ok::<_, String>(None);
+            }
+            if response
+                .content_length()
+                .is_some_and(|size| size > NIP11_MAX_BODY_BYTES as u64)
+            {
                 return Ok(None);
             }
-            response.text().await.map(Some)
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                if chunk.len() > NIP11_MAX_BODY_BYTES - body.len() {
+                    return Ok(None);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(String::from_utf8(body).ok())
         };
         let body = match tokio::time::timeout(NIP11_FETCH_TIMEOUT, fetch).await {
             Ok(Ok(Some(body))) => body,
@@ -1091,15 +1155,6 @@ impl RelayConnection {
     /// request — the subsequent `connect()` then fails with the same policy
     /// rejection through its own pre-dial check.
     pub async fn preflight_limit_hints(&self) -> RelayLimitHints {
-        if self.source == RelayTargetSource::EventDirected
-            && self
-                .policy
-                .authorize_resolved(OutboundTargetKind::EventRelay, &self.url)
-                .await
-                .is_err()
-        {
-            return RelayLimitHints::default();
-        }
         self.fetch_limit_hints().await
     }
 
@@ -2374,6 +2429,11 @@ impl RelayConnection {
                     item = stream.next(), if !drained => {
                         match item {
                             Some(Ok(event)) => {
+                                // Verify before ID-based deduplication: a forged copy
+                                // must not displace a genuine event in this result set.
+                                if event.verify().is_err() {
+                                    continue;
+                                }
                                 // Match the SDK fetch API's existing buffer cap.
                                 if events.len() >= 10_000 && !events.contains(&event) {
                                     return Err("too many fetched events".to_string());
@@ -3352,6 +3412,184 @@ mod tests {
         assert!(connection.mark_negentropy_unsupported_and_should_log());
         assert!(!clone.mark_negentropy_unsupported_and_should_log());
         assert!(!connection.supports_negentropy().await);
+    }
+
+    #[tokio::test]
+    async fn fetch_events_rechecks_payloads_after_sdk_cache_hit() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let genuine = EventBuilder::new(Kind::TextNote, "genuine")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let expected = genuine.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut requests = 0;
+            while let Some(frame) = ws.next().await {
+                let Ok(frame) = frame else { break };
+                if !frame.is_text() {
+                    continue;
+                }
+                let request: serde_json::Value =
+                    serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if request[0] != "REQ" {
+                    continue;
+                }
+                requests += 1;
+                let mut event = genuine.clone();
+                if requests == 2 {
+                    event.content = "forged cache hit".into();
+                }
+                ws.send(Message::Text(
+                    serde_json::json!(["EVENT", request[1], event])
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    serde_json::json!(["EOSE", request[1]]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let connection = permissive_connection(&url, Keys::generate());
+        connection.connect(3).await.unwrap();
+        for expected_events in [vec![expected.clone()], vec![], vec![expected.clone()]] {
+            let events = connection
+                .fetch_events(Filter::new().id(expected.id), Duration::from_secs(3))
+                .await
+                .unwrap();
+            assert_eq!(events, expected_events);
+        }
+        connection.disconnect().await;
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn nip11_checks_policy_on_both_entry_points() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = RelayConnection::new(
+            format!("ws://{}", listener.local_addr().unwrap()),
+            None,
+            RelayTargetSource::EventDirected,
+            OutboundTargetPolicy::default(),
+        );
+        assert!(!connection.preflight_limit_hints().await.grasp08);
+        assert!(!connection.fetch_limit_hints().await.grasp08);
+        // Neither call may have opened a connection to the forbidden target.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn nip11_pinned_resolver_never_falls_back() {
+        use reqwest::dns::Resolve;
+        let address = "127.0.0.1:1234".parse().unwrap();
+        let resolver = Nip11Resolver {
+            host: "relay.example".into(),
+            addresses: vec![address],
+        };
+        let addresses: Vec<_> = resolver
+            .resolve("relay.example".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(addresses, vec![address]);
+        assert!(resolver
+            .resolve("other.example".parse().unwrap())
+            .await
+            .is_err());
+        let empty = Nip11Resolver {
+            host: "relay.example".into(),
+            addresses: vec![],
+        };
+        assert!(empty
+            .resolve("relay.example".parse().unwrap())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn nip11_refuses_redirects_and_oversized_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let valid = r#"{"supported_grasps":["GRASP-08"]}"#;
+        let oversized = format!("{}{}", valid, " ".repeat(NIP11_MAX_BODY_BYTES));
+        let redirect_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let responses = [
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    valid.len(),
+                    valid
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{}\r\nContent-Length: 0\r\n\r\n",
+                    redirect_target.local_addr().unwrap()
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    oversized.len(),
+                    oversized
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    oversized.len(),
+                    oversized
+                ),
+                false,
+            ),
+        ];
+        for (response, expected) in responses {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 8192);
+                }
+                // Early rejection can close the socket while the oversized body is sent.
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+            let connection = RelayConnection::new(
+                url,
+                None,
+                RelayTargetSource::OperatorConfigured,
+                OutboundTargetPolicy::default(),
+            );
+            assert_eq!(connection.fetch_limit_hints().await.grasp08, expected);
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), redirect_target.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

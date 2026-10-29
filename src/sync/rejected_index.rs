@@ -1503,6 +1503,82 @@ impl RejectedEventsIndex {
     }
 }
 
+/// Offline checkpoint audit; avoids replaying forged payloads into live indexes.
+pub(crate) struct CheckpointAudit {
+    path: std::path::PathBuf,
+    state: Option<RejectedCacheState>,
+}
+
+impl CheckpointAudit {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let state = match std::fs::read(path) {
+            Ok(bytes) => {
+                let state: RejectedCacheState = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(
+                    state.version == 1,
+                    "unsupported rejected-cache checkpoint version"
+                );
+                Some(state)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            path: path.into(),
+            state,
+        })
+    }
+
+    pub fn inspect(
+        &self,
+        output: &mut dyn std::io::Write,
+    ) -> anyhow::Result<crate::nostr::lifecycle::event_integrity::ScanStats> {
+        use crate::nostr::lifecycle::event_integrity::{inspect_event, ScanStats};
+        let mut stats = ScanStats::default();
+        if let Some(state) = &self.state {
+            for event in state
+                .hot_cache
+                .entries
+                .values()
+                .map(|entry| &entry.event)
+                .chain(
+                    state
+                        .related_dependencies
+                        .values()
+                        .map(|entry| &entry.event),
+                )
+            {
+                inspect_event(event, "rejected-cache", &mut stats, output)?;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn purge(&mut self) -> anyhow::Result<usize> {
+        let Some(state) = &mut self.state else {
+            return Ok(0);
+        };
+        let before = serde_json::to_vec(state)?;
+        state
+            .hot_cache
+            .entries
+            .retain(|_, entry| entry.event.verify().is_ok());
+        state
+            .related_dependencies
+            .retain(|_, entry| entry.event.verify().is_ok());
+        // Payload-free rejection decisions cannot be authenticated. Reset
+        // them even on a retry after a partially completed database purge.
+        let reset = state.cold_index.entries.len() + state.unrecoverable.entries.len();
+        state.cold_index.entries.clear();
+        state.unrecoverable.entries.clear();
+        let after = serde_json::to_vec(state)?;
+        if before != after {
+            crate::atomic_file::write(&self.path, &after)?;
+        }
+        Ok(reset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2689,5 +2765,59 @@ mod tests {
 
         assert_eq!(index.related_len(), RELATED_MAX_ENTRIES);
         assert!(!index.contains(&oldest.id));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_integrity_tests {
+    use super::*;
+    use nostr_sdk::prelude::*;
+
+    #[test]
+    fn event_integrity_removes_forged_cache_payloads_and_negative_decisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rejected-events-cache.json");
+        let valid = EventBuilder::new(Kind::RepoState, "valid")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let mut forged = EventBuilder::new(Kind::RepoState, "bad")
+            .finalize(&Keys::generate())
+            .unwrap();
+        forged.content = "forged".into();
+        let cache = RejectedEventsIndex::new(Duration::from_secs(120), Duration::from_secs(600));
+        cache.add_state(
+            valid.clone(),
+            valid.pubkey,
+            "repo".into(),
+            RejectionReason::Other,
+        );
+        cache.add_state(
+            forged.clone(),
+            forged.pubkey,
+            "repo".into(),
+            RejectionReason::Other,
+        );
+        cache.add_unrecoverable(forged.id, forged.kind.as_u16());
+        cache.add_related_from_relay(
+            forged.clone(),
+            HashSet::from([valid.id]),
+            HashSet::new(),
+            None,
+        );
+        cache.save_to_disk(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut audit = CheckpointAudit::load(&path).unwrap();
+        let stats = audit.inspect(&mut Vec::new()).unwrap();
+        assert_eq!((stats.checked, stats.invalid), (3, 2));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        audit.purge().unwrap();
+        let state: RejectedCacheState =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(state.hot_cache.entries.contains_key(&valid.id));
+        assert!(state.cold_index.entries.is_empty());
+        assert!(!state.hot_cache.entries.contains_key(&forged.id));
+        assert!(!state.cold_index.entries.contains_key(&forged.id));
+        assert!(!state.unrecoverable.entries.contains_key(&forged.id));
+        assert!(!state.related_dependencies.contains_key(&forged.id));
     }
 }

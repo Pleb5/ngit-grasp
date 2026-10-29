@@ -794,6 +794,7 @@ mod tests {
                 "serve",
                 "cleanup-empty-repos",
                 "holding-eject",
+                "event-integrity-check",
                 "integrity-check"
             ]
         );
@@ -823,7 +824,7 @@ mod tests {
             .find(|option| option["env"] == "NGIT_GIT_DATA_PATH")
             .unwrap();
         assert_eq!(git_data["scope"], "shared");
-        assert_eq!(git_data["arguments"].as_array().unwrap().len(), 4);
+        assert_eq!(git_data["arguments"].as_array().unwrap().len(), 5);
         assert_eq!(git_data["defaults"], serde_json::json!(["./data/git"]));
 
         let database = options

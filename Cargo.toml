@@ -1,6 +1,6 @@
 [package]
 name = "ngit-grasp"
-version = "3.0.8"
+version = "3.0.10"
 edition = "2021"
 authors = ["ngit-grasp contributors"]
 license = "MIT"
@@ -85,6 +85,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 # git-http-backend = "0.3"
 
 [dev-dependencies]
+nostr-database = "0.45.2"
 # Testing
 grasp-audit = { path = "grasp-audit", version = "0.2.0" }
 tempfile = "3"

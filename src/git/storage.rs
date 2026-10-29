@@ -390,6 +390,18 @@ impl LocalGitStorage {
         self.update_internal_tip(key, BASE_REFS_PREFIX, source_ref, oid)
     }
 
+    /// Release only this source-ref/OID retention pair. Other events retaining
+    /// the same objects have distinct internal refs and remain reachable.
+    pub fn release_tip(&self, key: &FamilyKey, source_ref: &str, oid: &str) -> Result<()> {
+        let family = self.family_repo_path(key);
+        let digest = sha256::Hash::hash(format!("{source_ref}\0{oid}").as_bytes());
+        for prefix in [RETAINED_REFS_PREFIX, BASE_REFS_PREFIX] {
+            let reference = format!("{prefix}{digest}");
+            delete_ref_if_matches(&family, &reference, oid)?;
+        }
+        Ok(())
+    }
+
     fn update_internal_tip(
         &self,
         key: &FamilyKey,
@@ -413,6 +425,36 @@ impl LocalGitStorage {
         )?;
         Ok(internal_ref)
     }
+}
+
+/// Compare-and-delete without treating a Git I/O error as an absent ref.
+pub(crate) fn delete_ref_if_matches(repo: &Path, reference: &str, oid: &str) -> Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            reference,
+        ])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot inspect pending ref: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = format!("{reference} {oid}");
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == expected)
+    {
+        run_git(
+            Some(repo),
+            &["update-ref", "-d", reference, oid],
+            "expire pending event ref",
+        )?;
+    }
+    Ok(())
 }
 
 /// Exclusive access to a family's writable object database.
