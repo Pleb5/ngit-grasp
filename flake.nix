@@ -8,6 +8,14 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    reference-blossom = {
+      url = "github:hzrd149/blossom-server/a492dc61c4a581bbd0992546b2aec6f9aa543f75";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    ditto-blossom = {
+      url = "git+https://relay.ngit.dev/npub10qdp2fc9ta6vraczxrcs8prqnv69fru2k6s2dj48gqjcylulmtjsg9arpj/ditto-blossom.git?rev=f3c9cf1bb7735ace5399712c0010ed9c8cabaf7d&allRefs=1";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     release-ngit = {
       url = "git+https://relay.ngit.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit.git?rev=31e48be58ee3fa2e3c56b1df68b6358c385d5e91&allRefs=1";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -15,7 +23,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, release-ngit, crane }:
+  outputs = { self, nixpkgs, rust-overlay, release-ngit, crane, ditto-blossom, reference-blossom }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-linux" "x86_64-linux" "aarch64-darwin" "x86_64-darwin"
@@ -34,8 +42,17 @@
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" ];
         };
+        referenceBlossomServer = if system == "x86_64-linux" then
+          reference-blossom.packages.${system}.default.overrideAttrs (old: {
+            # Fixture-only: let the kernel choose a port, with no bind/rebind race.
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/config/schema.ts \
+                --replace-fail 'port: z.number().int().min(1).max(65535)' 'port: z.number().int().min(0).max(65535)'
+            '';
+          }) else null;
         ci = import ./.ngit/nix/workflows {
-          inherit pkgs;
+          inherit pkgs referenceBlossomServer;
+          blossomServer = if pkgs.stdenv.isLinux then ditto-blossom.packages.${system}.default else null;
           rustToolchain = pkgs.rust-bin.stable.latest.default;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
           src = self;
@@ -52,6 +69,8 @@
           # Single dev shell for the whole workspace (ngit-grasp + grasp-audit).
           buildInputs = with pkgs; [ rustToolchain pkg-config openssl git gitlint ];
 
+          REFERENCE_BLOSSOM_BIN = if referenceBlossomServer != null then "${referenceBlossomServer}/bin/blossom-server" else "";
+          DITTO_BLOSSOM_BIN = if pkgs.stdenv.isLinux then "${ditto-blossom.packages.${system}.default}/bin/ditto-blossom" else "";
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
           shellHook = ''
@@ -114,6 +133,8 @@
             # Audit tests require a running Nostr relay; skip in the sandbox.
             doCheck = false;
           };
+        } // pkgs.lib.optionalAttrs (referenceBlossomServer != null) {
+          reference-blossom-fixture = referenceBlossomServer;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           release-archive = pkgs.runCommand "ngit-grasp-release-archive" {
             nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];

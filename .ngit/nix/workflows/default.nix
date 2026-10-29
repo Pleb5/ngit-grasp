@@ -1,6 +1,6 @@
-{ pkgs, rustToolchain, src, version, craneLib, ngit }:
+{ pkgs, rustToolchain, src, version, craneLib, ngit, blossomServer ? null, referenceBlossomServer ? null }:
 let
-  ci = import ./ci.nix { inherit pkgs rustToolchain src version craneLib; };
+  ci = import ./ci.nix { inherit pkgs rustToolchain src version craneLib blossomServer referenceBlossomServer; };
   release = import ./release.nix { inherit pkgs rustToolchain version ngit; };
 in {
   checks = release.checks;

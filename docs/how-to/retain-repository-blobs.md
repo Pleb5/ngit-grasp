@@ -162,3 +162,13 @@ reference should be released.
 
 For all defaults and tuning knobs, see [configuration](../reference/configuration.md)
 and the [retention design](../explanation/blossom-retention-design.md).
+
+## Run compatibility tests
+
+The development shell pins ditto-blossom and, on x86_64 Linux, hzrd149's reference
+server. Run `nix develop -c cargo test --test blossom_keeper --test blossom_reference --test blossom_relay`. CI supplies the same executables and requires them;
+a direct Cargo invocation without the executable environment variables skips
+those process fixtures. To use existing builds, set `DITTO_BLOSSOM_BIN` and
+`REFERENCE_BLOSSOM_BIN`. Set `NGIT_REQUIRE_BLOSSOM_TEST_SERVERS=1` to reject missing
+fixtures. Ditto uses an inherited listener; the reference fixture requests port
+zero and reads the bound address from its readiness output.
