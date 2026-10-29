@@ -279,6 +279,12 @@ bound.
 
 ### Plans and allowances
 
+The implemented first version uses shared member/non-member pools and refuses
+new retention when they are full. It has no per-repository fairness, paid-tier
+assignment, or capacity-driven eviction. The agreed next increment is
+[fair CI budgets with borrowed capacity](#follow-up-fair-ci-budgets-with-borrowed-capacity),
+which supersedes the refuse-never-evict proposal below for CI logs and artifacts.
+
 The first version ships one plan for everyone. The design must let a free and
 a paid tier, and per-user and per-repository allowances, be added later
 without changing the mechanism. Four decisions keep that open.
@@ -608,11 +614,60 @@ billing or quotas (work package 7).
    server, add an opt-in for uploading to a relay's Blossom server as a fast store,
    and document the separate fast-store pattern for distant runners. The
    rate-limit exemption follows the upstream proposal.
-7. **Allowances, deferred.** Land when the first per-repository or
-   per-author allowance is needed: per-scope usage under a charging rule,
-   the repository non-member pool and the rate allowance, refusal over
-   allowance with retries, re-evaluation on plan change, their
-   configuration, and their metrics.
+7. **Fair CI budgets, separate follow-up PR.** Implement the soft repository
+   allowances, hard overall budget, and capacity-driven CI eviction described
+   below, with configuration, accounting, metrics, and tests. Keep repository
+   opt-in as the eligibility control; paid tiers and per-author allowances are
+   outside this increment.
+
+## Follow-up: fair CI budgets with borrowed capacity
+
+Agreed scope (2026-10-29): keep the explicit repository allowlist instead of
+introducing free/paid tiers. Add a hard service-wide retained-byte budget,
+soft per-repository allowances, and separate budgets for CI logs and CI
+artifacts. A large artifact must not consume the capacity reserved for logs.
+This is follow-up work, not behavior provided by the current retention PR.
+
+A repository may exceed its allowance while unused overall and class capacity
+remains. Its allowance is a protected share; excess usage borrows spare space.
+If shares are described as guaranteed, their sum must fit the corresponding
+service and class budgets. These budgets govern retained blobs, not a filesystem
+quota covering unclaimed uploads, temporary transfers, or unrelated data.
+
+When admitting new CI data requires reclaiming capacity:
+
+1. Select repositories above their applicable allowance, starting with the
+   greatest proportional excess (usage relative to allowance).
+2. Within the selected repository and affected CI budget, release its oldest
+   eligible logs or artifacts first. Use the run's timestamp, so retries and
+   re-publication do not make old data look new.
+3. Stop reclaiming from that repository when it reaches its protected share;
+   continue with other borrowers only while more space is needed.
+4. If no reclaimable excess remains, refuse new retention. Do not evict another
+   repository's protected allocation to admit the new blob.
+
+Normal age-based expiry still applies: CI retention is bounded by both age and
+available capacity. Reject an individually inadmissible blob before evicting
+anything. Capacity eviction must durably retire the affected CI retention
+reason, so reconciliation does not immediately acquire the same blob again.
+Other valid reasons, including release references and other repositories,
+continue protecting shared bytes. Reclamation must use bytes actually freed;
+removing one reason is not necessarily a physical storage saving.
+
+CI eligibility needs an authorization decision tied to the repository and run,
+not merely a CI event kind. Resolve the maintainer/coordinator/provider trust
+relationship once and reuse a cached decision for that run's logs and artifacts.
+Define revocation and cache invalidation before implementation. Also specify
+shared-blob charging, deterministic eviction ties, zero-allowance behavior,
+reservation accounting during concurrent admissions, and how existing
+member/non-member pools fit within the hard overall cap.
+
+Acceptance coverage must demonstrate borrowing spare capacity, reclaiming from
+borrowers before protected shares, oldest-first selection, separation of logs
+and artifacts, refusal when no excess is reclaimable, shared-blob protection,
+and stable eviction across restart and reconciliation. Include concurrent
+admissions and authorization invalidation. Configuration and metrics must make
+protected shares, borrowed bytes, refusals, and eviction reasons visible.
 
 ## Related documentation
 
