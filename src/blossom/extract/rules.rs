@@ -72,12 +72,14 @@ pub fn default_rules() -> Vec<ReferenceRule> {
             imeta: true,
             generic_scan: true,
         },
-        // ngit-ci result events: kinds and tags to be tuned in a later change.
+        // ngit-ci Job Result and replaceable Job Progress events.
+        // Leave `artifacts` to generic scanning: tag[1] is the manifest and
+        // tag[2] may name a separate archive, and both must be retained.
         ReferenceRule {
             id: "ngit-ci".into(),
-            kinds: vec![],
+            kinds: vec![9841, 39846],
             hash_tags: vec![],
-            url_tags: strings(&["artifact", "log"]),
+            url_tags: strings(&["artifact", "logs"]),
             mime_tags: vec![],
             size_tags: vec![],
             imeta: true,

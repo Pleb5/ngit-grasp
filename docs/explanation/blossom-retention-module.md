@@ -370,11 +370,11 @@ kinds = [1, 11, 1111, 1617, 1618, 1619, 1621, 1622, 1630, 1631, 1632, 1633]
 imeta = true                      # NIP-92 imeta: url, x, m, size, fallback
 generic_scan = true
 
-# ngit-ci result events: kinds and tags to be tuned in a later change.
+# ngit-ci Job Result and Job Progress; generic scan also keeps artifacts tag[2].
 [[reference_rule]]
 id = "ngit-ci"
-kinds = []
-url_tags = ["artifact", "log"]
+kinds = [9841, 39846]
+url_tags = ["artifact", "logs"]
 imeta = true
 generic_scan = true
 ```
@@ -1451,8 +1451,11 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
    the per-author rate allowance of work package 7. Recommendation: record
    only; charge nothing until retained, so a user refused for lack of pool
    space is not also penalised on their own allowance.
-5. **ngit-ci rule rows.** Left empty with the tag names guessed. Fill in when
-   ngit-ci's result event shape is fixed.
+5. **ngit-ci rule rows.** Job Result (9841) and Job Progress (39846) use
+   the CI class rules. `logs` and `artifact` URLs are extracted explicitly;
+   generic scanning keeps both manifest and archive URLs in `artifacts`.
+   Unknown MIME uses the finite CI artifact policy. Manifest contents are not
+   recursively fetched: only hash-addressed URLs present in the event are kept.
 
 ## 15. Concerns about the parent design
 

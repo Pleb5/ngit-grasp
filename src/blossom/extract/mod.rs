@@ -216,6 +216,47 @@ mod tests {
     }
 
     #[test]
+    fn ngit_ci_results_keep_logs_manifests_and_archives_under_finite_classes() {
+        use crate::blossom::policy::{ClassInput, ClassTable};
+        use crate::blossom::AuthorRole;
+        for kind in [9841, 39846] {
+            let refs = Extractor::default().extract(&event(
+                kind,
+                "",
+                vec![
+                    tag(&["logs", &format!("https://cdn.example/{}", hex('a'))]),
+                    tag(&[
+                        "artifact",
+                        &format!("https://cdn.example/{}", hex('b')),
+                        "binary",
+                        "release",
+                    ]),
+                    tag(&[
+                        "artifacts",
+                        &format!("https://cdn.example/{}", hex('c')),
+                        &format!("https://cdn.example/{}", hex('d')),
+                        "3",
+                    ]),
+                ],
+            ));
+            assert_eq!(refs.len(), 4);
+            for reference in refs {
+                assert_eq!(reference.rule_id, "ngit-ci");
+                let classes = ClassTable::default();
+                let class = classes.classify(&ClassInput {
+                    event_kind: kind,
+                    author_role: AuthorRole::Other,
+                    mime: reference.mime.as_deref(),
+                    size: reference.declared_size,
+                    any_hosted_repository: true,
+                    rule_id: &reference.rule_id,
+                });
+                assert_eq!(class, "ci-artifact");
+            }
+        }
+    }
+
+    #[test]
     fn nip94_file_pairs_hash_url_mime_and_size() {
         let a = hex('a');
         let refs = Extractor::default().extract(&event(
