@@ -1,3 +1,4 @@
+pub mod blob_retention;
 pub mod builder;
 pub mod events;
 pub mod lifecycle;

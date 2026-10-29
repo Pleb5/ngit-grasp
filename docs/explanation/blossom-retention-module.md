@@ -1,7 +1,7 @@
 # Blossom Blob Retention: Module Design (Work Package 1)
 
-Status: implemented in `src/blossom/` and not yet wired into the relay (work
-packages 3 and 4). This document was the build brief for work package 1 of
+Status: implemented in `src/blossom/` and integrated by
+`src/nostr/blob_retention.rs` with repository opt-ins and operator configuration. This document was the build brief for work package 1 of
 [Blossom Blob Retention: Design](blossom-retention-design.md). That document
 is the authority on the model and the decisions; this one fixes names,
 schemas, state machines, and sequencing. Where the two disagree, the parent
@@ -910,9 +910,11 @@ Hooks for one event must be called in the order the relay's stores changed.
 A deletion processed concurrently with a sync insert could otherwise call
 `event_held` before `event_served`, and since `event_held` on an unknown
 event is a no-op, the blob would be retained for a deleted event until
-reconciliation. Work package 3 calls the hooks while holding the same
-lifecycle lock the deletion service and holding cleanup already take for that
-event's repository scope, so the module sees transitions in store order.
+reconciliation. The relay adapter serializes context reads and index changes,
+re-reads authoritative stores for each notification, and repairs missed changes
+with its census. It does not hold the deletion service's repository locks across
+separate databases; notifications can therefore lag the store change. Read
+errors preserve existing reasons and retry rather than implying deletion.
 
 ## 8. Retain, release, and verify state machines
 
@@ -1494,7 +1496,7 @@ the section it names.
   the re-upload path; for mirrors it is a cautious-mode `HEAD` that fit.
 - **Pressure signal (8.5).** The limiter halves keeper concurrency through
   `Limiter::keeper_pressure`. Reading the purgatory throttle's cgroup
-  snapshot and calling it is left to work package 3, which owns wiring.
+  snapshot is now connected by the relay adapter on each periodic tick.
 - **Admission (5.3).** `admit` takes the pool so a refusal can name it.
   Attempts reserve capacity atomically. When less than the class cap fits,
   a declared size can admit a bounded fetch and upload, but never an unbounded
@@ -1542,4 +1544,27 @@ the batch limit; wrapping preserves eventual access to later, smaller blobs.
   is an integration concern with an explicit, default-empty coordinate list.
   The dedicated keeper key loader accepts a systemd credential, environment,
   a private key file or a durable generated key, and rejects the relay owner
-  key. Relay hook wiring remains the next implementation step.
+  key. The relay adapter now connects lifecycle hooks and periodic scheduling.
+
+### Relay integration implementation
+
+The adapter serializes its context reads and index updates. Lifecycle stores
+remain authoritative; durable store writes notify the adapter, and a bounded
+index census repairs missed notifications or hook failures. It does not share a
+cross-database transaction with relay writes. Transient read failures retain
+existing reasons and retry, rather than treating an unavailable store as empty.
+Repository changes can therefore take a background census cycle to release old
+reasons. Startup first registers observers, then backfills and runs scheduling.
+
+The database exposes an ID/timestamp inventory rather than a composite seek
+cursor. Backfill snapshots that metadata in memory, sorts by `(created_at,id)`,
+and loads bounded payload pages. A durable cursor preserves same-second events
+on restart. This bounds payload work but not the initial metadata inventory;
+operators should account for memory proportional to their event count.
+
+Opt-in eligibility follows accepted event references and confirmed repository
+membership, with a 256-event graph bound. Exceeding that bound refuses a new
+unresolved reference and preserves existing reasons for later repair. Exact
+owner/identifier matching prevents unrelated repositories with the same name
+from acquiring retention. Source-store errors stop progress without advancing
+past unreadable data. The dedicated keeper identity is never the relay owner.

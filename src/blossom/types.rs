@@ -405,6 +405,8 @@ impl BlobRecord {
 /// Why references end. Kept on the log line only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndCause {
+    RepositoryIneligible,
+    EventRemoved,
     PurgatoryExpired,
     HoldingCleanup,
     ManualEject,

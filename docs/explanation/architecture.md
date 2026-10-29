@@ -1114,3 +1114,19 @@ ngit-grasp uses inline authorization at the HTTP handler level, giving full cont
 - [GRASP-02 Proactive Sync Design](grasp-02-proactive-sync.md) - Current production sync implementation
 - [Test Strategy](../reference/test-strategy.md) - Comprehensive testing documentation
 - [GRASP-01 Implementation Learnings](../learnings/grasp-01-implementation.md) - Patterns and lessons learned
+
+## Repository blob retention
+
+The optional Blossom keeper backs up hash-addressed blobs referenced by accepted
+repository events. Exact repository opt-ins and relay-wide byte pools bound the
+rollout. `nostr::blob_retention` resolves hosted repository membership, observes
+served/purgatory/holding/history lifecycle changes, and drives the standalone
+`blossom` module. The keeper uses its own durable key and LMDB index. Startup
+backfill and a bounded census repair missed hooks; keeper HTTP work runs in a
+background task, outside event acceptance. Source-store read errors never mean
+that a retention reason has disappeared.
+
+NIP-11 and the relay owner's optional kind-10063 identity advertise the keeper
+server. Private relays cannot enable public blob retention. See the
+[retention design](blossom-retention-design.md) and
+[deployment guide](../how-to/retain-repository-blobs.md).

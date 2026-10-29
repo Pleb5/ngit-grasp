@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// when the client sends `Accept: application/nostr+json` header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayInformationDocument {
+    /// Optional keeper service; repository retention remains explicitly opted in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blossom_servers: Vec<String>,
     /// Relay name
     pub name: String,
 
@@ -120,6 +123,15 @@ impl RelayInformationDocument {
         };
 
         Self {
+            blossom_servers: if config.blossom_enabled {
+                config
+                    .blossom_server_url
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             name: config.relay_name(),
             description: config.relay_description.clone(),
             pubkey: config.relay_owner_pubkey_hex().ok(),

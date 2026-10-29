@@ -1,3 +1,4 @@
+mod blob_sources;
 pub mod deletion;
 pub mod event_integrity;
 mod history;

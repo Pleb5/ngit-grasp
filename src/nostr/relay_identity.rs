@@ -66,11 +66,14 @@ enum PublicationFailureDisposition {
 pub struct RelayIdentityEvents {
     pub profile: Event,
     pub relay_list: Event,
+    pub blossom_list: Option<Event>,
 }
 
 impl RelayIdentityEvents {
     fn iter(&self) -> impl Iterator<Item = &Event> {
-        [&self.profile, &self.relay_list].into_iter()
+        [&self.profile, &self.relay_list]
+            .into_iter()
+            .chain(self.blossom_list.iter())
     }
 }
 
@@ -124,7 +127,23 @@ pub fn build(config: &Config) -> Result<RelayIdentityEvents> {
         .finalize(&keys)
         .context("sign relay-owner kind-10002 relay list")?;
 
+    let blossom_list = if config.blossom_enabled {
+        config
+            .blossom_server_url
+            .as_ref()
+            .map(|url| {
+                EventBuilder::new(Kind::from(10063), "")
+                    .tags([Tag::custom("server", [url.to_string()])])
+                    .custom_created_at(created_at)
+                    .finalize(&keys)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
     Ok(RelayIdentityEvents {
+        blossom_list,
         profile,
         relay_list,
     })
@@ -729,6 +748,25 @@ mod tests {
         assert_eq!(relays.len(), 1);
         assert_eq!(relays[0].0.to_string(), "ws://localhost:7334");
         assert_eq!(relays[0].1, None, "an unmarked relay is read and write");
+    }
+
+    #[test]
+    fn blossom_advertisement_uses_owner_identity_only_when_enabled() {
+        let mut config = Config::for_testing();
+        config.blossom_server_url = Some("https://blobs.example/".parse().unwrap());
+        assert!(build(&config).unwrap().blossom_list.is_none());
+        config.blossom_enabled = true;
+        let event = build(&config).unwrap().blossom_list.unwrap();
+        event.verify().unwrap();
+        assert_eq!(event.kind.as_u16(), 10063);
+        assert_eq!(
+            event.pubkey,
+            config.relay_owner_keys().unwrap().public_key()
+        );
+        assert_eq!(
+            event.tags.iter().next().unwrap().as_slice(),
+            ["server", "https://blobs.example/"]
+        );
     }
 
     #[test]

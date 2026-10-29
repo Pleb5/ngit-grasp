@@ -74,6 +74,7 @@ const MAX_SUBSCRIPTION_STATE_BYTES: usize = 5 * 1024 * 1024;
 /// accessor for callers that need to reach those operations directly.
 #[derive(Clone)]
 pub struct Nip34WritePolicy {
+    blossom: Arc<std::sync::OnceLock<Arc<crate::nostr::blob_retention::RelayBlobRetention>>>,
     ctx: PolicyContext,
     relay_owner_pubkey: Option<PublicKey>,
     announcement_policy: AnnouncementPolicy,
@@ -97,6 +98,10 @@ impl std::fmt::Debug for Nip34WritePolicy {
 }
 
 impl Nip34WritePolicy {
+    pub fn set_blossom(&self, blossom: Arc<crate::nostr::blob_retention::RelayBlobRetention>) {
+        let _ = self.blossom.set(blossom);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         database: SharedDatabase,
@@ -127,6 +132,7 @@ impl Nip34WritePolicy {
 
         let ctx = PolicyContext::new(domain, database, git_data_path, purgatory, config.clone());
         Self {
+            blossom: Arc::new(std::sync::OnceLock::new()),
             // RelayServer validates and always supplies this key. Keeping it
             // optional here preserves library/test callers that construct a
             // standalone policy without running the server configuration
@@ -309,6 +315,13 @@ impl Nip34WritePolicy {
             .await
         {
             Ok(outcome) => {
+                if let Some(blossom) = self.blossom.get() {
+                    if let Err(error) = blossom.event_saved(event).await {
+                        blossom.changed(event.id);
+                        tracing::warn!(event_id = %event.id, %error, "Accepted event stored; Blossom indexing will retry independently");
+                    }
+                }
+
                 if let Err(error) = self.pending_saves.finish(event.id) {
                     tracing::warn!(event_id = %event.id, %error, "Saved event; pending intent will reconcile on retry");
                 }

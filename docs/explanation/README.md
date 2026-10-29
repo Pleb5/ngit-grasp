@@ -259,7 +259,7 @@ runtime settings, or quota features
 ---
 
 ### [Blossom Blob Retention: Design](blossom-retention-design.md)
-**Proposal: keep the Blossom blobs that served events reference, on any standard Blossom server**
+**Keep blobs referenced by opted-in repositories, with lifecycle handling and byte budgets**
 
 **Topics:**
 - Keeper-pubkey ownership as the only retention primitive

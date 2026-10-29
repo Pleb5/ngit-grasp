@@ -184,6 +184,7 @@ struct PurgatoryState {
 /// that we've already determined have no git data available.
 #[derive(Clone)]
 pub struct Purgatory {
+    pub(crate) blob_changes: crate::nostr::blob_retention::BlobChanges,
     /// Repository announcements (kind 30617) indexed by (owner pubkey, identifier).
     /// Key: (PublicKey, String) where String is the repository identifier.
     announcement_purgatory: Arc<DashMap<(PublicKey, String), AnnouncementPurgatoryEntry>>,
@@ -237,6 +238,7 @@ impl Purgatory {
     /// Create a new empty purgatory.
     pub fn new(git_data_path: impl Into<PathBuf>) -> Self {
         Self {
+            blob_changes: Default::default(),
             announcement_purgatory: Arc::new(DashMap::new()),
             announcement_activity: Arc::new(DashMap::new()),
             state_events: Arc::new(DashMap::new()),
@@ -413,6 +415,7 @@ impl Purgatory {
     /// * `author` - The event author's public key
     /// * `from_sync` - True if this event came from proactive sync (vs user-submitted)
     pub fn add_state(&self, event: Event, identifier: String, author: PublicKey, from_sync: bool) {
+        let blob_event_id = event.id;
         let source = if from_sync {
             types::EventSource::Sync
         } else {
@@ -454,6 +457,7 @@ impl Purgatory {
         // Enqueue for background sync with default delay
         // (SyncManager will call enqueue_sync_immediate for sync-triggered events)
         self.enqueue_sync_default(&identifier);
+        self.blob_changes.changed(blob_event_id);
     }
 
     /// Add a PR event to purgatory.
@@ -472,6 +476,7 @@ impl Purgatory {
     /// * `commit` - The commit SHA from the 'c' tag
     /// * `from_sync` - True if this event came from proactive sync (vs user-submitted)
     pub fn add_pr(&self, event: Event, event_id: String, commit: String, from_sync: bool) {
+        let blob_event_id = event.id;
         let source = if from_sync {
             types::EventSource::Sync
         } else {
@@ -507,6 +512,7 @@ impl Purgatory {
         };
 
         self.pr_events.insert(event_id, entry);
+        self.blob_changes.changed(blob_event_id);
 
         // Enqueue the identifier for background sync if we could extract it
         if let Some(id) = identifier {
@@ -844,7 +850,11 @@ impl Purgatory {
     /// # Arguments
     /// * `identifier` - The repository identifier to remove
     pub fn remove_state(&self, identifier: &str) {
-        self.state_events.remove(identifier);
+        if let Some((_, entries)) = self.state_events.remove(identifier) {
+            for entry in entries {
+                self.blob_changes.changed(entry.event.id);
+            }
+        }
     }
 
     /// Remove a specific state event by comparing the full event.
@@ -863,6 +873,7 @@ impl Purgatory {
                 self.state_events.remove(identifier);
             }
         }
+        self.blob_changes.changed(*event_id);
     }
 
     /// Remove non-preferred states on coordinates promoted in this pass when
@@ -985,6 +996,9 @@ impl Purgatory {
     /// * `event_id` - The event ID to remove
     pub fn remove_pr(&self, event_id: &str) {
         self.pr_events.remove(event_id);
+        if let Ok(id) = EventId::from_hex(event_id) {
+            self.blob_changes.changed(id);
+        }
     }
 
     // =========================================================================
@@ -1010,6 +1024,7 @@ impl Purgatory {
         repo_path: PathBuf,
         relays: HashSet<String>,
     ) {
+        let blob_event_id = event.id;
         let now = Instant::now();
         let entry = AnnouncementPurgatoryEntry {
             event,
@@ -1024,6 +1039,7 @@ impl Purgatory {
 
         let key = (owner, identifier);
         self.announcement_purgatory.insert(key.clone(), entry);
+        self.blob_changes.changed(blob_event_id);
 
         tracing::debug!(
             owner = %key.0,
@@ -1079,7 +1095,9 @@ impl Purgatory {
     /// * `identifier` - The repository identifier
     pub fn remove_announcement(&self, owner: &PublicKey, identifier: &str) {
         let key = (*owner, identifier.to_string());
-        self.announcement_purgatory.remove(&key);
+        if let Some((_, entry)) = self.announcement_purgatory.remove(&key) {
+            self.blob_changes.changed(entry.event.id);
+        }
         tracing::debug!(
             owner = %owner,
             identifier = %identifier,
@@ -1230,6 +1248,44 @@ impl Purgatory {
             .iter()
             .map(|entry| entry.value().event.clone())
             .collect()
+    }
+
+    /// Current provisional payloads, excluding expired markers and placeholders.
+    pub(crate) fn blob_event(&self, id: &EventId) -> Option<Event> {
+        if let Some(entry) = self.pr_events.get(&id.to_hex()) {
+            if let Some(event) = &entry.event {
+                return Some(event.clone());
+            }
+        }
+        for entry in self.announcement_purgatory.iter() {
+            if entry.event.id == *id {
+                return Some(entry.event.clone());
+            }
+        }
+        for entries in self.state_events.iter() {
+            if let Some(entry) = entries.iter().find(|entry| entry.event.id == *id) {
+                return Some(entry.event.clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn blob_items(&self) -> Vec<(EventId, Timestamp)> {
+        let mut items = Vec::new();
+        for entry in self.announcement_purgatory.iter() {
+            items.push((entry.event.id, entry.event.created_at));
+        }
+        for entries in self.state_events.iter() {
+            for entry in entries.iter() {
+                items.push((entry.event.id, entry.event.created_at));
+            }
+        }
+        for entry in self.pr_events.iter() {
+            if let Some(event) = &entry.event {
+                items.push((event.id, event.created_at));
+            }
+        }
+        items
     }
 
     /// Get all event IDs currently stored in purgatory AND previously expired events.

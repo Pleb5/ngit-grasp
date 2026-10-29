@@ -1,7 +1,8 @@
 # Blossom Blob Retention: Design
 
-Status: work package 1, the retention module, is implemented in
-`src/blossom/` and not yet wired into the relay. This document is the
+Status: the retention module is integrated through `src/nostr/blob_retention.rs`,
+with exact repository opt-ins, lifecycle repair, keeper scheduling, and operator
+configuration. See [deployment instructions](../how-to/retain-repository-blobs.md). This document is the
 hand-off brief for
 the agents and people who flesh out and build the feature. It fixes the
 model, the boundaries, and the decisions already taken. It leaves naming,
@@ -10,8 +11,8 @@ exact schemas, and sequencing to the implementation work packages at the end.
 ## Problem
 
 ngit-grasp syncs and stores every Nostr event related to the repositories it
-hosts, and it mirrors their Git data. It does nothing about the Blossom blobs
-those events point at: release binaries, CI logs and artifacts, and the
+hosts, and it mirrors their Git data. Event storage alone does not preserve the
+Blossom blobs those events point at: release binaries, CI logs and artifacts, and the
 images, videos, and files attached to issues, pull requests, and comments.
 Those blobs live on whichever Blossom server the author happened to use. When
 that server prunes them, the repository's history is silently damaged even
