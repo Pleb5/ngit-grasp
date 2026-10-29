@@ -11,6 +11,7 @@ impl Config {
         let mut seen = HashSet::new();
         self.blossom_repositories
             .iter()
+            .filter(|entry| !entry.trim().is_empty())
             .map(|entry| {
                 let mut parts = entry.trim().splitn(3, ':');
                 let kind = parts.next();
@@ -166,6 +167,9 @@ mod tests {
     #[test]
     fn opt_in_is_exact_and_empty_is_valid() {
         let mut cfg = Config::for_testing();
+        assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
+        // NixOS emits an empty environment value for the default empty list.
+        cfg.blossom_repositories = vec![String::new(), " ".into()];
         assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
         let pk = Keys::generate().public_key();
         cfg.blossom_repositories = vec![format!("30617:{pk}:project:subproject")];
