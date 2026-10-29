@@ -163,6 +163,16 @@ reference should be released.
 For all defaults and tuning knobs, see [configuration](../reference/configuration.md)
 and the [retention design](../explanation/blossom-retention-design.md).
 
+## Drain retained blobs before disabling
+
+Remove the repository opt-ins while leaving retention enabled. Wait for the
+census and release queue to drain, then disable the module if desired. Disabling
+retention immediately stops lifecycle processing; it does not release keeper
+ownership already stored on the server. Preserve the keeper key and index during
+rollback so a later restart can reconcile them. NIP-09 holding preserves event
+metadata but is not a reason to keep its blobs: restoration may need another
+owner or source from which to fetch them again.
+
 ## Run compatibility tests
 
 The development shell pins ditto-blossom and, on x86_64 Linux, hzrd149's reference
