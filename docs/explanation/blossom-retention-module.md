@@ -1564,7 +1564,9 @@ operators should account for memory proportional to their event count.
 
 Opt-in eligibility follows accepted event references and confirmed repository
 membership, with a 256-event graph bound. Exceeding that bound refuses a new
-unresolved reference and preserves existing reasons for later repair. Exact
+unresolved reference and preserves an existing recorded scope only while it
+remains opted in and hosted. Holding and supersession still update lifecycle
+state when the graph is unresolved. Exact
 owner/identifier matching prevents unrelated repositories with the same name
 from acquiring retention. Source-store errors stop progress without advancing
 past unreadable data. The dedicated keeper identity is never the relay owner.

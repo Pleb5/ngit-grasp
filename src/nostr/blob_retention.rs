@@ -328,6 +328,49 @@ impl RelayBlobRetention {
         self.refresh(event.id).await
     }
 
+    // An unresolved graph cannot establish a new scope. It may preserve a
+    // recorded scope, but never override an explicit opt-out or hosting loss.
+    async fn has_existing_hosted_scope(&self, id: EventId) -> anyhow::Result<bool> {
+        let recorded = self
+            .retention
+            .index()
+            .read(move |view| {
+                let mut scopes = HashSet::new();
+                for hash in view.event_shas(&id)? {
+                    if let Some(reference) = view.reference(hash, &id)? {
+                        scopes.extend(reference.repositories);
+                    }
+                }
+                Ok(scopes)
+            })
+            .await?;
+        for scope in &self.scopes {
+            if !recorded.iter().any(|old| {
+                old.hosted
+                    && old.kind == scope.kind
+                    && old.owner == scope.owner
+                    && old.identifier == scope.identifier
+            }) {
+                continue;
+            }
+            let data = crate::git::authorization::fetch_repository_data_with_purgatory(
+                &self.database,
+                &self.purgatory,
+                &scope.identifier,
+            )
+            .await?;
+            if data.announcements.iter().any(|announcement| {
+                announcement.event.pubkey == scope.owner
+                    && announcement.event.verify().is_ok()
+                    && !announcement.event.is_expired_at(Timestamp::now())
+                    && announcement.lists_service(&self.config.service_address())
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn refresh(&self, id: EventId) -> anyhow::Result<()> {
         let _operation = self.operations.lock().await;
         let Some((event, state)) = self.locate(id).await? else {
@@ -350,7 +393,24 @@ impl RelayBlobRetention {
         let ctx = match self.context(&event).await {
             Ok(ctx) => ctx,
             Err(error) if error.is::<ReferenceGraphLimit>() => {
-                tracing::warn!(event_id = %id, %error, "Blossom scope unresolved; existing retention left unchanged");
+                if !self.has_existing_hosted_scope(id).await? {
+                    return self
+                        .retention
+                        .reference_ended(id, EndCause::RepositoryIneligible)
+                        .await;
+                }
+                tracing::warn!(event_id = %id, %error, "Blossom scope unresolved; preserving eligible recorded scope");
+                // Lifecycle transitions are authoritative even when the
+                // relationship graph cannot be resolved again.
+                match state {
+                    BackfillState::Held { since } => self.retention.event_held(id, since).await?,
+                    BackfillState::History { superseded_at } => {
+                        self.retention
+                            .event_superseded(id, superseded_at, true)
+                            .await?
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -748,6 +808,88 @@ mod tests {
             .unwrap()
             .repositories
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_graph_preserves_only_still_eligible_recorded_scopes() {
+        for opt_out in [false, true] {
+            let owner = Keys::generate();
+            let other = Keys::generate();
+            let mut adapter = fixture(owner.public_key(), true).await;
+            let announcement = announcement(&owner, &adapter.config.service_address(), &[]);
+            adapter.database.save_event(&announcement).await.unwrap();
+            let hash = Sha256::digest(b"popular attachment");
+            let file = EventBuilder::new(Kind::from(1063), "attachment")
+                .tags([Tag::custom("url", [format!("https://cdn.example/{hash}")])])
+                .finalize(&owner)
+                .unwrap();
+            adapter.database.save_event(&file).await.unwrap();
+            for n in 0..257 {
+                let issue = EventBuilder::new(Kind::GitIssue, n.to_string())
+                    .tags([
+                        Tag::custom("a", [format!("30617:{}:repo", owner.public_key())]),
+                        Tag::event(file.id),
+                    ])
+                    .finalize(&owner)
+                    .unwrap();
+                adapter.database.save_event(&issue).await.unwrap();
+                if n == 0 {
+                    adapter.refresh(file.id).await.unwrap();
+                    assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+                }
+            }
+            assert!(adapter
+                .context(&file)
+                .await
+                .unwrap_err()
+                .is::<ReferenceGraphLimit>());
+            adapter.refresh(file.id).await.unwrap();
+            assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+            adapter
+                .holding
+                .archive_event(
+                    &file,
+                    &HoldingMetadata {
+                        deleted_at: Timestamp::now(),
+                        source: DeletionSource::Nip09,
+                        coordinate: None,
+                        identifier: None,
+                        owner_pubkey: None,
+                        git_archive: None,
+                    },
+                )
+                .await
+                .unwrap();
+            adapter
+                .database
+                .delete(Filter::new().id(file.id))
+                .await
+                .unwrap();
+            adapter.refresh(file.id).await.unwrap();
+            assert!(matches!(
+                adapter.retention.index().refs(hash).await.unwrap()[0].state,
+                ReferenceState::Held { .. }
+            ));
+            if opt_out {
+                // Other opt-ins remain: the empty-global-list shortcut cannot
+                // implement removal of just this repository.
+                adapter.scopes[0].owner = other.public_key();
+            } else {
+                adapter
+                    .database
+                    .delete(Filter::new().id(announcement.id))
+                    .await
+                    .unwrap();
+            }
+            adapter.refresh(file.id).await.unwrap();
+            assert!(adapter
+                .retention
+                .index()
+                .refs(hash)
+                .await
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[tokio::test]
