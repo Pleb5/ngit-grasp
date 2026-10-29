@@ -1533,3 +1533,10 @@ the batch limit; wrapping preserves eventual access to later, smaller blobs.
 - [Repository Lifecycle](repository-lifecycle.md)
 - [Purgatory Design](purgatory-design.md)
 - [Architecture](architecture.md)
+
+- **Operator configuration.** The module settings are now mapped into code,
+  environment/CLI, NixOS and the configuration reference. Repository eligibility
+  is an integration concern with an explicit, default-empty coordinate list.
+  The dedicated keeper key loader accepts a systemd credential, environment,
+  a private key file or a durable generated key, and rejects the relay owner
+  key. Relay hook wiring remains the next implementation step.

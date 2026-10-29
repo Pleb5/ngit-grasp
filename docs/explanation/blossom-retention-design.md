@@ -565,6 +565,14 @@ Blossom server. The keeper-only retention above does not depend on any of this.
 Each is independently reviewable and should land with its tests and
 documentation.
 
+Repository opt-in is an additional deployment control: `NGIT_BLOSSOM_REPOSITORIES`
+lists exact `30617:<hex-pubkey>:<identifier>` coordinates. Empty means retain
+nothing, even when retention is enabled. Hosting alone must not opt a repository
+in. Removing an opt-in or ending hosting ends that repository's retention
+reasons; a blob still referenced by another opted-in repository remains kept.
+This limits the initial production rollout without introducing per-repository
+billing or quotas (work package 7).
+
 1. **Retention module.** `BlossomServer` trait and an owned keeper server client
    implementing the operations table above and the fallbacks, with the
    hardened request handling lifted from ngit; policy trait with the

@@ -42,7 +42,8 @@ use server::{BlossomServer, Observation, ProbeReport};
 use crate::outbound::OutboundTargetPolicy;
 
 /// When the startup capability probe runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ServerProbe {
     /// Unless the keeper server is an external provider.
     #[default]
@@ -51,8 +52,7 @@ pub enum ServerProbe {
     Never,
 }
 
-/// The module's configuration. Work package 4 maps these fields into the
-/// relay's configuration sources.
+/// The module's configuration, mapped from the relay's operator settings.
 #[derive(Debug, Clone)]
 pub struct BlossomConfig {
     pub enabled: bool,

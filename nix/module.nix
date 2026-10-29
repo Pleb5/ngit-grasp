@@ -28,6 +28,211 @@ let
     options = {
       enable = mkEnableOption "this ngit-grasp instance";
 
+      blossomEnabled = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Enable repository-scoped Blossom retention (requires explicit repositories).";
+      };
+
+      blossomServerUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Keeper Blossom server base URL.";
+      };
+
+      blossomReleaseStrays = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Release keeper-owned blobs missing from the retention index after the stray grace period.";
+      };
+
+      blossomAuthServer = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Override the hostname in Blossom authorization server tags.";
+      };
+
+      blossomServerHashShortCircuit = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Use bodyless hash-only upload to claim existing blobs.";
+      };
+
+      blossomServerMirror = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Use BUD-04 mirroring, with verified upload fallback.";
+      };
+
+      blossomServerList = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Use authenticated ownership listing for reconciliation.";
+      };
+
+      blossomPolicyFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional TOML retention class and plan overrides.";
+      };
+
+      blossomTotalMemberBytes = mkOption {
+        type = types.ints.unsigned;
+        default = 53687091200;
+        description = "Total bytes retained for maintainers and members; zero is unlimited.";
+      };
+
+      blossomTotalNonMemberBytes = mkOption {
+        type = types.ints.unsigned;
+        default = 10737418240;
+        description = "Total bytes retained for other authors; zero is unlimited.";
+      };
+
+      blossomHistoryRetentionSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 86400;
+        description = "Rollback-history blob retention in seconds.";
+      };
+
+      blossomServerConcurrency = mkOption {
+        type = types.ints.unsigned;
+        default = 4;
+        description = "Initial keeper request concurrency.";
+      };
+
+      blossomServerPerMinute = mkOption {
+        type = types.ints.unsigned;
+        default = 120;
+        description = "Keeper requests per minute; zero is unlimited.";
+      };
+
+      blossomSourceHostConcurrency = mkOption {
+        type = types.ints.unsigned;
+        default = 2;
+        description = "Concurrent source requests per host.";
+      };
+
+      blossomSourceHostPerMinute = mkOption {
+        type = types.ints.unsigned;
+        default = 30;
+        description = "Source requests per host per minute; zero is unlimited.";
+      };
+
+      blossomSourceConcurrencyTotal = mkOption {
+        type = types.ints.unsigned;
+        default = 8;
+        description = "Total concurrent source requests.";
+      };
+
+      blossomSourceMinKibPerMinute = mkOption {
+        type = types.ints.unsigned;
+        default = 64;
+        description = "Minimum source throughput in KiB/minute; zero disables.";
+      };
+
+      blossomTickIntervalSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 30;
+        description = "Background retention tick interval in seconds.";
+      };
+
+      blossomSweepBatch = mkOption {
+        type = types.ints.unsigned;
+        default = 256;
+        description = "Maximum rows processed per sweep page.";
+      };
+
+      blossomReconcileIntervalSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 86400;
+        description = "Keeper ownership reconciliation interval in seconds.";
+      };
+
+      blossomVerifyIntervalSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 86400;
+        description = "Retained blob verification interval in seconds.";
+      };
+
+      blossomVerifySample = mkOption {
+        type = types.ints.unsigned;
+        default = 200;
+        description = "Maximum retained blobs verified per pass.";
+      };
+
+      blossomStrayGraceSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 604800;
+        description = "Grace before releasing unindexed keeper ownership, in seconds.";
+      };
+
+      blossomAuthLifetimeSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 300;
+        description = "Lifetime of signed Blossom authorization tokens in seconds.";
+      };
+
+      blossomRetainMaxAttempts = mkOption {
+        type = types.ints.unsigned;
+        default = 8;
+        description = "Attempts before parking a permanent retain failure.";
+      };
+
+      blossomServerProbe = mkOption {
+        type = types.enum [ "auto" "always" "never" ];
+        default = "auto";
+        description = "Startup capability probe mode: auto, always or never.";
+      };
+
+      blossomServerExternal = mkOption {
+        type = types.bool;
+        default = false;
+        description = "External provider account (auto probe skips uploading test blobs).";
+      };
+
+      blossomServerConcurrencyMax = mkOption {
+        type = types.ints.unsigned;
+        default = 16;
+        description = "Maximum adaptive keeper concurrency.";
+      };
+
+      blossomRefusedRetryMinSecs = mkOption {
+        type = types.ints.unsigned;
+        default = 3600;
+        description = "Minimum interval before retrying refused admission, in seconds.";
+      };
+
+      blossomBackfillEventsPerTick = mkOption {
+        type = types.ints.unsigned;
+        default = 500;
+        description = "Historical events scanned per tick; zero is unlimited.";
+      };
+
+      blossomBackfillRetainsPerMinute = mkOption {
+        type = types.ints.unsigned;
+        default = 20;
+        description = "Backfill retain operations per minute; zero is unlimited.";
+      };
+
+      blossomBackfillBytesPerHour = mkOption {
+        type = types.ints.unsigned;
+        default = 2147483648;
+        description = "Backfill bytes admitted per hour; zero is unlimited.";
+      };
+
+      blossomRepositories = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Exact repository coordinates to retain: 30617:<hex-pubkey>:<identifier>, comma-separated; empty retains nothing.";
+      };
+
+      blossomKeeperNsecFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key.";
+      };
+
+
       domain = mkOption {
         type = types.str;
         example = "ngit.example.com";
@@ -578,7 +783,9 @@ let
   mkService = name: cfg:
   let
     loadCredentials = optional (cfg.relayOwnerNsecFile != null)
-      "${relayOwnerNsecCredential}:${toString cfg.relayOwnerNsecFile}";
+      "${relayOwnerNsecCredential}:${toString cfg.relayOwnerNsecFile}"
+      ++ optional (cfg.blossomKeeperNsecFile != null)
+        "blossom_keeper_nsec:${cfg.blossomKeeperNsecFile}";
   in {
     description = "ngit-grasp GRASP relay (${name})";
     after = [ "network.target" "ngit-grasp-${name}-setup.service" ];
@@ -586,6 +793,36 @@ let
     wantedBy = [ "multi-user.target" ];
 
     environment = {
+      NGIT_BLOSSOM_ENABLED = boolToString cfg.blossomEnabled;
+      NGIT_BLOSSOM_RELEASE_STRAYS = boolToString cfg.blossomReleaseStrays;
+      NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT = boolToString cfg.blossomServerHashShortCircuit;
+      NGIT_BLOSSOM_SERVER_MIRROR = boolToString cfg.blossomServerMirror;
+      NGIT_BLOSSOM_SERVER_LIST = boolToString cfg.blossomServerList;
+      NGIT_BLOSSOM_TOTAL_MEMBER_BYTES = toString cfg.blossomTotalMemberBytes;
+      NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES = toString cfg.blossomTotalNonMemberBytes;
+      NGIT_BLOSSOM_HISTORY_RETENTION_SECS = toString cfg.blossomHistoryRetentionSecs;
+      NGIT_BLOSSOM_SERVER_CONCURRENCY = toString cfg.blossomServerConcurrency;
+      NGIT_BLOSSOM_SERVER_PER_MINUTE = toString cfg.blossomServerPerMinute;
+      NGIT_BLOSSOM_SOURCE_HOST_CONCURRENCY = toString cfg.blossomSourceHostConcurrency;
+      NGIT_BLOSSOM_SOURCE_HOST_PER_MINUTE = toString cfg.blossomSourceHostPerMinute;
+      NGIT_BLOSSOM_SOURCE_CONCURRENCY_TOTAL = toString cfg.blossomSourceConcurrencyTotal;
+      NGIT_BLOSSOM_SOURCE_MIN_KIB_PER_MINUTE = toString cfg.blossomSourceMinKibPerMinute;
+      NGIT_BLOSSOM_TICK_INTERVAL_SECS = toString cfg.blossomTickIntervalSecs;
+      NGIT_BLOSSOM_SWEEP_BATCH = toString cfg.blossomSweepBatch;
+      NGIT_BLOSSOM_RECONCILE_INTERVAL_SECS = toString cfg.blossomReconcileIntervalSecs;
+      NGIT_BLOSSOM_VERIFY_INTERVAL_SECS = toString cfg.blossomVerifyIntervalSecs;
+      NGIT_BLOSSOM_VERIFY_SAMPLE = toString cfg.blossomVerifySample;
+      NGIT_BLOSSOM_STRAY_GRACE_SECS = toString cfg.blossomStrayGraceSecs;
+      NGIT_BLOSSOM_AUTH_LIFETIME_SECS = toString cfg.blossomAuthLifetimeSecs;
+      NGIT_BLOSSOM_RETAIN_MAX_ATTEMPTS = toString cfg.blossomRetainMaxAttempts;
+      NGIT_BLOSSOM_SERVER_PROBE = cfg.blossomServerProbe;
+      NGIT_BLOSSOM_SERVER_EXTERNAL = boolToString cfg.blossomServerExternal;
+      NGIT_BLOSSOM_SERVER_CONCURRENCY_MAX = toString cfg.blossomServerConcurrencyMax;
+      NGIT_BLOSSOM_REFUSED_RETRY_MIN_SECS = toString cfg.blossomRefusedRetryMinSecs;
+      NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK = toString cfg.blossomBackfillEventsPerTick;
+      NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE = toString cfg.blossomBackfillRetainsPerMinute;
+      NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR = toString cfg.blossomBackfillBytesPerHour;
+      NGIT_BLOSSOM_REPOSITORIES = concatStringsSep "," cfg.blossomRepositories;
       NGIT_DOMAIN = cfg.domain;
       NGIT_BASE_PATH = cfg.basePath;
       NGIT_BIND_ADDRESS = "${cfg.bindAddress}:${toString cfg.port}";
@@ -642,6 +879,12 @@ let
       NGIT_USER_INDEX_RELAYS = concatStringsSep "," cfg.userIndexRelays;
       NGIT_SYNC_PLUS_FALLBACK_RELAYS =
         concatStringsSep "," cfg.syncPlusFallbackRelays;
+    } // optionalAttrs (cfg.blossomServerUrl != null) {
+      NGIT_BLOSSOM_SERVER_URL = cfg.blossomServerUrl;
+    } // optionalAttrs (cfg.blossomAuthServer != null) {
+      NGIT_BLOSSOM_AUTH_SERVER = cfg.blossomAuthServer;
+    } // optionalAttrs (cfg.blossomPolicyFile != null) {
+      NGIT_BLOSSOM_POLICY_FILE = cfg.blossomPolicyFile;
     } // optionalAttrs (cfg.maxConnections != null) {
       NGIT_MAX_CONNECTIONS = toString cfg.maxConnections;
     } // optionalAttrs (cfg.trustedProxyCidrs != [ ]) {
