@@ -105,6 +105,7 @@ pub struct BlossomOptions {
     pub server_url: String,
     pub keeper_keys: Keys,
     pub repositories: Vec<String>,
+    pub budget_file: Option<PathBuf>,
 }
 
 /// Focused configuration for short-lived deletion-request lifecycle tests.
@@ -908,6 +909,9 @@ impl TestRelay {
         }
 
         if let Some(blossom) = &options.blossom {
+            if let Some(path) = &blossom.budget_file {
+                cmd.env("NGIT_BLOSSOM_BUDGET_FILE", path);
+            }
             cmd.env("NGIT_BLOSSOM_ENABLED", "true")
                 .env("NGIT_BLOSSOM_SERVER_URL", &blossom.server_url)
                 .env(

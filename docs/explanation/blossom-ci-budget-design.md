@@ -2,17 +2,66 @@
 
 Status: proposed implementation design, following the agreed
 [budget scope](blossom-retention-design.md#follow-up-fair-ci-budgets-with-borrowed-capacity).
-The merged retention implementation does not yet implement this policy.
+The original merged retention implementation supplies the lifecycle and keeper machinery.
 
-Implementation progress: `src/blossom/policy/budget.rs` contains the pure
-accounting and eviction planner with protected-share, shared-blob and category
-isolation tests. The index now has explicit admitted scopes, a derived charge
-view, durable run/hash eviction records, and generation-checked admission.
-Memory and LMDB tests cover release uncertainty, replay, restart and concurrent
-admission. These mechanisms are not yet connected to relay configuration.
-When category and physical limits are exceeded together, the planner considers
-the pressured category first; artifact admission cannot evict logs to satisfy
-the physical limit as a side effect.
+Implementation: the pure planner, durable admission and eviction records,
+relay configuration, CI authorization and periodic admission are implemented.
+Memory, LMDB and fake-server tests cover shared charges, protected shares,
+release uncertainty, replay, restart and concurrent admission. The production
+acceptance section remains the rollout checklist until its results are recorded.
+
+### Implementation decisions
+
+- `NGIT_BLOSSOM_BUDGET_FILE` opts in to finite physical, member, non-member,
+  log and artifact caps. The two ordinary categories directly partition the
+  non-CI allowance; no redundant `N` setting is needed. Exact-coordinate
+  defaults and overrides are validated against the repository allowlist.
+- Planning runs on a read snapshot, outside the serialized writer. A generation
+  check validates it before the writer commits admitted scopes or victim groups.
+  Physical capacity is not credited until release confirmation. Pending releases
+  prevent an admission from retiring additional batches to replace promised space.
+- Selection scans at most 8,192 actively charged hashes and plans at most 64
+  victims. A tick performs at most eight sequential admission attempts. Larger
+  snapshots defer new admission; infeasible/oversized plans refuse atomically.
+  Lifecycle work continues. This conservative first implementation uses bounded
+  snapshots rather than a resumable ordered victim index; larger installations
+  need that follow-up before enabling budgets. Refusal is retried through the
+  persisted pending-reference scan, not a permanent event rejection.
+- Explicit `logs` tags determine log classification, including extensionless
+  URLs. Artifacts/manifests use the artifact category regardless of MIME. A hash
+  tagged both ways in one event uses the artifact category. Size verification
+  preserves this classification.
+- Live provider output needs a coordinator allocation with matching provider,
+  repository, commit, workflow, job and run, plus a maintainer's manual trigger
+  or the workflow's frozen standing-service request. A signed final workflow
+  result can instead vouch for its exact quoted provider job result. This is
+  necessary because ngit-ci does not require expired allocation/progress events
+  to remain available for completed results. Automatic runs without a maintainer
+  grant remain ineligible for CI retention.
+- Positive delegation and per-event negative/positive caches each have at most
+  4,096 entries, expire after 60 seconds, and invalidate on accepted membership
+  or CI control events. Database evidence queries are limited to 64 candidates.
+  Every incoming signed event still has its binding checked. Persisted proof
+  identity permits recovery; a short-lived authorization timestamp gates new
+  admission. A stop blocks new admissions under the closed request, including
+  late results, while already admitted history keeps its finite lifecycle.
+- The first verified coordinator run age (`queued_at`, otherwise proof creation)
+  is persisted and cannot be refreshed by later progress or final results.
+  Capacity tombstones use repository/category/run/hash. They and run identities
+  currently have no garbage collection: source-event replay can otherwise
+  resurrect evictions. Their permanent retention is an explicit metadata cost;
+  a future historical admission cutoff is required before safe compaction.
+- Category/physical usage and admission decisions have fixed-label metrics.
+  Detailed charges and provenance remain in the durable index; a user-facing
+  repository diagnostic command and richer release/borrow counters remain a
+  follow-up. Lowered caps block new admission and pressure-driven reclamation
+  proceeds when admission is requested; this version does not proactively delete
+  history solely because the operator lowered a cap.
+
+The sections below preserve the policy and acceptance rationale. These decisions
+supersede proposed mechanisms where explicitly noted. See the
+[configuration reference](../reference/configuration.md#fair-ci-budgets) for the
+supported configuration and operational limits.
 
 ## Objective and boundaries
 
@@ -171,7 +220,7 @@ Bound resolver concurrency, evidence size, cache entries and negative-cache retr
 frequency. Persist positive evidence identities for restart recovery; live authority
 freshness must be re-established before new admissions. Finalize the exact accepted
 proof paths, freshness limits, and explicit revocation behavior against ngit-ci
-before writing the resolver. This is the principal remaining protocol design gate.
+before writing the resolver. The implemented proof paths and freshness limits are recorded above.
 
 ## Migration, visibility and delivery
 

@@ -76,6 +76,12 @@ let
         description = "Optional TOML retention class and plan overrides.";
       };
 
+      blossomBudgetFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional TOML fair CI budget policy; absent preserves legacy shared pools.";
+      };
+
       blossomTotalMemberBytes = mkOption {
         type = types.ints.unsigned;
         default = 53687091200;
@@ -885,6 +891,8 @@ let
       NGIT_BLOSSOM_AUTH_SERVER = cfg.blossomAuthServer;
     } // optionalAttrs (cfg.blossomPolicyFile != null) {
       NGIT_BLOSSOM_POLICY_FILE = cfg.blossomPolicyFile;
+    } // optionalAttrs (cfg.blossomBudgetFile != null) {
+      NGIT_BLOSSOM_BUDGET_FILE = cfg.blossomBudgetFile;
     } // optionalAttrs (cfg.maxConnections != null) {
       NGIT_MAX_CONNECTIONS = toString cfg.maxConnections;
     } // optionalAttrs (cfg.trustedProxyCidrs != [ ]) {

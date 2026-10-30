@@ -134,11 +134,12 @@ impl PlanBook {
 
     /// Whether the reference is a reason to keep its blob at `now`.
     pub fn is_reason(&self, reference: &Reference, now: Timestamp) -> bool {
-        if reference
-            .budget
-            .as_ref()
-            .is_some_and(|budget| budget.admitted.is_empty())
-        {
+        if reference.budget.as_ref().is_some_and(|budget| {
+            !reference
+                .repositories
+                .iter()
+                .any(|repo| repo.hosted && budget.admitted.contains(&repo.address()))
+        }) {
             return false;
         }
         match reference.state {

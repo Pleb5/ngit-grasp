@@ -239,6 +239,11 @@ pub fn plan(
                 Decision::Reclaim(victims)
             };
         }
+        // A single admission never monopolizes the scheduler or creates an
+        // unbounded writer transaction. Refusing leaves every reason intact.
+        if victims.len() >= 64 {
+            return Decision::Refuse;
+        }
         let physical_pressure = usage.physical > policy.total_bytes as u128;
         let pressured_categories: BTreeSet<_> = Category::ALL
             .into_iter()

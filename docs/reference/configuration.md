@@ -1900,6 +1900,7 @@ maintainers/members and other authors.
 | `NGIT_BLOSSOM_SERVER_MIRROR` | `true` | Use BUD-04 mirroring, with verified upload fallback. |
 | `NGIT_BLOSSOM_SERVER_LIST` | `false` | Use authenticated ownership listing for reconciliation. |
 | `NGIT_BLOSSOM_POLICY_FILE` | `` | Optional TOML retention class and plan overrides. |
+| `NGIT_BLOSSOM_BUDGET_FILE` | `` | Optional TOML fair CI budget policy; absent preserves legacy shared pools. CLI: `--blossom-budget-file`. NixOS: `blossomBudgetFile`. |
 | `NGIT_BLOSSOM_TOTAL_MEMBER_BYTES` | `53687091200` | Total bytes retained for maintainers and members; zero is unlimited. |
 | `NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES` | `10737418240` | Total bytes retained for other authors; zero is unlimited. |
 | `NGIT_BLOSSOM_HISTORY_RETENTION_SECS` | `86400` | Rollback-history blob retention in seconds. |
@@ -1933,3 +1934,68 @@ key. Secret keys are not accepted on the command line. The systemd credential
 `NGIT_BLOSSOM_KEEPER_NSEC_FILE`, then a generated private key in the relay data
 directory. Preserve this key and the retention index across restarts. In NixOS,
 set `blossomKeeperNsecFile` to load it through systemd credentials.
+
+### Fair CI budgets
+
+Set `NGIT_BLOSSOM_BUDGET_FILE` (NixOS `blossomBudgetFile`) to a TOML file to
+replace the legacy shared member/non-member pools with four finite categories.
+For example, with two repositories in `NGIT_BLOSSOM_REPOSITORIES`:
+
+```toml
+total_bytes = 1073741824
+member_bytes = 268435456
+non_member_bytes = 134217728
+log_bytes = 134217728
+artifact_bytes = 536870912
+
+[default_share]
+logs = 33554432
+artifacts = 134217728
+
+# Optional exact-coordinate override; this does not opt a repository in:
+# [repositories."30617:<owner-hex>:<identifier>"]
+# logs = 67108864
+# artifacts = 268435456
+```
+
+All values are bytes. Category caps must sum to no more than `total_bytes`,
+and opted-in repositories' protected shares must fit each CI category. Zero
+category capacity disables new admission; zero repository share allows borrowing
+without protected capacity. Changes take effect on restart. The file must be
+readable by the service and no larger than 1 MiB; it contains no secrets.
+
+Repositories may borrow unused CI capacity. Under pressure, the repository with
+the greatest proportional excess gives up its oldest eligible run data first.
+Eviction never crosses another repository's protected share and cannot remove
+an attachment still needed by a release or another protected reason. Keeper
+ownership, uncertain releases and in-flight reservations count toward the hard
+physical cap. Unknown size reserves the class cap until the keeper reports size.
+Unowned uploads and temporary files still need separate filesystem headroom.
+
+CI admission requires a current maintainer's signed manual trigger or standing
+service request, the addressed coordinator, and signed delegation to the result's
+provider. Completed workflow results can attest to their quoted job results
+without retaining expired allocation events. Missing or invalid proof defers blob
+retention; it does not reject the event or charge its provider as an ordinary
+author. Authorization caches expire after 60 seconds and are invalidated by
+accepted membership and CI control changes. A service stop prevents new
+admissions under that request; previously retained history keeps its normal TTL.
+Explicit `logs` references use the log category; artifacts and manifests use the
+artifact category regardless of MIME type. A hash explicitly tagged both ways
+in one event uses the artifact category.
+
+This initial planner supports up to 8,192 actively charged hashes and at most
+64 victims per admission, with eight serialized admission attempts per tick.
+Exceeding a bound defers/refuses new admission without deleting a partial victim
+set; lifecycle expiry and release continue. Capacity eviction records and the
+first verified run age are durable and deliberately retained across replay and
+restart. They are not garbage-collected yet: removing them without a historical
+admission cutoff could resurrect retired blobs. Preserve the index on upgrade.
+Do not downgrade an enabled budget deployment to a binary without budget support;
+disable Blossom retention before rolling back. Existing unverified keeper-owned
+CI history stays charged and protected until proof is available.
+
+`ngit_blossom_budget_bytes{category="physical|member|non_member|ci_log|ci_artifact"}`
+reports physical or logical category charges, including reservations.
+`ngit_blossom_budget_admissions_total{result="admitted|waiting|refused"}` reports
+admission decisions. These labels never include repository coordinates or authors.

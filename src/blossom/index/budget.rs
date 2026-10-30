@@ -93,8 +93,12 @@ impl View<'_> {
     }
 
     pub fn budget_snapshot(&self) -> anyhow::Result<Snapshot> {
-        self.range(Table::BudgetCharges, &[], None, usize::MAX)?
-            .into_iter()
+        let rows = self.range(Table::BudgetCharges, &[], None, 8193)?;
+        anyhow::ensure!(
+            rows.len() <= 8192,
+            "fair budget snapshot exceeds 8192 hashes; new admissions deferred"
+        );
+        rows.into_iter()
             .map(|(key, value)| {
                 let hash = codec::parse_blob_key(&key)
                     .ok_or_else(|| anyhow::anyhow!("invalid budget hash key"))?;
@@ -132,7 +136,9 @@ impl View<'_> {
         let mut lifecycle = reference.clone();
         lifecycle.budget = None;
         if !self.policy.plans.is_reason(&lifecycle, now)
-            || (category(reference).is_ci() && budget.run.is_none())
+            || (category(reference).is_ci()
+                && (budget.run.is_none()
+                    || budget.authorized_until.is_none_or(|until| until <= now)))
         {
             return Ok(BTreeSet::new());
         }
@@ -190,7 +196,7 @@ impl View<'_> {
                 }
             }
         }
-        Ok(Some(charge))
+        Ok(charge.physical.then_some(charge))
     }
 }
 
@@ -258,6 +264,22 @@ pub enum BudgetAdmission {
 }
 
 impl Index {
+    pub async fn budget_candidates(
+        &self,
+        hash: Sha256,
+        now: Timestamp,
+    ) -> anyhow::Result<Vec<Reference>> {
+        self.read(move |view| {
+            let mut pending = Vec::new();
+            for reference in view.refs(hash)? {
+                if !view.pending_repositories(&reference, now)?.is_empty() {
+                    pending.push(reference);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
     /// Rebuild derived accounting before enabling admissions. Event/lifecycle
     /// writes continue updating the same view throughout this bounded walk.
     pub async fn start_budget_rebuild(&self) -> anyhow::Result<()> {
@@ -296,6 +318,30 @@ impl Index {
                 if cursor.clearing {
                     tx.delete(table, key)?;
                 } else if let Some(hash) = codec::parse_blob_key(key) {
+                    let blob = tx.view().blob(hash)?;
+                    for old in tx.view().refs(hash)? {
+                        if old.budget.is_none() {
+                            let mut new = old.clone();
+                            let owned = blob.as_ref().is_some_and(|b| b.ownership.is_owned())
+                                && tx.policy.plans.is_reason(&old, now);
+                            new.budget = Some(crate::blossom::types::ReferenceBudget {
+                                admitted: if owned {
+                                    old.repositories
+                                        .iter()
+                                        .filter(|r| r.hosted)
+                                        .map(|r| r.address())
+                                        .collect()
+                                } else {
+                                    BTreeSet::new()
+                                },
+                                bytes: blob.as_ref().and_then(|b| b.size).unwrap_or_else(|| {
+                                    tx.policy.plans.max_blob_bytes(&old.plan, &old.class)
+                                }),
+                                ..Default::default()
+                            });
+                            tx.write_reference(Some(&old), &new)?;
+                        }
+                    }
                     tx.budget_touched.insert(hash);
                 }
                 cursor.after = codec::after_key(key);
@@ -331,16 +377,21 @@ impl Index {
             let after: Vec<u8> = tx.view().meta(PENDING_CURSOR)?.unwrap_or_default();
             let rows = tx.view().range(Table::Refs, &after, None, limit.max(1))?;
             let mut hashes = BTreeSet::new();
+            let mut scanned = 0;
             for (_, value) in &rows {
+                scanned += 1;
                 let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
                 if !tx.view().pending_repositories(&reference, now)?.is_empty() {
                     hashes.insert(reference.sha256);
                 }
+                if hashes.len() == 8 {
+                    break;
+                }
             }
-            let next = if rows.len() < limit.max(1) {
+            let next = if scanned == rows.len() && rows.len() < limit.max(1) {
                 Vec::new()
             } else {
-                codec::after_key(&rows.last().expect("nonempty batch").0)
+                codec::after_key(&rows[scanned - 1].0)
             };
             tx.put_meta(PENDING_CURSOR, &next)?;
             Ok(hashes.into_iter().collect())
@@ -442,6 +493,24 @@ impl Index {
 
     /// Update provenance only from the trusted relay adapter. Replay preserves
     /// existing admissions; durable run/hash eviction records still apply.
+    pub async fn invalidate_budget_run(&self, event: EventId) -> anyhow::Result<()> {
+        self.write(move |tx| {
+            for hash in tx.view().event_shas(&event)? {
+                if let Some(old) = tx.view().reference(hash, &event)? {
+                    let mut new = old.clone();
+                    if let Some(budget) = &mut new.budget {
+                        budget.authorized_until = None;
+                    }
+                    if new != old {
+                        tx.write_reference(Some(&old), &new)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_budget_run(
         &self,
         event: EventId,
@@ -450,6 +519,24 @@ impl Index {
     ) -> anyhow::Result<()> {
         self.write(move |tx| {
             tx.budget_now = now;
+            let key = format!("ci_run:{}:{}", run.coordinator, run.id);
+            let previous: Option<crate::blossom::types::CiRun> = tx.view().meta(&key)?;
+            let run = match previous {
+                Some(previous) => {
+                    anyhow::ensure!(
+                        previous.authorization == run.authorization,
+                        "CI run authorization changed"
+                    );
+                    crate::blossom::types::CiRun {
+                        created_at: previous.created_at,
+                        ..run.clone()
+                    }
+                }
+                None => {
+                    tx.put_meta(&key, &run)?;
+                    run.clone()
+                }
+            };
             for hash in tx.view().event_shas(&event)? {
                 let Some(old) = tx.view().reference(hash, &event)? else {
                     continue;
@@ -464,6 +551,7 @@ impl Index {
                 {
                     new.budget = Some(crate::blossom::types::ReferenceBudget {
                         run: None,
+                        authorized_until: None,
                         admitted: old
                             .repositories
                             .iter()
@@ -474,10 +562,19 @@ impl Index {
                     });
                 }
                 let budget = new.budget.get_or_insert_with(Default::default);
-                if budget.run.as_ref().is_some_and(|previous| previous != &run) {
-                    anyhow::bail!("immutable CI provenance changed");
+                if let Some(previous) = &budget.run {
+                    anyhow::ensure!(
+                        previous.id == run.id
+                            && previous.coordinator == run.coordinator
+                            && previous.authorization == run.authorization,
+                        "immutable CI provenance changed"
+                    );
+                    // A completed coordinator attestation can replace an expired
+                    // allocation proof. Keep the original reference's evidence.
+                } else {
+                    budget.run = Some(run.clone());
                 }
-                budget.run = Some(run.clone());
+                budget.authorized_until = Some(Timestamp::from(now.as_secs().saturating_add(60)));
                 tx.write_reference(Some(&old), &new)?;
             }
             Ok(())
@@ -536,6 +633,7 @@ mod tests {
         reference.rule_id = "ngit-ci".into();
         reference.declared_size = Some(size);
         reference.budget = Some(ReferenceBudget {
+            authorized_until: Some(Timestamp::from(10000)),
             run: Some(CiRun {
                 id: format!("run-{n}"),
                 created_at: Timestamp::from(n as u64),
@@ -722,5 +820,91 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    async fn pending_cursor_does_not_starve_later_hashes_and_expired_proof_cannot_admit() {
+        let index = Index::new(Arc::new(MemoryIndex::default()), policy());
+        ready(&index).await;
+        let references: Vec<_> = (1..=20).map(|n| reference("a", n, 1)).collect();
+        index
+            .record(references, now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+        let mut seen = BTreeSet::new();
+        for _ in 0..3 {
+            let page = index.pending_budget_hashes(now(), 256).await.unwrap();
+            assert!(page.len() <= 8);
+            seen.extend(page);
+        }
+        assert_eq!(seen.len(), 20);
+        index
+            .invalidate_budget_run(EventId::from_byte_array([1; 32]))
+            .await
+            .unwrap();
+        assert!(index
+            .budget_candidates(hash(1), now())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(index
+            .budget_candidates(hash(2), Timestamp::from(10000))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            index.admit_budget(hash(1), 1, now()).await.unwrap().0,
+            BudgetAdmission::Waiting
+        );
+    }
+    #[tokio::test]
+    async fn migration_preserves_owned_legacy_reasons_and_initializes_pending_admission() {
+        let store = Arc::new(MemoryIndex::default());
+        let legacy = Index::new(store.clone(), IndexPolicy::default());
+        let mut old = reference("a", 1, 20);
+        old.budget = None;
+        old.rule_id = "conversation".into();
+        old.class = "other".into();
+        legacy
+            .record(vec![old.clone()], now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+        legacy
+            .set_ownership(hash(1), Ownership::Owned { since: now() }, Some(20), now())
+            .await
+            .unwrap();
+        old.sha256 = hash(2);
+        old.event_id = EventId::from_byte_array([2; 32]);
+        legacy
+            .record(vec![old], now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+        let index = Index::new(store, policy());
+        ready(&index).await;
+        assert_eq!(
+            index.refs(hash(1)).await.unwrap()[0]
+                .budget
+                .as_ref()
+                .unwrap()
+                .admitted
+                .len(),
+            1
+        );
+        assert!(index.refs(hash(2)).await.unwrap()[0]
+            .budget
+            .as_ref()
+            .unwrap()
+            .admitted
+            .is_empty());
+        assert_eq!(
+            index.budget_candidates(hash(2), now()).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            index
+                .read(|v| Ok(Usage::of(&v.budget_snapshot()?).physical))
+                .await
+                .unwrap(),
+            20
+        );
     }
 }

@@ -5,6 +5,26 @@ use crate::blossom::{server::descriptor::validate_server_url, RepoCoordinate};
 use std::collections::HashSet;
 
 impl Config {
+    pub fn blossom_budget_policy(
+        &self,
+    ) -> Result<Option<crate::blossom::policy::budget::BudgetPolicy>> {
+        let Some(path) = &self.blossom_budget_file else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            fs::metadata(path)?.len() <= 1024 * 1024,
+            "Blossom budget file exceeds 1 MiB"
+        );
+        let policy: crate::blossom::policy::budget::BudgetPolicy =
+            toml::from_str(&fs::read_to_string(path)?).context("Invalid Blossom budget TOML")?;
+        let repositories = self
+            .blossom_repository_coordinates()?
+            .iter()
+            .map(RepoCoordinate::address)
+            .collect();
+        policy.validate(&repositories)?;
+        Ok(Some(policy))
+    }
     /// Exact opt-ins only: an identifier alone must never opt in another
     /// author's repository with the same name.
     pub fn blossom_repository_coordinates(&self) -> Result<Vec<RepoCoordinate>> {
@@ -44,6 +64,7 @@ impl Config {
 
     pub(super) fn validate_blossom(&self) -> Result<()> {
         self.blossom_repository_coordinates()?;
+        self.blossom_budget_policy()?;
         if let Some(url) = &self.blossom_server_url {
             validate_server_url(url.as_str())?;
         }
@@ -217,5 +238,30 @@ mod tests {
         cfg.validate_blossom().unwrap();
         cfg.blossom_source_concurrency_total = 0;
         assert!(cfg.validate_blossom().is_err());
+    }
+    #[test]
+    fn budget_file_validates_caps_shares_and_exact_opt_ins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.toml");
+        let mut cfg = Config::for_testing();
+        assert!(cfg.blossom_budget_policy().unwrap().is_none());
+        cfg.blossom_budget_file = Some(path.clone());
+        let key = Keys::generate().public_key();
+        cfg.blossom_repositories = vec![format!("30617:{key}:a"), format!("30617:{key}:b")];
+        let valid = "total_bytes=100\nmember_bytes=0\nnon_member_bytes=0\nlog_bytes=80\nartifact_bytes=20\n[default_share]\nlogs=40\nartifacts=10\n";
+        fs::write(&path, valid).unwrap();
+        assert!(cfg.blossom_budget_policy().unwrap().is_some());
+        fs::write(&path, valid.replace("logs=40", "logs=41")).unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
+        fs::write(&path, valid.replace("total_bytes=100", "total_bytes=99")).unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
+        fs::write(
+            &path,
+            format!("{valid}\n[repositories.\"30617:{key}:unlisted\"]\nlogs=0\nartifacts=0\n"),
+        )
+        .unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
+        fs::write(&path, format!("unknown_option=1\n{valid}")).unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
     }
 }

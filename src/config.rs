@@ -355,6 +355,10 @@ pub struct Config {
     #[arg(long, env = "NGIT_BLOSSOM_POLICY_FILE")]
     pub blossom_policy_file: Option<PathBuf>,
 
+    /// Optional TOML fair CI budget policy; absent preserves legacy shared pools.
+    #[arg(long, env = "NGIT_BLOSSOM_BUDGET_FILE")]
+    pub blossom_budget_file: Option<PathBuf>,
+
     /// Total bytes retained for maintainers and members; zero is unlimited.
     #[arg(
         long,
@@ -914,6 +918,7 @@ impl Config {
             server_mirror: self.blossom_server_mirror,
             server_list: self.blossom_server_list,
             policy_file: self.blossom_policy_file.clone(),
+            budget_policy: None,
             total_member_bytes: self.blossom_total_member_bytes,
             total_non_member_bytes: self.blossom_total_non_member_bytes,
             history_retention_secs: self.blossom_history_retention_secs,
@@ -1577,6 +1582,7 @@ impl Config {
             blossom_server_mirror: true,
             blossom_server_list: false,
             blossom_policy_file: None,
+            blossom_budget_file: None,
             blossom_total_member_bytes: 53687091200,
             blossom_total_non_member_bytes: 10737418240,
             blossom_history_retention_secs: 86400,

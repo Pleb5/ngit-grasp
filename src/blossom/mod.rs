@@ -65,6 +65,8 @@ pub struct BlossomConfig {
     pub server_mirror: bool,
     pub server_list: bool,
     pub policy_file: Option<PathBuf>,
+    /// Validated by the relay against its exact repository allowlist.
+    pub budget_policy: Option<policy::budget::BudgetPolicy>,
     /// 0 is unlimited.
     pub total_member_bytes: u64,
     /// 0 is unlimited.
@@ -112,6 +114,7 @@ impl Default for BlossomConfig {
             server_mirror: true,
             server_list: false,
             policy_file: None,
+            budget_policy: None,
             total_member_bytes: 50 * GIB,
             total_non_member_bytes: 10 * GIB,
             history_retention_secs: 86_400,
@@ -278,7 +281,7 @@ impl BlossomRetention {
         let index = Index::new(
             store,
             IndexPolicy {
-                budget: None,
+                budget: cfg.budget_policy.clone(),
                 plans: tables.plans,
                 classes: tables.classes,
             },
@@ -300,6 +303,7 @@ impl BlossomRetention {
         if index.check_plan_fingerprint().await? {
             tracing::info!("Blossom plan durations changed; rebuilding the deadline view");
         }
+        index.start_budget_rebuild().await?;
         let limiter = Arc::new(Limiter::new(cfg.limiter()));
         let retainer = Retainer::new(
             server.clone(),
@@ -433,7 +437,7 @@ impl BlossomRetention {
             .extract(event)
             .into_iter()
             .map(|extracted| {
-                let class = classes
+                let mut class = classes
                     .classify(&ClassInput {
                         event_kind: event.kind.as_u16(),
                         author_role: ctx.author_role,
@@ -443,8 +447,40 @@ impl BlossomRetention {
                         rule_id: &extracted.rule_id,
                     })
                     .to_string();
+                if self.inner.cfg.budget_policy.is_some() && extracted.rule_id == "ngit-ci" {
+                    let references_source = |tag: &[String]| {
+                        tag.iter().skip(1).any(|value| {
+                            extracted
+                                .sources
+                                .iter()
+                                .any(|source| source.as_str() == value)
+                        })
+                    };
+                    let log = event.tags.iter().any(|tag| {
+                        let fields = tag.as_slice();
+                        fields[0] == "logs" && references_source(fields)
+                    });
+                    let artifact = event.tags.iter().any(|tag| {
+                        let fields = tag.as_slice();
+                        matches!(fields[0].as_str(), "artifact" | "artifacts")
+                            && references_source(fields)
+                    });
+                    // An explicit artifact also quoted as a log uses the
+                    // artifact budget; content type cannot bypass that budget.
+                    class = if log && !artifact {
+                        "ci-log"
+                    } else {
+                        "ci-artifact"
+                    }
+                    .into();
+                }
                 Reference {
-                    budget: None,
+                    budget: self
+                        .inner
+                        .cfg
+                        .budget_policy
+                        .as_ref()
+                        .map(|_| ReferenceBudget::default()),
                     sha256: extracted.sha256,
                     event_id: event.id,
                     event_kind: event.kind.as_u16(),

@@ -298,6 +298,9 @@ pub struct CiRun {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceBudget {
     pub run: Option<CiRun>,
+    /// Fresh proof permits new admission; expiry does not discard retained history.
+    #[serde(default)]
+    pub authorized_until: Option<Timestamp>,
     pub admitted: BTreeSet<String>,
     /// Reserved estimate until the keeper confirms the hash's physical size.
     #[serde(default)]

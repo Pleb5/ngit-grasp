@@ -361,6 +361,9 @@ impl<'a> View<'a> {
     }
 
     pub fn reclassify_with(classes: &ClassTable, reference: &Reference, size: u64) -> String {
+        if reference.budget.is_some() && reference.rule_id == "ngit-ci" {
+            return reference.class.clone();
+        }
         classes
             .classify(&ClassInput {
                 event_kind: reference.event_kind,
@@ -1060,6 +1063,33 @@ impl Index {
         self.write(move |tx| {
             if tx.view().reservation(sha)?.is_some() {
                 return Ok(ReserveResult::Busy);
+            }
+            if tx.policy.budget.is_some() {
+                if !tx.view().budget_ready()? {
+                    return Ok(ReserveResult::Busy);
+                }
+                let reasons = tx.view().reasons(&tx.view().refs(sha)?, now);
+                let admitted = reasons
+                    .iter()
+                    .filter_map(|r| r.budget.as_ref())
+                    .map(|b| b.bytes)
+                    .max()
+                    .unwrap_or(0);
+                if reasons.is_empty() || bytes > admitted {
+                    return Ok(ReserveResult::Full(PoolUsage {
+                        bytes: admitted,
+                        blobs: 0,
+                    }));
+                }
+                let reservation = Reservation {
+                    id: tx.next_reservation_id()?,
+                    pool,
+                    budget: cap.min(admitted),
+                    recover_after: Timestamp::from(now.as_secs().saturating_add(LEASE_SECS)),
+                    uncertain: false,
+                };
+                tx.put_reservation(sha, Some(&reservation))?;
+                return Ok(ReserveResult::Ready(reservation));
             }
             let mut usage = tx.view().pool_usage(pool)?;
             let totals: [u64; 2] = tx.view().accounting_meta(RESERVATION_TOTALS)?;
