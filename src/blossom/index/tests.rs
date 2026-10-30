@@ -30,6 +30,7 @@ pub fn reference(
     accepted_at: u64,
 ) -> Reference {
     Reference {
+        budget: None,
         sha256: sha,
         event_id: event,
         event_kind: 1,
@@ -629,6 +630,7 @@ async fn plan_change_rebuilds_deadlines_in_batches(store: Arc<dyn BlobIndex>) {
     let shorter = Index::new(
         store.clone(),
         IndexPolicy {
+            budget: None,
             plans: PlanBook::single(plan),
             classes: Default::default(),
         },
@@ -906,6 +908,7 @@ async fn review_refused_walk_reaches_smaller_blob() {
     let index = Index::new(
         Arc::new(super::memory::MemoryIndex::new()),
         IndexPolicy {
+            budget: None,
             plans: PlanBook::single(plan),
             classes: Default::default(),
         },
@@ -956,6 +959,7 @@ async fn reservations_share_capacity_and_require_explicit_completion() {
     let index = Index::new(
         Arc::new(super::memory::MemoryIndex::new()),
         IndexPolicy {
+            budget: None,
             plans: PlanBook::single(plan),
             classes: Default::default(),
         },
@@ -1005,6 +1009,7 @@ async fn reservation_still_counts_after_concurrent_uncharge() {
     let index = Index::new(
         Arc::new(super::memory::MemoryIndex::new()),
         IndexPolicy {
+            budget: None,
             plans: PlanBook::single(plan),
             classes: Default::default(),
         },
@@ -1109,6 +1114,7 @@ async fn independent_coordinators_share_reservations() {
     let mut plan = Plan::starting_default();
     plan.total_non_member_bytes = Some(100);
     let policy = IndexPolicy {
+        budget: None,
         plans: PlanBook::single(plan),
         classes: Default::default(),
     };
@@ -1145,6 +1151,7 @@ async fn reservation_survives_lmdb_reopen_and_fences_old_attempt() {
     let mut plan = Plan::starting_default();
     plan.total_non_member_bytes = Some(100);
     let policy = IndexPolicy {
+        budget: None,
         plans: PlanBook::single(plan),
         classes: Default::default(),
     };
@@ -1362,6 +1369,7 @@ async fn reported_transfer_size_remains_reserved_through_usage_rebuild() {
     let index = Index::new(
         Arc::new(super::memory::MemoryIndex::new()),
         IndexPolicy {
+            budget: None,
             plans: PlanBook::single(plan),
             classes: Default::default(),
         },

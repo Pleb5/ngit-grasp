@@ -1205,6 +1205,7 @@ pub(crate) mod tests {
         let index = Index::new(
             Arc::new(MemoryIndex::new()),
             IndexPolicy {
+                budget: None,
                 plans: PlanBook::single(small_plan()),
                 classes: Default::default(),
             },
@@ -1249,6 +1250,7 @@ pub(crate) mod tests {
             self.next_event.set(event + 1);
             let author = self.author.public_key();
             let reference = Reference {
+                budget: None,
                 sha256: sha,
                 event_id: EventId::from_byte_array([event; 32]),
                 event_kind: 1,
@@ -1799,6 +1801,7 @@ pub(crate) mod tests {
         h.index = Index::new(
             Arc::new(crate::blossom::index::lmdb::LmdbIndex::open_temporary().unwrap()),
             IndexPolicy {
+                budget: None,
                 plans: PlanBook::single(small_plan()),
                 classes: Default::default(),
             },

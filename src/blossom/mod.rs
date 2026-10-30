@@ -278,6 +278,7 @@ impl BlossomRetention {
         let index = Index::new(
             store,
             IndexPolicy {
+                budget: None,
                 plans: tables.plans,
                 classes: tables.classes,
             },
@@ -443,6 +444,7 @@ impl BlossomRetention {
                     })
                     .to_string();
                 Reference {
+                    budget: None,
                     sha256: extracted.sha256,
                     event_id: event.id,
                     event_kind: event.kind.as_u16(),

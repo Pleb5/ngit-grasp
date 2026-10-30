@@ -6,7 +6,10 @@ The merged retention implementation does not yet implement this policy.
 
 Implementation progress: `src/blossom/policy/budget.rs` contains the pure
 accounting and eviction planner with protected-share, shared-blob and category
-isolation tests. It is not yet connected to admission or relay configuration.
+isolation tests. The index now has explicit admitted scopes, a derived charge
+view, durable run/hash eviction records, and generation-checked admission.
+Memory and LMDB tests cover release uncertainty, replay, restart and concurrent
+admission. These mechanisms are not yet connected to relay configuration.
 When category and physical limits are exceeded together, the planner considers
 the pressured category first; artifact admission cannot evict logs to satisfy
 the physical limit as a side effect.
