@@ -269,6 +269,7 @@ mod tests {
 
     fn reference(class: &str, state: ReferenceState) -> Reference {
         Reference {
+            manifest: None,
             budget: None,
             sha256: Sha256([0; 32]),
             event_id: EventId::from_byte_array([0; 32]),

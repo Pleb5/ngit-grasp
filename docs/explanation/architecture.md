@@ -1140,3 +1140,10 @@ The relay resolves maintainer-to-coordinator-to-provider CI authority with bound
 local evidence queries and expiring caches. See
 [Fair CI budgets](blossom-ci-budget-design.md) for protected shares, borrowing,
 proof paths and operational bounds.
+
+Individual-file CI manifests are expanded only after the parent is retained and
+its run is verified. Child references inherit the event's lifecycle and verified
+repository scope, then compete for normal CI artifact budgets. Expansion uses a
+durable cursor and bounded pages, rechecks the parent transactionally, and never
+recurses into child files. See the [module design](blossom-retention-module.md)
+for the local manifest limits.

@@ -30,6 +30,7 @@ pub fn reference(
     accepted_at: u64,
 ) -> Reference {
     Reference {
+        manifest: None,
         budget: None,
         sha256: sha,
         event_id: event,

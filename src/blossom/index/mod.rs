@@ -15,6 +15,7 @@ pub mod codec;
 #[cfg(test)]
 pub mod invariants;
 pub mod lmdb;
+mod manifests;
 pub mod memory;
 
 use std::any::Any;
@@ -783,7 +784,18 @@ impl<'a> Tx<'a> {
                 .is_some_and(|old| matches!(old.state, ReferenceState::Held { .. }))
                 && matches!(incoming.state, ReferenceState::Served);
             let new = match transition(old.as_ref().map(|old| &old.state), &incoming.state) {
-                Transition::Keep => continue,
+                Transition::Keep => {
+                    // Backfill upgrades legacy parent rows without changing
+                    // their lifecycle, provenance or first-seen timestamp.
+                    if let Some(old) = &old {
+                        if old.manifest.is_none() && incoming.manifest.is_some() {
+                            let mut new = old.clone();
+                            new.manifest = incoming.manifest.clone();
+                            self.write_reference(Some(old), &new)?;
+                        }
+                    }
+                    continue;
+                }
                 Transition::Insert => {
                     let mut new = incoming.clone();
                     new.state_changed_at = now;
@@ -793,6 +805,12 @@ impl<'a> Tx<'a> {
                     let old = old.as_ref().expect("change has an old row");
                     let mut new = old.clone();
                     new.state = incoming.state;
+                    if restored {
+                        if let Some(manifest) = &mut new.manifest {
+                            manifest.next = 0;
+                            manifest.complete = false;
+                        }
+                    }
                     new.state_changed_at = now;
                     new.author_role = incoming.author_role;
                     new.repositories = incoming.repositories.clone();

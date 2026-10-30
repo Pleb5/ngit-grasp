@@ -1283,6 +1283,7 @@ pub(crate) mod tests {
             self.next_event.set(event + 1);
             let author = self.author.public_key();
             let reference = Reference {
+                manifest: None,
                 budget: None,
                 sha256: sha,
                 event_id: EventId::from_byte_array([event; 32]),

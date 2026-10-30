@@ -182,3 +182,19 @@ those process fixtures. To use existing builds, set `DITTO_BLOSSOM_BIN` and
 `REFERENCE_BLOSSOM_BIN`. Set `NGIT_REQUIRE_BLOSSOM_TEST_SERVERS=1` to reject missing
 fixtures. Ditto uses an inherited listener; the reference fixture requests port
 zero and reads the bound address from its readiness output.
+
+## Individual-file CI artifacts
+
+With fair CI budgets enabled, verified CI results using `storage: individual`
+retain the manifest and its hash-addressed files. Each file consumes the ordinary
+CI artifact allowance; keeping a manifest does not guarantee that every file
+fits. Expansion is limited locally to 1 MiB and 4096 manifest entries, with 64
+entries processed per sweep. Larger or invalid manifests remain available as
+blobs but their files are not expanded. Archives are retained as single blobs.
+
+To check this path, run a workflow publishing at least two individual files,
+then check the manifest and both file hashes on each configured keeper. Check
+retained-blob metrics before restarting the relay: a successful upload can
+precede the durable ownership receipt. After restart, removing the event's
+retention reason should release all three keeper claims. Other uploaders' claims
+and the server's unkept grace can keep the bytes available after that release.
