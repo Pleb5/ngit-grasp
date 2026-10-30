@@ -1155,3 +1155,97 @@ async fn hardening_concurrent_keeper_initialization_has_one_winner() {
         b.unwrap();
     }
 }
+
+#[tokio::test]
+async fn budget_tick_retains_authorized_logs_and_reclaims_only_borrowed_history() {
+    use super::policy::budget::{BudgetPolicy, Shares, Usage};
+    let cfg = BlossomConfig {
+        budget_policy: Some(BudgetPolicy {
+            total_bytes: 100,
+            member_bytes: 0,
+            non_member_bytes: 0,
+            log_bytes: 100,
+            artifact_bytes: 0,
+            default_share: Shares {
+                logs: 40,
+                artifacts: 0,
+            },
+            repositories: Default::default(),
+        }),
+        ..config()
+    };
+    let world = world_with(ServerCapabilities::ALL, cfg).await;
+    let author = Keys::generate();
+    let mut a = world.ctx(AuthorRole::Other);
+    a.repositories[0].identifier = "a".into();
+    let mut b = a.clone();
+    b.repositories[0].identifier = "b".into();
+    let mut hashes = Vec::new();
+    let mut events = Vec::new();
+    for (n, size, ctx) in [
+        (1, 40, &a),
+        (2, 10, &a),
+        (3, 20, &a),
+        (4, 10, &b),
+        (5, 30, &b),
+    ] {
+        let hash = world
+            .server
+            .user_upload(vec![n; size], author.public_key(), Some("text/plain"));
+        let event = EventBuilder::new(Kind::from(9841), "")
+            .tags([Tag::custom("logs", [keeper_url(&world, hash)])])
+            .finalize(&author)
+            .unwrap();
+        world.retention.event_served(&event, ctx).await.unwrap();
+        assert_eq!(world.refs(hash).await[0].class, "ci-log");
+        // Kind and repository tags alone do not authorize CI allowance.
+        for _ in 0..3 {
+            world.tick().await;
+        }
+        assert!(!world.blob(hash).await.unwrap().ownership.is_owned());
+        world
+            .retention
+            .index()
+            .set_budget_run(
+                event.id,
+                CiRun {
+                    id: format!("run-{n}"),
+                    created_at: Timestamp::from(999000 + n as u64),
+                    coordinator: author.public_key(),
+                    allocation: None,
+                    authorization: event.id,
+                },
+                world.now(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            world.tick().await;
+            if world.blob(hash).await.unwrap().ownership.is_owned() {
+                break;
+            }
+        }
+        assert!(
+            world.blob(hash).await.unwrap().ownership.is_owned(),
+            "admit run {n}"
+        );
+        hashes.push(hash);
+        events.push(event);
+    }
+    assert!(world.blob(hashes[0]).await.unwrap().ownership.is_owned());
+    assert!(!world.blob(hashes[1]).await.unwrap().ownership.is_owned());
+    assert!(world.blob(hashes[2]).await.unwrap().ownership.is_owned());
+    let usage = world
+        .retention
+        .index()
+        .read(|v| Ok(Usage::of(&v.budget_snapshot()?)))
+        .await
+        .unwrap();
+    assert_eq!(usage.physical, 100);
+    // Replaying the retired event cannot reclaim its former borrowed capacity.
+    world.retention.event_served(&events[1], &a).await.unwrap();
+    for _ in 0..3 {
+        world.tick().await;
+    }
+    assert!(!world.blob(hashes[1]).await.unwrap().ownership.is_owned());
+}

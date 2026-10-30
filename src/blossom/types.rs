@@ -3,6 +3,7 @@
 //! Nothing here performs I/O. Types use `nostr` primitives only, so the
 //! module's boundaries stay free of relay types.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -254,6 +255,10 @@ impl Outcome {
 /// One row per `(sha256, event_id)`: the source of truth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
+    /// Absent on legacy rows. Budget-enabled admission persists explicit scopes
+    /// separately from event lifecycle; an empty set retains no bytes.
+    #[serde(default)]
+    pub budget: Option<ReferenceBudget>,
     pub sha256: Sha256,
     pub event_id: EventId,
     pub event_kind: u16,
@@ -277,6 +282,35 @@ pub struct Reference {
     /// Cached copy of the blob's outcome.
     pub outcome: Outcome,
     pub rule_id: String,
+}
+
+/// Immutable verified run provenance. The adapter checks the signed evidence;
+/// the index only consumes this value and never infers trust from an event kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiRun {
+    pub id: String,
+    pub created_at: Timestamp,
+    pub coordinator: PublicKey,
+    pub allocation: Option<EventId>,
+    pub authorization: EventId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceBudget {
+    pub run: Option<CiRun>,
+    /// Fresh proof permits new admission; expiry does not discard retained history.
+    #[serde(default)]
+    pub authorized_until: Option<Timestamp>,
+    pub admitted: BTreeSet<String>,
+    /// Reserved estimate until the keeper confirms the hash's physical size.
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+impl RepoCoordinate {
+    pub fn address(&self) -> String {
+        format!("{}:{}:{}", self.kind, self.owner, self.identifier)
+    }
 }
 
 /// Accounting scopes derived from a reference. Recorded for work package 7;
@@ -470,6 +504,7 @@ mod tests {
             ..hosted.clone()
         };
         let reference = Reference {
+            budget: None,
             sha256: Sha256([1; 32]),
             event_id: EventId::from_byte_array([0; 32]),
             event_kind: 1,

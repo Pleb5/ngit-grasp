@@ -1130,3 +1130,13 @@ NIP-11 and the relay owner's optional kind-10063 identity advertise the keeper
 server. Private relays cannot enable public blob retention. See the
 [retention design](blossom-retention-design.md) and
 [deployment guide](../how-to/retain-repository-blobs.md).
+
+The optional fair CI budget policy adds a separate admission layer to retention.
+Serving an event does not imply keeping its blobs: explicit admitted repository
+scopes and durable capacity-eviction records control that decision. A bounded
+planner reads derived physical/category/repository charges, then commits under
+a generation check. Unconfirmed releases still consume physical capacity.
+The relay resolves maintainer-to-coordinator-to-provider CI authority with bounded
+local evidence queries and expiring caches. See
+[Fair CI budgets](blossom-ci-budget-design.md) for protected shares, borrowing,
+proof paths and operational bounds.

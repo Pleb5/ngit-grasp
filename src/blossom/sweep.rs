@@ -98,6 +98,19 @@ impl Inner {
             timer.observe_duration();
         }
 
+        let budget_rebuilding = self.index.rebuild_budget_step(now, batch).await?;
+        if !budget_rebuilding {
+            let hashes = self.index.pending_budget_hashes(now, batch).await?;
+            // Serialize planning snapshots and bound work independently from
+            // the lifecycle scan batch. Cursor wrap retries deferred hashes.
+            for sha in hashes.into_iter().take(8) {
+                match self.retainer.admit_budget(sha, now).await {
+                    Ok(effects) => self.spawn_effects(effects),
+                    Err(error) => tracing::warn!(%sha, %error, "Budget admission deferred"),
+                }
+            }
+        }
+
         let timer = metrics::sweep_timer("refused");
         report.refused_requeued = self
             .index
@@ -123,6 +136,16 @@ impl Inner {
         let timer = metrics::sweep_timer("census");
         self.census_step(now, batch).await?;
         self.publish_gauges(now).await?;
+        if self.cfg.budget_policy.is_some() {
+            match self
+                .index
+                .read(|view| Ok(super::policy::budget::Usage::of(&view.budget_snapshot()?)))
+                .await
+            {
+                Ok(usage) => metrics::set_budget(&usage),
+                Err(error) => tracing::warn!(%error, "Budget usage snapshot unavailable"),
+            }
+        }
         timer.observe_duration();
         Ok(report)
     }

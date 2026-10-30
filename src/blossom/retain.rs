@@ -196,6 +196,39 @@ enum Step {
 }
 
 impl Retainer {
+    /// Resolve a conservative size before admitting pending scopes. HEAD does
+    /// not change ownership; all mutations still require durable reservation.
+    pub async fn admit_budget(
+        &self,
+        sha: Sha256,
+        now: Timestamp,
+    ) -> anyhow::Result<Vec<IndexEffect>> {
+        let reasons = self.index.budget_candidates(sha, now).await?;
+        if reasons.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(permit) = self.limiter.keeper() else {
+            return Ok(Vec::new());
+        };
+        let head = self.server.head(sha).await;
+        drop(permit);
+        let head = match head {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::debug!(%sha, %error, "Budget admission HEAD deferred");
+                return Ok(Vec::new());
+            }
+        };
+        let known = head.map(|h| h.size);
+        let cap = self.cap_for(&reasons, known);
+        let bytes = known.unwrap_or(cap);
+        if bytes > cap {
+            return Ok(Vec::new());
+        }
+        let (result, effects) = self.index.admit_budget(sha, bytes, now).await?;
+        super::metrics::record_budget(result);
+        Ok(effects)
+    }
     pub fn new(
         server: Arc<dyn BlossomServer>,
         index: Index,
@@ -1205,6 +1238,7 @@ pub(crate) mod tests {
         let index = Index::new(
             Arc::new(MemoryIndex::new()),
             IndexPolicy {
+                budget: None,
                 plans: PlanBook::single(small_plan()),
                 classes: Default::default(),
             },
@@ -1249,6 +1283,7 @@ pub(crate) mod tests {
             self.next_event.set(event + 1);
             let author = self.author.public_key();
             let reference = Reference {
+                budget: None,
                 sha256: sha,
                 event_id: EventId::from_byte_array([event; 32]),
                 event_kind: 1,
@@ -1799,6 +1834,7 @@ pub(crate) mod tests {
         h.index = Index::new(
             Arc::new(crate::blossom::index::lmdb::LmdbIndex::open_temporary().unwrap()),
             IndexPolicy {
+                budget: None,
                 plans: PlanBook::single(small_plan()),
                 classes: Default::default(),
             },

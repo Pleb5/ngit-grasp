@@ -37,6 +37,16 @@ fn counter_vec(name: &str, help: &str, labels: &[&str]) -> CounterVec {
 }
 
 lazy_static! {
+    static ref BUDGET_BYTES: GaugeVec = gauge_vec(
+        "ngit_blossom_budget_bytes",
+        "Physical and category budget charges, including reservations",
+        &["category"],
+    );
+    static ref BUDGET_ADMISSIONS: CounterVec = counter_vec(
+        "ngit_blossom_budget_admissions_total",
+        "Budget admission decisions",
+        &["result"],
+    );
     static ref RETAINED_BLOBS: GaugeVec = gauge_vec(
         "ngit_blossom_retained_blobs",
         "Blobs the keeper owns, by retention class",
@@ -484,6 +494,27 @@ impl BlossomServer for std::sync::Arc<dyn BlossomServer> {
     async fn head_source(&self, url: &Url) -> Result<Option<u64>, BlossomError> {
         (**self).head_source(url).await
     }
+}
+
+/// Fixed category labels only; repository usage remains in the durable index.
+pub fn set_budget(usage: &super::policy::budget::Usage) {
+    BUDGET_BYTES
+        .with_label_values(&["physical"])
+        .set(usage.physical as f64);
+    for category in super::policy::budget::Category::ALL {
+        BUDGET_BYTES
+            .with_label_values(&[category.label()])
+            .set(usage.categories.get(&category).copied().unwrap_or(0) as f64);
+    }
+}
+pub fn record_budget(result: super::index::budget::BudgetAdmission) {
+    use super::index::budget::BudgetAdmission;
+    let label = match result {
+        BudgetAdmission::Admitted => "admitted",
+        BudgetAdmission::Waiting => "waiting",
+        BudgetAdmission::Refused => "refused",
+    };
+    BUDGET_ADMISSIONS.with_label_values(&[label]).inc();
 }
 
 #[cfg(test)]

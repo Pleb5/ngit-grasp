@@ -2,6 +2,8 @@
 //! authoritative; notifications accelerate repair, and bounded census repairs
 //! missed notifications without interpreting an I/O error as a deletion.
 
+mod ci;
+
 use super::{builder::RelayStores, policy::RelatedEventPolicy, SharedDatabase};
 use crate::blossom::{
     self,
@@ -68,6 +70,7 @@ pub struct RelayBlobRetention {
     dirty: Mutex<BTreeSet<EventId>>,
     wake: Notify,
     rescan: AtomicBool,
+    ci_cache: Mutex<ci::Cache>,
 }
 
 impl RelayBlobRetention {
@@ -80,7 +83,8 @@ impl RelayBlobRetention {
             return Ok(None);
         }
         let keys = config.blossom_keeper_keys()?;
-        let cfg = config.blossom_config();
+        let mut cfg = config.blossom_config();
+        cfg.budget_policy = config.blossom_budget_policy()?;
         let server = Arc::new(HttpBlossomServer::new(&cfg, keys)?);
         let index = Arc::new(LmdbIndex::open_lmdb(Path::new(&config.relay_data_path))?);
         let retention =
@@ -102,6 +106,7 @@ impl RelayBlobRetention {
             dirty: Mutex::new(BTreeSet::new()),
             wake: Notify::new(),
             rescan: AtomicBool::new(false),
+            ci_cache: Mutex::new(ci::Cache::default()),
         });
         let weak = Arc::downgrade(&this);
         let observer: Arc<dyn Fn(EventId) + Send + Sync> = Arc::new(move |id| {
@@ -321,7 +326,11 @@ impl RelayBlobRetention {
         for id in RelatedEventPolicy::extract_reference_tags(event).1 {
             self.changed(id);
         }
-        if event.kind == Kind::GitRepoAnnouncement {
+        if matches!(
+            event.kind.as_u16(),
+            30617 | 9840 | 9842 | 9843 | 9844 | 9845 | 39842
+        ) {
+            self.ci_cache.lock().unwrap().clear();
             self.rescan.store(true, Ordering::Release);
             self.wake.notify_one();
         }
@@ -435,6 +444,7 @@ impl RelayBlobRetention {
                     .await?
             }
         }
+        self.authorize_ci(&event, &ctx).await?;
         Ok(())
     }
 
@@ -492,7 +502,14 @@ impl RelayBlobRetention {
             started_at: cursor.started_at,
             last: selected.last().map(|(id, time)| (*time, *id)),
         });
+        let ci_events: Vec<_> = page
+            .iter()
+            .map(|item| (item.event.clone(), item.ctx.clone()))
+            .collect();
         self.retention.backfill_apply(page, next).await?;
+        for (event, ctx) in ci_events {
+            self.authorize_ci(&event, &ctx).await?;
+        }
         source.drain(..selected.len());
         if source.is_empty() {
             progress.source = None;
@@ -608,7 +625,7 @@ mod tests {
         DeletionSource, HoldingMetadata, HoldingStore, ReplaceableHistoryStore,
     };
 
-    fn announcement(keys: &Keys, service: &str, maintainers: &[PublicKey]) -> Event {
+    pub(super) fn announcement(keys: &Keys, service: &str, maintainers: &[PublicKey]) -> Event {
         let mut tags = vec![
             Tag::identifier("repo"),
             Tag::custom("relays", [format!("wss://{service}")]),
@@ -642,7 +659,7 @@ mod tests {
         (event, hash)
     }
 
-    async fn fixture(owner: PublicKey, enabled: bool) -> RelayBlobRetention {
+    pub(super) async fn fixture(owner: PublicKey, enabled: bool) -> RelayBlobRetention {
         let mut config = Config::for_testing();
         config.blossom_enabled = true;
         config.blossom_backfill_events_per_tick = 2;
@@ -676,6 +693,7 @@ mod tests {
             dirty: Mutex::new(BTreeSet::new()),
             wake: Notify::new(),
             rescan: AtomicBool::new(false),
+            ci_cache: Mutex::new(ci::Cache::default()),
         }
     }
 

@@ -622,6 +622,10 @@ billing or quotas (work package 7).
 
 ## Follow-up: fair CI budgets with borrowed capacity
 
+The [implementation design draft](blossom-ci-budget-design.md) develops the
+accounting, eviction, authorization, recovery and rollout rules below. It records
+the remaining protocol decisions explicitly; no budget behavior changes here.
+
 Agreed scope (2026-10-29): keep the explicit repository allowlist instead of
 introducing free/paid tiers. Add a hard service-wide retained-byte budget,
 soft per-repository allowances, and separate budgets for CI logs and CI

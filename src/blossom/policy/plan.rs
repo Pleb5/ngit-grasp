@@ -134,6 +134,14 @@ impl PlanBook {
 
     /// Whether the reference is a reason to keep its blob at `now`.
     pub fn is_reason(&self, reference: &Reference, now: Timestamp) -> bool {
+        if reference.budget.as_ref().is_some_and(|budget| {
+            !reference
+                .repositories
+                .iter()
+                .any(|repo| repo.hosted && budget.admitted.contains(&repo.address()))
+        }) {
+            return false;
+        }
         match reference.state {
             ReferenceState::Held { .. } => false,
             _ => self
@@ -261,6 +269,7 @@ mod tests {
 
     fn reference(class: &str, state: ReferenceState) -> Reference {
         Reference {
+            budget: None,
             sha256: Sha256([0; 32]),
             event_id: EventId::from_byte_array([0; 32]),
             event_kind: 1,

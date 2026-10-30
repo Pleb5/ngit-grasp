@@ -10,6 +10,7 @@
 //!   the deadline view, blob ownership, pool charges, and the work queue
 //!   consistent (see the invariants in the module design, section 6.7).
 
+pub mod budget;
 pub mod codec;
 #[cfg(test)]
 pub mod invariants;
@@ -45,10 +46,12 @@ pub enum Table {
     Pools,
     ReconSeen,
     Reservations,
+    BudgetCharges,
+    BudgetEvictions,
 }
 
 impl Table {
-    pub const ALL: [Table; 11] = [
+    pub const ALL: [Table; 13] = [
         Table::Meta,
         Table::Blobs,
         Table::Refs,
@@ -60,6 +63,8 @@ impl Table {
         Table::Pools,
         Table::ReconSeen,
         Table::Reservations,
+        Table::BudgetCharges,
+        Table::BudgetEvictions,
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,6 +80,8 @@ impl Table {
             Table::Pools => "pools",
             Table::ReconSeen => "recon_seen",
             Table::Reservations => "reservations",
+            Table::BudgetCharges => "budget_charges",
+            Table::BudgetEvictions => "budget_evictions",
         }
     }
 }
@@ -168,6 +175,7 @@ pub struct DueWork {
 pub struct IndexPolicy {
     pub plans: PlanBook,
     pub classes: ClassTable,
+    pub budget: Option<crate::blossom::policy::budget::BudgetPolicy>,
 }
 
 /// Meta keys.
@@ -310,6 +318,14 @@ impl<'a> View<'a> {
         refs.iter()
             .filter(|reference| self.policy.plans.is_reason(reference, now))
             .cloned()
+            .map(|mut reference| {
+                if let Some(budget) = &reference.budget {
+                    reference
+                        .repositories
+                        .retain(|repo| budget.admitted.contains(&repo.address()));
+                }
+                reference
+            })
             .collect()
     }
 
@@ -345,6 +361,9 @@ impl<'a> View<'a> {
     }
 
     pub fn reclassify_with(classes: &ClassTable, reference: &Reference, size: u64) -> String {
+        if reference.budget.is_some() && reference.rule_id == "ngit-ci" {
+            return reference.class.clone();
+        }
         classes
             .classify(&ClassInput {
                 event_kind: reference.event_kind,
@@ -363,6 +382,8 @@ pub struct Tx<'a> {
     txn: &'a mut dyn WriteTxn,
     policy: &'a IndexPolicy,
     effects: Vec<IndexEffect>,
+    budget_touched: BTreeSet<Sha256>,
+    budget_now: Timestamp,
 }
 
 impl<'a> Tx<'a> {
@@ -371,6 +392,8 @@ impl<'a> Tx<'a> {
             txn,
             policy,
             effects: Vec::new(),
+            budget_touched: BTreeSet::new(),
+            budget_now: Timestamp::now(),
         }
     }
 
@@ -394,6 +417,11 @@ impl<'a> Tx<'a> {
     }
 
     pub fn delete(&mut self, table: Table, key: &[u8]) -> anyhow::Result<bool> {
+        if table == Table::Blobs {
+            if let Some(sha) = codec::parse_blob_key(key) {
+                self.budget_touched.insert(sha);
+            }
+        }
         self.txn.delete(table, key)
     }
 
@@ -425,6 +453,7 @@ impl<'a> Tx<'a> {
     }
 
     fn put_reservation(&mut self, sha: Sha256, new: Option<&Reservation>) -> anyhow::Result<()> {
+        self.budget_touched.insert(sha);
         let charge = self.view().blob(sha)?.and_then(|blob| blob.charged);
         if let Some(old) = self.view().reservation(sha)? {
             self.adjust_reservation_total(old.pool, reservation_extra(&old, charge), 0)?;
@@ -439,6 +468,7 @@ impl<'a> Tx<'a> {
     }
 
     pub fn put_blob(&mut self, blob: &BlobRecord) -> anyhow::Result<()> {
+        self.budget_touched.insert(blob.sha256);
         let previous = self.view().blob(blob.sha256)?.and_then(|old| old.charged);
         if previous != blob.charged {
             if let Some(reservation) = self.view().reservation(blob.sha256)? {
@@ -489,6 +519,7 @@ impl<'a> Tx<'a> {
     /// Write a reference and keep its reverse indexes and deadline row in
     /// step with the previous version.
     fn write_reference(&mut self, old: Option<&Reference>, new: &Reference) -> anyhow::Result<()> {
+        self.budget_touched.insert(new.sha256);
         if let Some(key) = old.and_then(|old| self.deadline_row(old)) {
             self.delete(Table::Deadlines, &key)?;
         }
@@ -512,6 +543,7 @@ impl<'a> Tx<'a> {
     }
 
     fn remove_reference(&mut self, old: &Reference) -> anyhow::Result<()> {
+        self.budget_touched.insert(old.sha256);
         if let Some(key) = self.deadline_row(old) {
             self.delete(Table::Deadlines, &key)?;
         }
@@ -646,6 +678,7 @@ impl<'a> Tx<'a> {
         origin: WorkOrigin,
         restoration: bool,
     ) -> anyhow::Result<()> {
+        self.budget_now = now;
         let Some(mut blob) = self.view().blob(sha)? else {
             return Ok(());
         };
@@ -1031,6 +1064,33 @@ impl Index {
             if tx.view().reservation(sha)?.is_some() {
                 return Ok(ReserveResult::Busy);
             }
+            if tx.policy.budget.is_some() {
+                if !tx.view().budget_ready()? {
+                    return Ok(ReserveResult::Busy);
+                }
+                let reasons = tx.view().reasons(&tx.view().refs(sha)?, now);
+                let admitted = reasons
+                    .iter()
+                    .filter_map(|r| r.budget.as_ref())
+                    .map(|b| b.bytes)
+                    .max()
+                    .unwrap_or(0);
+                if reasons.is_empty() || bytes > admitted {
+                    return Ok(ReserveResult::Full(PoolUsage {
+                        bytes: admitted,
+                        blobs: 0,
+                    }));
+                }
+                let reservation = Reservation {
+                    id: tx.next_reservation_id()?,
+                    pool,
+                    budget: cap.min(admitted),
+                    recover_after: Timestamp::from(now.as_secs().saturating_add(LEASE_SECS)),
+                    uncertain: false,
+                };
+                tx.put_reservation(sha, Some(&reservation))?;
+                return Ok(ReserveResult::Ready(reservation));
+            }
             let mut usage = tx.view().pool_usage(pool)?;
             let totals: [u64; 2] = tx.view().accounting_meta(RESERVATION_TOTALS)?;
             usage.bytes = usage.bytes.saturating_add(totals[pool_slot(pool)]);
@@ -1236,7 +1296,9 @@ impl Index {
             .store
             .write(Box::new(move |txn| {
                 let mut tx = Tx::new(txn, &policy);
-                f(&mut tx).map(|value| Box::new(value) as Erased)
+                let value = f(&mut tx)?;
+                tx.flush_budget_charges()?;
+                Ok(Box::new(value) as Erased)
             }))
             .await?;
         Ok(*erased
