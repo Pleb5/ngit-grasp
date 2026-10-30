@@ -289,6 +289,19 @@ runtime settings, or quota features
 
 ---
 
+### [Fair CI Retention Budgets: Design Draft](blossom-ci-budget-design.md)
+**Repository shares, borrowed capacity, and oldest-first CI eviction**
+
+**Topics:**
+- Hard service and category budgets with soft repository allowances
+- Shared-blob accounting and protected-share eviction rules
+- Cached CI authorization and remaining protocol decisions
+- Durable eviction, concurrent admission, migration and acceptance tests
+
+**Read when:** You are reviewing or implementing the next retention-budget increment
+
+---
+
 ## Planned Explanation Documentation
 
 ### GRASP Protocol Design
