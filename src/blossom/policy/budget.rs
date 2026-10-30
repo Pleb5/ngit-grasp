@@ -223,7 +223,7 @@ pub fn plan(
         || incoming
             .groups
             .keys()
-            .any(|c| incoming.bytes > policy.cap(*c))
+            .any(|c| policy.cap(*c) == 0 || incoming.bytes > policy.cap(*c))
     {
         return Decision::Refuse;
     }
@@ -584,5 +584,16 @@ mod tests {
         );
         artifact.bytes = 101;
         assert_eq!(plan(&p, &snapshot, hash(3), artifact), Decision::Refuse);
+    }
+    #[test]
+    fn zero_category_cap_disables_even_empty_blob_admission() {
+        let mut policy = policy();
+        policy.log_bytes = 0;
+        policy.default_share.logs = 0;
+        let incoming = charge("a", 0, 1);
+        assert_eq!(
+            plan(&policy, &Snapshot::new(), Sha256([0; 32]), incoming),
+            Decision::Refuse
+        );
     }
 }
