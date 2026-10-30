@@ -1,4 +1,4 @@
-{ pkgs, craneLib, rustToolchain, src, version }:
+{ pkgs, craneLib, rustToolchain, src, version, blossomServer ? null, referenceBlossomServer ? null }:
 let
   source = craneLib.cleanCargoSource src;
   vendor = craneLib.vendorCargoDeps { src = source; };
@@ -56,6 +56,13 @@ in {
     compile = rust "compile" "cargo test --workspace --locked --offline --no-run";
     lint = rust "lint" "cargo clippy --workspace --all-targets --locked --offline -- -D warnings";
     tests = rust "tests" ''
+      ${pkgs.lib.optionalString (blossomServer != null) ''
+        export DITTO_BLOSSOM_BIN="${blossomServer}/bin/ditto-blossom"
+        export NGIT_REQUIRE_BLOSSOM_TEST_SERVERS=1
+      ''}
+      ${pkgs.lib.optionalString (referenceBlossomServer != null) ''
+        export REFERENCE_BLOSSOM_BIN="${referenceBlossomServer}/bin/blossom-server"
+      ''}
       # Keep intentionally hostile Git defaults private to this test step.
       export HOME="$CARGO_TARGET_DIR/test-home"
       mkdir -p "$HOME"

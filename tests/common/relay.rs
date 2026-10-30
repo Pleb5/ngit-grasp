@@ -95,6 +95,16 @@ struct RelayOptions {
     /// event-directed sync targets). The fixture default is permissive
     /// because the entire test infrastructure lives on loopback.
     enforce_outbound_target_policy: bool,
+    blossom: Option<BlossomOptions>,
+}
+
+/// Real keeper settings for relay lifecycle integration tests.
+#[derive(Clone)]
+pub struct BlossomOptions {
+    pub data_path: PathBuf,
+    pub server_url: String,
+    pub keeper_keys: Keys,
+    pub repositories: Vec<String>,
 }
 
 /// Focused configuration for short-lived deletion-request lifecycle tests.
@@ -547,6 +557,20 @@ impl TestRelay {
         .await
     }
 
+    pub async fn start_with_blossom(options: BlossomOptions) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                lmdb_backend: true,
+                git_data_path: Some(options.data_path.join("git")),
+                relay_data_path: Some(options.data_path.join("relay")),
+                blossom: Some(options),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
     /// Start a relay with LMDB backend (persistent side DBs on a temp dir).
     pub async fn start_with_lmdb() -> Self {
         Self::start_internal(
@@ -881,6 +905,18 @@ impl TestRelay {
         // back into production behavior via enforce_outbound_target_policy.
         if !options.enforce_outbound_target_policy {
             cmd.env("NGIT_SYNC_ALLOW_NON_GLOBAL_TARGETS", "true");
+        }
+
+        if let Some(blossom) = &options.blossom {
+            cmd.env("NGIT_BLOSSOM_ENABLED", "true")
+                .env("NGIT_BLOSSOM_SERVER_URL", &blossom.server_url)
+                .env(
+                    "NGIT_BLOSSOM_KEEPER_NSEC",
+                    blossom.keeper_keys.secret_key().to_bech32().unwrap(),
+                )
+                .env("NGIT_BLOSSOM_REPOSITORIES", blossom.repositories.join(","))
+                .env("NGIT_BLOSSOM_TICK_INTERVAL_SECS", "1")
+                .env("NGIT_BLOSSOM_SERVER_PER_MINUTE", "10000");
         }
 
         if let Some(duration_secs) = options.rejected_hot_cache_duration_secs {

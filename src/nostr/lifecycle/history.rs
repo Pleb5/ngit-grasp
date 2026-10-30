@@ -37,6 +37,7 @@ pub struct SupersededRecord {
 
 #[derive(Clone)]
 pub struct ReplaceableHistoryStore {
+    pub(crate) blob_changes: crate::nostr::blob_retention::BlobChanges,
     pub(super) db: Arc<dyn NostrDatabase>,
     metadata_signer: Keys,
 }
@@ -74,6 +75,7 @@ impl ReplaceableHistoryStore {
             })?;
 
         Ok(Self {
+            blob_changes: Default::default(),
             db: Arc::new(db),
             metadata_signer: Keys::generate(),
         })
@@ -82,6 +84,7 @@ impl ReplaceableHistoryStore {
     /// In-memory history store (non-persistent).
     pub fn in_memory() -> Self {
         Self {
+            blob_changes: Default::default(),
             db: Arc::new(MemoryDatabase::unbounded()),
             metadata_signer: Keys::generate(),
         }
@@ -135,6 +138,7 @@ impl ReplaceableHistoryStore {
             )
         })?;
 
+        self.blob_changes.changed(superseded.id);
         Ok(())
     }
 

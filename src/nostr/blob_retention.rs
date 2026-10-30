@@ -1,0 +1,1019 @@
+//! Relay adapter for the standalone Blossom keeper. Lifecycle stores remain
+//! authoritative; notifications accelerate repair, and bounded census repairs
+//! missed notifications without interpreting an I/O error as a deletion.
+
+use super::{builder::RelayStores, policy::RelatedEventPolicy, SharedDatabase};
+use crate::blossom::{
+    self,
+    index::{codec, lmdb::LmdbIndex, Table},
+    policy::SinglePlanResolver,
+    server::http::HttpBlossomServer,
+    AuthorRole, BackfillCursor, BackfillItem, BackfillState, BlossomRetention, EndCause,
+    EventContext, RepoCoordinate,
+};
+use crate::{config::Config, purgatory::Purgatory};
+use nostr_sdk::prelude::*;
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+#[derive(Debug)]
+struct ReferenceGraphLimit;
+impl std::fmt::Display for ReferenceGraphLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Blossom repository reference graph exceeds 256 events")
+    }
+}
+impl std::error::Error for ReferenceGraphLimit {}
+
+type ChangeObserver = Arc<dyn Fn(EventId) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(crate) struct BlobChanges(Arc<OnceLock<ChangeObserver>>);
+impl std::fmt::Debug for BlobChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlobChanges")
+    }
+}
+impl BlobChanges {
+    pub(crate) fn set(&self, f: Arc<dyn Fn(EventId) + Send + Sync>) {
+        let _ = self.0.set(f);
+    }
+    pub(crate) fn changed(&self, id: EventId) {
+        if let Some(f) = self.0.get() {
+            f(id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    source: Option<VecDeque<(EventId, Timestamp)>>,
+    census: Vec<u8>,
+}
+
+pub struct RelayBlobRetention {
+    pub retention: BlossomRetention,
+    config: Config,
+    database: SharedDatabase,
+    holding: super::lifecycle::HoldingStore,
+    history: super::lifecycle::ReplaceableHistoryStore,
+    purgatory: Arc<Purgatory>,
+    scopes: Vec<RepoCoordinate>,
+    operations: AsyncMutex<()>,
+    progress: AsyncMutex<Progress>,
+    dirty: Mutex<BTreeSet<EventId>>,
+    wake: Notify,
+    rescan: AtomicBool,
+}
+
+impl RelayBlobRetention {
+    pub async fn open(
+        config: &Config,
+        stores: &RelayStores,
+        purgatory: Arc<Purgatory>,
+    ) -> anyhow::Result<Option<Arc<Self>>> {
+        if !config.blossom_enabled {
+            return Ok(None);
+        }
+        let keys = config.blossom_keeper_keys()?;
+        let cfg = config.blossom_config();
+        let server = Arc::new(HttpBlossomServer::new(&cfg, keys)?);
+        let index = Arc::new(LmdbIndex::open_lmdb(Path::new(&config.relay_data_path))?);
+        let retention =
+            BlossomRetention::open(cfg, server, index, Arc::new(SinglePlanResolver)).await?;
+        // Hooks perform durable index writes only. Network work runs in the
+        // background, so an unavailable keeper cannot delay event acceptance.
+        retention.set_immediate_attempts(false);
+        retention.backfill_begin(Timestamp::now()).await?;
+        let this = Arc::new(Self {
+            retention,
+            config: config.clone(),
+            database: stores.database.clone(),
+            holding: stores.holding.clone(),
+            history: stores.history.clone(),
+            purgatory,
+            scopes: config.blossom_repository_coordinates()?,
+            operations: AsyncMutex::new(()),
+            progress: AsyncMutex::new(Progress::default()),
+            dirty: Mutex::new(BTreeSet::new()),
+            wake: Notify::new(),
+            rescan: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&this);
+        let observer: Arc<dyn Fn(EventId) + Send + Sync> = Arc::new(move |id| {
+            if let Some(this) = weak.upgrade() {
+                this.changed(id);
+            }
+        });
+        this.holding.blob_changes.set(observer.clone());
+        this.history.blob_changes.set(observer.clone());
+        this.purgatory.blob_changes.set(observer);
+        Ok(Some(this))
+    }
+
+    pub fn changed(&self, id: EventId) {
+        let mut dirty = self.dirty.lock().unwrap();
+        // All source stores and indexed references are also scanned. Dropping
+        // an accelerator under overload must not create an unbounded queue.
+        if dirty.len() < 4096 {
+            dirty.insert(id);
+        } else {
+            self.rescan.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+    }
+
+    async fn locate(&self, id: EventId) -> anyhow::Result<Option<(Event, BackfillState)>> {
+        if let Some(event) = self.database.event_by_id(&id).await? {
+            return Ok(Some((event, BackfillState::Served)));
+        }
+        if let Some(event) = self.purgatory.blob_event(&id) {
+            return Ok(Some((event, BackfillState::Provisional)));
+        }
+        if let Some((event, since)) = self.holding.blob_event(id).await? {
+            return Ok(Some((event, BackfillState::Held { since })));
+        }
+        if let Some((event, superseded_at)) = self.history.blob_event(id).await? {
+            return Ok(Some((event, BackfillState::History { superseded_at })));
+        }
+        Ok(None)
+    }
+
+    /// Resolve repository relationships from accepted/provisional events only.
+    /// An arbitrary unaccepted event cannot lend an opted-in repository's scope.
+    async fn context(&self, event: &Event) -> anyhow::Result<EventContext> {
+        if self.scopes.is_empty() {
+            return Ok(EventContext {
+                author_role: AuthorRole::Other,
+                repositories: Vec::new(),
+                author_servers: Vec::new(),
+                accepted_at: Timestamp::now(),
+            });
+        }
+        let mut coordinates = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::from([event.clone()]);
+        while let Some(current) = queue.pop_front() {
+            if !visited.insert(current.id) {
+                continue;
+            }
+            // The limit bounds adversarial chains; reaching it fails closed.
+            if visited.len() > 256 {
+                return Err(ReferenceGraphLimit.into());
+            }
+            if matches!(current.kind, Kind::GitRepoAnnouncement | Kind::RepoState) {
+                if let Some(id) = current.tags.identifier() {
+                    coordinates.insert(format!("30617:{}:{id}", current.pubkey));
+                }
+            }
+            let (addresses, ids) = RelatedEventPolicy::extract_reference_tags(&current);
+            let has_repository_address = addresses
+                .iter()
+                .any(|address| address.starts_with("30617:") || address.starts_with("30618:"));
+            coordinates.extend(addresses);
+            // File metadata may be admitted by an accepted event pointing TO
+            // it. Follow those references too, but do not enumerate every
+            // reply to an issue that already names its repository.
+            if !has_repository_address
+                && !matches!(current.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
+            {
+                for tag in [
+                    SingleLetterTag::LOWERCASE_E,
+                    SingleLetterTag::UPPERCASE_E,
+                    SingleLetterTag::LOWERCASE_Q,
+                ] {
+                    let parents = self
+                        .database
+                        .query(
+                            Filter::new()
+                                .custom_tag(tag, current.id.to_hex())
+                                .limit(257),
+                        )
+                        .await?;
+                    if parents.len() > 256 {
+                        return Err(ReferenceGraphLimit.into());
+                    }
+                    for parent in parents {
+                        if !visited.contains(&parent.id)
+                            && parent.verify().is_ok()
+                            && !parent.is_expired_at(Timestamp::now())
+                        {
+                            if queue.len() >= 256 {
+                                return Err(ReferenceGraphLimit.into());
+                            }
+                            queue.push_back(parent);
+                        }
+                    }
+                }
+            }
+            for id in ids {
+                if visited.contains(&id) {
+                    continue;
+                }
+                let linked = match self.database.event_by_id(&id).await? {
+                    Some(event) => Some(event),
+                    None => self.purgatory.blob_event(&id),
+                };
+                if let Some(linked) = linked {
+                    if linked.verify().is_ok() && !linked.is_expired_at(Timestamp::now()) {
+                        if queue.len() >= 256 {
+                            return Err(ReferenceGraphLimit.into());
+                        }
+                        queue.push_back(linked);
+                    }
+                }
+            }
+        }
+        let mut repositories = Vec::new();
+        let mut author_role = AuthorRole::Other;
+        for scope in &self.scopes {
+            let related: Vec<_> = coordinates
+                .iter()
+                .filter_map(|value| {
+                    let mut parts = value.splitn(3, ':');
+                    let kind = parts.next()?;
+                    let owner = PublicKey::from_hex(parts.next()?).ok()?;
+                    let identifier = parts.next()?;
+                    (matches!(kind, "30617" | "30618") && identifier == scope.identifier)
+                        .then_some(owner)
+                })
+                .collect();
+            if related.is_empty() {
+                continue;
+            }
+            let mut data = crate::git::authorization::fetch_repository_data_with_purgatory(
+                &self.database,
+                &self.purgatory,
+                &scope.identifier,
+            )
+            .await?;
+            data.announcements.retain(|announcement| {
+                announcement.event.verify().is_ok()
+                    && !announcement.event.is_expired_at(Timestamp::now())
+            });
+            let hosted = data.announcements.iter().any(|announcement| {
+                announcement.event.pubkey == scope.owner
+                    && announcement.lists_service(&self.config.service_address())
+                    && announcement.event.verify().is_ok()
+            });
+            if !hosted {
+                continue;
+            }
+            let membership = crate::git::authorization::compute_membership(
+                &data.announcements,
+                &scope.owner.to_hex(),
+                &scope.identifier,
+            );
+            if !related.iter().any(|owner| {
+                *owner == scope.owner || membership.state_maintainers.contains(&owner.to_hex())
+            }) {
+                continue;
+            }
+            if membership
+                .state_maintainers
+                .contains(&event.pubkey.to_hex())
+            {
+                author_role = AuthorRole::Maintainer;
+            }
+            let mut scope = scope.clone();
+            scope.hosted = true;
+            repositories.push(scope);
+        }
+        let mut author_servers = Vec::new();
+        if !repositories.is_empty() {
+            let events = self
+                .database
+                .query(
+                    Filter::new()
+                        .kind(Kind::from(10063))
+                        .author(event.pubkey)
+                        .limit(1),
+                )
+                .await?;
+            if let Some(list) = events.first().filter(|event| event.verify().is_ok()) {
+                for tag in list.tags.iter() {
+                    let fields = tag.as_slice();
+                    if fields.len() >= 2 && fields[0] == "server" {
+                        if let Ok(url) =
+                            blossom::server::descriptor::validate_server_url(&fields[1])
+                        {
+                            author_servers.push(url);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(EventContext {
+            author_role,
+            repositories,
+            author_servers,
+            accepted_at: Timestamp::now(),
+        })
+    }
+
+    pub async fn event_saved(&self, event: &Event) -> anyhow::Result<()> {
+        // An accepted issue can make previously stored file metadata eligible.
+        // Announcements can change hosting and membership for existing events.
+        for id in RelatedEventPolicy::extract_reference_tags(event).1 {
+            self.changed(id);
+        }
+        if event.kind == Kind::GitRepoAnnouncement {
+            self.rescan.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
+        self.refresh(event.id).await
+    }
+
+    // An unresolved graph cannot establish a new scope. It may preserve a
+    // recorded scope, but never override an explicit opt-out or hosting loss.
+    async fn has_existing_hosted_scope(&self, id: EventId) -> anyhow::Result<bool> {
+        let recorded = self
+            .retention
+            .index()
+            .read(move |view| {
+                let mut scopes = HashSet::new();
+                for hash in view.event_shas(&id)? {
+                    if let Some(reference) = view.reference(hash, &id)? {
+                        scopes.extend(reference.repositories);
+                    }
+                }
+                Ok(scopes)
+            })
+            .await?;
+        for scope in &self.scopes {
+            if !recorded.iter().any(|old| {
+                old.hosted
+                    && old.kind == scope.kind
+                    && old.owner == scope.owner
+                    && old.identifier == scope.identifier
+            }) {
+                continue;
+            }
+            let data = crate::git::authorization::fetch_repository_data_with_purgatory(
+                &self.database,
+                &self.purgatory,
+                &scope.identifier,
+            )
+            .await?;
+            if data.announcements.iter().any(|announcement| {
+                announcement.event.pubkey == scope.owner
+                    && announcement.event.verify().is_ok()
+                    && !announcement.event.is_expired_at(Timestamp::now())
+                    && announcement.lists_service(&self.config.service_address())
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn refresh(&self, id: EventId) -> anyhow::Result<()> {
+        let _operation = self.operations.lock().await;
+        let Some((event, state)) = self.locate(id).await? else {
+            return self
+                .retention
+                .reference_ended(id, EndCause::EventRemoved)
+                .await;
+        };
+        if event.verify().is_err() || event.is_expired_at(Timestamp::now()) {
+            return self
+                .retention
+                .reference_ended(id, EndCause::EventRemoved)
+                .await;
+        }
+        // Most relay events contain no blob reference; do not resolve their
+        // relationship graph or author discovery lists.
+        if self.retention.extractor().extract(&event).is_empty() {
+            return Ok(());
+        }
+        let ctx = match self.context(&event).await {
+            Ok(ctx) => ctx,
+            Err(error) if error.is::<ReferenceGraphLimit>() => {
+                if !self.has_existing_hosted_scope(id).await? {
+                    return self
+                        .retention
+                        .reference_ended(id, EndCause::RepositoryIneligible)
+                        .await;
+                }
+                tracing::warn!(event_id = %id, %error, "Blossom scope unresolved; preserving eligible recorded scope");
+                // Lifecycle transitions are authoritative even when the
+                // relationship graph cannot be resolved again.
+                match state {
+                    BackfillState::Held { since } => self.retention.event_held(id, since).await?,
+                    BackfillState::History { superseded_at } => {
+                        self.retention
+                            .event_superseded(id, superseded_at, true)
+                            .await?
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if ctx.repositories.is_empty() {
+            return self
+                .retention
+                .reference_ended(id, EndCause::RepositoryIneligible)
+                .await;
+        }
+        match state {
+            BackfillState::Served => {
+                self.retention.event_served(&event, &ctx).await?;
+            }
+            BackfillState::Provisional => {
+                self.retention.event_provisional(&event, &ctx).await?;
+            }
+            BackfillState::Held { since } => self.retention.event_held(id, since).await?,
+            BackfillState::History { superseded_at } => {
+                self.retention
+                    .event_superseded(id, superseded_at, true)
+                    .await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn backfill(&self) -> anyhow::Result<()> {
+        let Some(cursor) = self.retention.backfill_cursor().await? else {
+            return Ok(());
+        };
+        if self.scopes.is_empty() {
+            self.retention.backfill_apply(Vec::new(), None).await?;
+            return Ok(());
+        }
+        let mut progress = self.progress.lock().await;
+        if progress.source.is_none() {
+            // The database API provides a metadata inventory, not a composite
+            // seek cursor. Snapshot IDs/timestamps only, then fetch bounded
+            // payload pages. This preserves every same-second event on resume.
+            let mut ids = self.database.negentropy_items(Filter::new()).await?;
+            ids.extend(self.purgatory.blob_items());
+            ids.extend(self.holding.blob_items().await?);
+            ids.extend(self.history.blob_items().await?);
+            ids.sort_by_key(|item| std::cmp::Reverse((item.1, item.0)));
+            ids.dedup();
+            ids.retain(|(id, time)| cursor.last.is_none_or(|last| (*time, *id) < last));
+            progress.source = Some(ids.into());
+        }
+        let source = progress.source.as_mut().unwrap();
+        let limit = match self.config.blossom_backfill_events_per_tick {
+            0 => usize::MAX,
+            n => n,
+        };
+        let selected: Vec<_> = source.iter().take(limit).copied().collect();
+        let _operation = self.operations.lock().await;
+        let mut page = Vec::new();
+        for (id, _) in &selected {
+            if let Some((event, state)) = self.locate(*id).await? {
+                if event.verify().is_ok()
+                    && !event.is_expired_at(Timestamp::now())
+                    && !self.retention.extractor().extract(&event).is_empty()
+                {
+                    let ctx = match self.context(&event).await {
+                        Ok(ctx) => ctx,
+                        Err(error) if error.is::<ReferenceGraphLimit>() => {
+                            tracing::warn!(event_id = %id, %error, "Skipping Blossom backfill event with excessive reference graph");
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if !ctx.repositories.is_empty() {
+                        page.push(BackfillItem { event, ctx, state });
+                    }
+                }
+            }
+        }
+        let next = (selected.len() < source.len()).then(|| BackfillCursor {
+            started_at: cursor.started_at,
+            last: selected.last().map(|(id, time)| (*time, *id)),
+        });
+        self.retention.backfill_apply(page, next).await?;
+        source.drain(..selected.len());
+        if source.is_empty() {
+            progress.source = None;
+        }
+        Ok(())
+    }
+
+    async fn census(&self) -> anyhow::Result<()> {
+        let mut progress = self.progress.lock().await;
+        let from = progress.census.clone();
+        let limit = self.config.blossom_sweep_batch;
+        let rows = self
+            .retention
+            .index()
+            .read(move |view| view.range(Table::EventRefs, &from, None, limit))
+            .await?;
+        let ids: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|(key, _)| codec::parse_event_ref_key(key).map(|(id, _)| id))
+            .collect();
+        for id in ids {
+            self.refresh(id).await?;
+        }
+        progress.census = rows
+            .last()
+            .map(|(key, _)| {
+                let mut next = key.clone();
+                next.push(0);
+                next
+            })
+            .unwrap_or_default();
+        Ok(())
+    }
+
+    pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = this.retention.probe().await {
+                tracing::warn!(%error, "Blossom startup probe failed; background work will retry");
+            }
+            let mut ticks =
+                tokio::time::interval(Duration::from_secs(this.config.blossom_tick_interval_secs));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut pressure = crate::purgatory::sync::ResourcePressureMonitor::default();
+            loop {
+                let periodic =
+                    tokio::select! { _ = ticks.tick() => true, _ = this.wake.notified() => false };
+                let dirty: Vec<_> = {
+                    let mut pending = this.dirty.lock().unwrap();
+                    let ids: Vec<_> = pending
+                        .iter()
+                        .take(this.config.blossom_sweep_batch)
+                        .copied()
+                        .collect();
+                    for id in &ids {
+                        pending.remove(id);
+                    }
+                    ids
+                };
+                for id in dirty {
+                    if let Err(error) = this.refresh(id).await {
+                        let mut pending = this.dirty.lock().unwrap();
+                        if pending.len() < 4096 {
+                            pending.insert(id);
+                        } else {
+                            this.rescan.store(true, Ordering::Release);
+                        }
+                        drop(pending);
+                        tracing::warn!(%id, %error, "Blossom lifecycle update will retry");
+                    }
+                }
+                if !periodic {
+                    continue;
+                }
+                if this.rescan.load(Ordering::Acquire)
+                    && this
+                        .retention
+                        .backfill_cursor()
+                        .await
+                        .is_ok_and(|cursor| cursor.is_none())
+                {
+                    this.rescan.store(false, Ordering::Release);
+                    if let Err(error) = this.retention.backfill_begin(Timestamp::now()).await {
+                        this.rescan.store(true, Ordering::Release);
+                        tracing::warn!(%error, "Blossom overflow rescan will retry");
+                    }
+                }
+                for result in [this.backfill().await, this.census().await] {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Blossom lifecycle scan will retry");
+                    }
+                }
+                if pressure.pressured() {
+                    this.retention.limiter().keeper_pressure();
+                }
+                if let Err(error) = this.retention.tick(Timestamp::now()).await {
+                    tracing::warn!(%error, "Blossom background work will retry");
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blossom::{
+        index::memory::MemoryIndex,
+        server::{fake::FakeBlossomServer, ServerCapabilities},
+        ReferenceState, Sha256,
+    };
+    use crate::nostr::lifecycle::{
+        DeletionSource, HoldingMetadata, HoldingStore, ReplaceableHistoryStore,
+    };
+
+    fn announcement(keys: &Keys, service: &str, maintainers: &[PublicKey]) -> Event {
+        let mut tags = vec![
+            Tag::identifier("repo"),
+            Tag::custom("relays", [format!("wss://{service}")]),
+            Tag::custom(
+                "clone",
+                [format!(
+                    "https://{service}/{}/repo.git",
+                    keys.public_key().to_bech32().unwrap()
+                )],
+            ),
+        ];
+        if !maintainers.is_empty() {
+            tags.push(Tag::custom(
+                "maintainers",
+                maintainers.iter().map(PublicKey::to_hex),
+            ));
+        }
+        EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags(tags)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    fn attachment(keys: &Keys, scope: PublicKey, name: &str, time: u64) -> (Event, Sha256) {
+        let hash = Sha256::digest(name.as_bytes());
+        let event = EventBuilder::new(Kind::GitIssue, format!("https://cdn.example/{hash}.png"))
+            .tags([Tag::custom("a", [format!("30617:{scope}:repo")])])
+            .custom_created_at(Timestamp::from_secs(time))
+            .finalize(keys)
+            .unwrap();
+        (event, hash)
+    }
+
+    async fn fixture(owner: PublicKey, enabled: bool) -> RelayBlobRetention {
+        let mut config = Config::for_testing();
+        config.blossom_enabled = true;
+        config.blossom_backfill_events_per_tick = 2;
+        config.blossom_repositories = if enabled {
+            vec![format!("30617:{owner}:repo")]
+        } else {
+            Vec::new()
+        };
+        let retention = BlossomRetention::open(
+            config.blossom_config(),
+            Arc::new(FakeBlossomServer::new(
+                Keys::generate(),
+                ServerCapabilities::ALL,
+            )),
+            Arc::new(MemoryIndex::default()),
+            Arc::new(SinglePlanResolver),
+        )
+        .await
+        .unwrap();
+        retention.set_immediate_attempts(false);
+        RelayBlobRetention {
+            retention,
+            scopes: config.blossom_repository_coordinates().unwrap(),
+            config,
+            database: Arc::new(nostr_memory::MemoryDatabase::unbounded()),
+            holding: HoldingStore::in_memory(),
+            history: ReplaceableHistoryStore::in_memory(),
+            purgatory: Arc::new(Purgatory::new("unused-test-path")),
+            operations: AsyncMutex::new(()),
+            progress: AsyncMutex::new(Progress::default()),
+            dirty: Mutex::new(BTreeSet::new()),
+            wake: Notify::new(),
+            rescan: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn opt_ins_are_exact_and_losing_hosting_ends_existing_reasons() {
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let mut adapter = fixture(owner.public_key(), false).await;
+        let announcement = announcement(&owner, &adapter.config.service_address(), &[]);
+        adapter.database.save_event(&announcement).await.unwrap();
+        let (event, hash) = attachment(&owner, owner.public_key(), "image", 100);
+        adapter.database.save_event(&event).await.unwrap();
+        adapter.event_saved(&event).await.unwrap();
+        assert!(adapter
+            .retention
+            .index()
+            .refs(hash)
+            .await
+            .unwrap()
+            .is_empty());
+        adapter.scopes = vec![RepoCoordinate {
+            kind: 30617,
+            owner: owner.public_key(),
+            identifier: "repo".into(),
+            hosted: false,
+        }];
+        adapter.event_saved(&event).await.unwrap();
+        assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+        let (unrelated, unrelated_hash) =
+            attachment(&other, other.public_key(), "same name, other owner", 100);
+        adapter.database.save_event(&unrelated).await.unwrap();
+        adapter.event_saved(&unrelated).await.unwrap();
+        assert!(adapter
+            .retention
+            .index()
+            .refs(unrelated_hash)
+            .await
+            .unwrap()
+            .is_empty());
+        adapter
+            .database
+            .delete(Filter::new().id(announcement.id))
+            .await
+            .unwrap();
+        adapter.census().await.unwrap();
+        assert!(adapter
+            .retention
+            .index()
+            .refs(hash)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn linked_replies_inherit_scope_but_unaccepted_parents_do_not() {
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let adapter = fixture(owner.public_key(), true).await;
+        adapter
+            .database
+            .save_event(&announcement(
+                &owner,
+                &adapter.config.service_address(),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let (parent, _) = attachment(&author, owner.public_key(), "parent", 100);
+        let hash = Sha256::digest(b"reply image");
+        let reply = EventBuilder::new(Kind::TextNote, format!("https://cdn.example/{hash}.png"))
+            .tags([Tag::event(parent.id)])
+            .finalize(&author)
+            .unwrap();
+        adapter.database.save_event(&reply).await.unwrap();
+        adapter.event_saved(&reply).await.unwrap();
+        assert!(adapter
+            .retention
+            .index()
+            .refs(hash)
+            .await
+            .unwrap()
+            .is_empty());
+        adapter.database.save_event(&parent).await.unwrap();
+        adapter.event_saved(&reply).await.unwrap();
+        let refs = adapter.retention.index().refs(hash).await.unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].author_role, AuthorRole::Other);
+    }
+
+    #[tokio::test]
+    async fn accepted_issue_lends_scope_to_file_metadata_and_schedules_it() {
+        let owner = Keys::generate();
+        let adapter = fixture(owner.public_key(), true).await;
+        let announcement = announcement(&owner, &adapter.config.service_address(), &[]);
+        adapter.database.save_event(&announcement).await.unwrap();
+        let file = EventBuilder::new(Kind::from(1063), "attachment")
+            .tags([Tag::custom(
+                "url",
+                [format!("https://cdn.example/{}", Sha256::digest(b"file"))],
+            )])
+            .finalize(&owner)
+            .unwrap();
+        adapter.database.save_event(&file).await.unwrap();
+        assert!(adapter
+            .context(&file)
+            .await
+            .unwrap()
+            .repositories
+            .is_empty());
+        let issue = EventBuilder::new(Kind::GitIssue, "see attached file")
+            .tags([
+                Tag::custom("a", [format!("30617:{}:repo", owner.public_key())]),
+                Tag::event(file.id),
+            ])
+            .finalize(&owner)
+            .unwrap();
+        adapter.database.save_event(&issue).await.unwrap();
+        adapter.event_saved(&issue).await.unwrap();
+        assert!(adapter.dirty.lock().unwrap().contains(&file.id));
+        assert_eq!(adapter.context(&file).await.unwrap().repositories.len(), 1);
+        adapter
+            .database
+            .delete(Filter::new().id(issue.id))
+            .await
+            .unwrap();
+        assert!(adapter
+            .context(&file)
+            .await
+            .unwrap()
+            .repositories
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_graph_preserves_only_still_eligible_recorded_scopes() {
+        for opt_out in [false, true] {
+            let owner = Keys::generate();
+            let other = Keys::generate();
+            let mut adapter = fixture(owner.public_key(), true).await;
+            let announcement = announcement(&owner, &adapter.config.service_address(), &[]);
+            adapter.database.save_event(&announcement).await.unwrap();
+            let hash = Sha256::digest(b"popular attachment");
+            let file = EventBuilder::new(Kind::from(1063), "attachment")
+                .tags([Tag::custom("url", [format!("https://cdn.example/{hash}")])])
+                .finalize(&owner)
+                .unwrap();
+            adapter.database.save_event(&file).await.unwrap();
+            for n in 0..257 {
+                let issue = EventBuilder::new(Kind::GitIssue, n.to_string())
+                    .tags([
+                        Tag::custom("a", [format!("30617:{}:repo", owner.public_key())]),
+                        Tag::event(file.id),
+                    ])
+                    .finalize(&owner)
+                    .unwrap();
+                adapter.database.save_event(&issue).await.unwrap();
+                if n == 0 {
+                    adapter.refresh(file.id).await.unwrap();
+                    assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+                }
+            }
+            assert!(adapter
+                .context(&file)
+                .await
+                .unwrap_err()
+                .is::<ReferenceGraphLimit>());
+            adapter.refresh(file.id).await.unwrap();
+            assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+            adapter
+                .holding
+                .archive_event(
+                    &file,
+                    &HoldingMetadata {
+                        deleted_at: Timestamp::now(),
+                        source: DeletionSource::Nip09,
+                        coordinate: None,
+                        identifier: None,
+                        owner_pubkey: None,
+                        git_archive: None,
+                    },
+                )
+                .await
+                .unwrap();
+            adapter
+                .database
+                .delete(Filter::new().id(file.id))
+                .await
+                .unwrap();
+            adapter.refresh(file.id).await.unwrap();
+            assert!(matches!(
+                adapter.retention.index().refs(hash).await.unwrap()[0].state,
+                ReferenceState::Held { .. }
+            ));
+            if opt_out {
+                // Other opt-ins remain: the empty-global-list shortcut cannot
+                // implement removal of just this repository.
+                adapter.scopes[0].owner = other.public_key();
+            } else {
+                adapter
+                    .database
+                    .delete(Filter::new().id(announcement.id))
+                    .await
+                    .unwrap();
+            }
+            adapter.refresh(file.id).await.unwrap();
+            assert!(adapter
+                .retention
+                .index()
+                .refs(hash)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn invitations_do_not_grant_maintainer_retention() {
+        let owner = Keys::generate();
+        let invitee = Keys::generate();
+        let adapter = fixture(owner.public_key(), true).await;
+        adapter
+            .database
+            .save_event(&announcement(
+                &owner,
+                &adapter.config.service_address(),
+                &[invitee.public_key()],
+            ))
+            .await
+            .unwrap();
+        let (event, _) = attachment(&invitee, owner.public_key(), "invited", 100);
+        assert_eq!(
+            adapter.context(&event).await.unwrap().author_role,
+            AuthorRole::Other
+        );
+        adapter
+            .database
+            .save_event(&announcement(
+                &invitee,
+                "other.example",
+                &[owner.public_key()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter.context(&event).await.unwrap().author_role,
+            AuthorRole::Maintainer
+        );
+        let (alias, _) = attachment(
+            &invitee,
+            invitee.public_key(),
+            "co-maintainer coordinate",
+            100,
+        );
+        assert_eq!(adapter.context(&alias).await.unwrap().repositories.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn backfill_pages_equal_timestamps_and_tracks_hold_restore_and_removal() {
+        let owner = Keys::generate();
+        let adapter = fixture(owner.public_key(), true).await;
+        adapter
+            .database
+            .save_event(&announcement(
+                &owner,
+                &adapter.config.service_address(),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        for name in ["one", "two", "three", "four", "five"] {
+            let (event, hash) = attachment(&owner, owner.public_key(), name, 100);
+            adapter.database.save_event(&event).await.unwrap();
+            events.push((event, hash));
+        }
+        let start = Timestamp::now();
+        adapter.retention.backfill_begin(start).await.unwrap();
+        for _ in 0..10 {
+            adapter.backfill().await.unwrap();
+            if adapter.retention.backfill_cursor().await.unwrap().is_none() {
+                break;
+            }
+        }
+        assert!(adapter.retention.backfill_cursor().await.unwrap().is_none());
+        for (_, hash) in &events {
+            let refs = adapter.retention.index().refs(*hash).await.unwrap();
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0].accepted_at, start);
+        }
+        let (event, hash) = &events[0];
+        adapter
+            .holding
+            .archive_event(
+                event,
+                &HoldingMetadata {
+                    deleted_at: start,
+                    source: DeletionSource::Nip09,
+                    coordinate: None,
+                    identifier: None,
+                    owner_pubkey: None,
+                    git_archive: None,
+                },
+            )
+            .await
+            .unwrap();
+        adapter
+            .database
+            .delete(Filter::new().id(event.id))
+            .await
+            .unwrap();
+        adapter.refresh(event.id).await.unwrap();
+        assert!(matches!(
+            adapter.retention.index().refs(*hash).await.unwrap()[0].state,
+            ReferenceState::Held { .. }
+        ));
+        adapter.database.save_event(event).await.unwrap();
+        adapter.refresh(event.id).await.unwrap();
+        let refs = adapter.retention.index().refs(*hash).await.unwrap();
+        assert_eq!(refs[0].state, ReferenceState::Served);
+        assert_eq!(refs[0].accepted_at, start);
+        adapter
+            .database
+            .delete(Filter::new().id(event.id))
+            .await
+            .unwrap();
+        adapter
+            .holding
+            .delete_archived_payload(&event.id)
+            .await
+            .unwrap();
+        adapter.refresh(event.id).await.unwrap();
+        assert!(adapter
+            .retention
+            .index()
+            .refs(*hash)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}

@@ -1,0 +1,221 @@
+//! Operator configuration for the optional repository blob keeper.
+
+use super::*;
+use crate::blossom::{server::descriptor::validate_server_url, RepoCoordinate};
+use std::collections::HashSet;
+
+impl Config {
+    /// Exact opt-ins only: an identifier alone must never opt in another
+    /// author's repository with the same name.
+    pub fn blossom_repository_coordinates(&self) -> Result<Vec<RepoCoordinate>> {
+        let mut seen = HashSet::new();
+        self.blossom_repositories
+            .iter()
+            .filter(|entry| !entry.trim().is_empty())
+            .map(|entry| {
+                let mut parts = entry.trim().splitn(3, ':');
+                let kind = parts.next();
+                let owner = parts
+                    .next()
+                    .context("Blossom repository needs 30617:<hex-pubkey>:<identifier>")?;
+                let identifier = parts
+                    .next()
+                    .filter(|id| !id.is_empty())
+                    .context("Blossom repository needs a nonempty identifier")?;
+                anyhow::ensure!(
+                    kind == Some("30617"),
+                    "Blossom repository coordinate must have kind 30617"
+                );
+                let owner = PublicKey::from_hex(owner)
+                    .context("Blossom repository requires a hex public key")?;
+                anyhow::ensure!(
+                    seen.insert((owner, identifier.to_owned())),
+                    "Duplicate Blossom repository coordinate"
+                );
+                Ok(RepoCoordinate {
+                    kind: 30617,
+                    owner,
+                    identifier: identifier.to_owned(),
+                    hosted: false,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn validate_blossom(&self) -> Result<()> {
+        self.blossom_repository_coordinates()?;
+        if let Some(url) = &self.blossom_server_url {
+            validate_server_url(url.as_str())?;
+        }
+        if self.blossom_enabled {
+            anyhow::ensure!(
+                self.blossom_server_url.is_some(),
+                "NGIT_BLOSSOM_SERVER_URL is required when retention is enabled"
+            );
+        }
+        for (name, value) in [
+            ("SERVER_CONCURRENCY", self.blossom_server_concurrency as u64),
+            (
+                "SERVER_CONCURRENCY_MAX",
+                self.blossom_server_concurrency_max as u64,
+            ),
+            (
+                "SOURCE_HOST_CONCURRENCY",
+                self.blossom_source_host_concurrency as u64,
+            ),
+            (
+                "SOURCE_CONCURRENCY_TOTAL",
+                self.blossom_source_concurrency_total as u64,
+            ),
+            ("TICK_INTERVAL_SECS", self.blossom_tick_interval_secs),
+            ("SWEEP_BATCH", self.blossom_sweep_batch as u64),
+            (
+                "RECONCILE_INTERVAL_SECS",
+                self.blossom_reconcile_interval_secs,
+            ),
+            ("VERIFY_INTERVAL_SECS", self.blossom_verify_interval_secs),
+            ("VERIFY_SAMPLE", self.blossom_verify_sample as u64),
+            ("AUTH_LIFETIME_SECS", self.blossom_auth_lifetime_secs),
+            (
+                "RETAIN_MAX_ATTEMPTS",
+                self.blossom_retain_max_attempts as u64,
+            ),
+        ] {
+            anyhow::ensure!(value > 0, "NGIT_BLOSSOM_{name} must be greater than zero");
+        }
+        anyhow::ensure!(
+            self.blossom_server_concurrency <= self.blossom_server_concurrency_max,
+            "Blossom initial concurrency exceeds its maximum"
+        );
+        anyhow::ensure!(
+            self.blossom_auth_lifetime_secs <= 3600,
+            "Blossom authorization lifetime must not exceed one hour"
+        );
+        Ok(())
+    }
+
+    /// Load a dedicated key without exposing its contents in logs, argv or
+    /// serialized configuration. The server needs its public key only.
+    pub fn blossom_keeper_keys(&self) -> Result<Keys> {
+        let credential = std::env::var_os("CREDENTIALS_DIRECTORY")
+            .map(PathBuf::from)
+            .map(|p| p.join("blossom_keeper_nsec"));
+        let keys = if let Some(path) = credential.filter(|p| p.exists()) {
+            read_keeper(&path)?
+        } else if let Some(nsec) = std::env::var_os("NGIT_BLOSSOM_KEEPER_NSEC") {
+            parse_keeper(nsec.to_str().context("Keeper nsec is not UTF-8")?)?
+        } else if let Some(path) = &self.blossom_keeper_nsec_file {
+            read_keeper(path)?
+        } else {
+            let directory = Path::new(&self.relay_data_path);
+            fs::create_dir_all(directory).context("Create keeper key directory")?;
+            load_or_create_keeper(&directory.join("blossom-keeper.nsec"))?
+        };
+        anyhow::ensure!(
+            keys.public_key() != self.relay_owner_keys()?.public_key(),
+            "Blossom keeper must use a dedicated key, not the relay owner key"
+        );
+        Ok(keys)
+    }
+}
+
+fn parse_keeper(nsec: &str) -> Result<Keys> {
+    // Avoid including either the supplied secret or parser input in errors.
+    let secret =
+        SecretKey::from_bech32(nsec.trim()).map_err(|_| anyhow!("Invalid Blossom keeper nsec"))?;
+    Ok(Keys::new(secret))
+}
+
+fn read_keeper(path: &Path) -> Result<Keys> {
+    let value = fs::read_to_string(path)
+        .with_context(|| format!("Read Blossom keeper key from {}", path.display()))?;
+    parse_keeper(&value)
+}
+
+fn load_or_create_keeper(path: &Path) -> Result<Keys> {
+    if path.exists() {
+        secure_secret_file_permissions(path)?;
+        return read_keeper(path);
+    }
+    let keys = Keys::generate();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            file.write_all(keys.secret_key().to_bech32()?.as_bytes())?;
+            file.sync_all()?;
+            // Persist the directory entry before the key can own any blobs.
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(keys)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_keeper(path),
+        Err(e) => Err(e).context("Create private Blossom keeper key"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_in_is_exact_and_empty_is_valid() {
+        let mut cfg = Config::for_testing();
+        assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
+        // NixOS emits an empty environment value for the default empty list.
+        cfg.blossom_repositories = vec![String::new(), " ".into()];
+        assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
+        let pk = Keys::generate().public_key();
+        cfg.blossom_repositories = vec![format!("30617:{pk}:project:subproject")];
+        let scopes = cfg.blossom_repository_coordinates().unwrap();
+        assert_eq!(scopes[0].owner, pk);
+        assert_eq!(scopes[0].identifier, "project:subproject");
+        for invalid in [
+            "project".to_owned(),
+            format!("30618:{pk}:project"),
+            format!("30617:{pk}:"),
+        ] {
+            cfg.blossom_repositories = vec![invalid];
+            assert!(cfg.validate_blossom().is_err());
+        }
+    }
+
+    #[test]
+    fn keeper_is_persistent_private_and_invalid_keys_are_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keeper.nsec");
+        let first = load_or_create_keeper(&path).unwrap();
+        assert_eq!(
+            first.public_key(),
+            load_or_create_keeper(&path).unwrap().public_key()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::write(&path, "invalid").unwrap();
+        assert!(load_or_create_keeper(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
+    }
+
+    #[test]
+    fn config_rejects_zero_workers_and_missing_server() {
+        let mut cfg = Config::for_testing();
+        cfg.blossom_enabled = true;
+        assert!(cfg.validate_blossom().is_err());
+        cfg.blossom_server_url = Some("https://blossom.example.com".parse().unwrap());
+        cfg.validate_blossom().unwrap();
+        cfg.blossom_source_concurrency_total = 0;
+        assert!(cfg.validate_blossom().is_err());
+    }
+}

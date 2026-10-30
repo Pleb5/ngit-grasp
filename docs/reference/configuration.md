@@ -1882,3 +1882,54 @@ NGIT_BIND_ADDRESS=0.0.0.0:3000 cargo run
 ---
 
 _Part of the [ngit-grasp reference documentation](./)_
+
+## Blossom retention
+
+Retention is disabled by default. Enabling it also requires a keeper server URL
+and an explicit list of repository coordinates. An empty list retains nothing;
+there are no wildcard entries. Blob allowances are service-wide, split between
+maintainers/members and other authors.
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `NGIT_BLOSSOM_ENABLED` | `false` | Enable repository-scoped Blossom retention (requires explicit repositories). |
+| `NGIT_BLOSSOM_SERVER_URL` | `` | Keeper Blossom server base URL. |
+| `NGIT_BLOSSOM_RELEASE_STRAYS` | `true` | Release keeper-owned blobs missing from the retention index after the stray grace period. |
+| `NGIT_BLOSSOM_AUTH_SERVER` | `` | Override the hostname in Blossom authorization server tags. |
+| `NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT` | `false` | Use bodyless hash-only upload to claim existing blobs. |
+| `NGIT_BLOSSOM_SERVER_MIRROR` | `true` | Use BUD-04 mirroring, with verified upload fallback. |
+| `NGIT_BLOSSOM_SERVER_LIST` | `false` | Use authenticated ownership listing for reconciliation. |
+| `NGIT_BLOSSOM_POLICY_FILE` | `` | Optional TOML retention class and plan overrides. |
+| `NGIT_BLOSSOM_TOTAL_MEMBER_BYTES` | `53687091200` | Total bytes retained for maintainers and members; zero is unlimited. |
+| `NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES` | `10737418240` | Total bytes retained for other authors; zero is unlimited. |
+| `NGIT_BLOSSOM_HISTORY_RETENTION_SECS` | `86400` | Rollback-history blob retention in seconds. |
+| `NGIT_BLOSSOM_SERVER_CONCURRENCY` | `4` | Initial keeper request concurrency. |
+| `NGIT_BLOSSOM_SERVER_PER_MINUTE` | `120` | Keeper requests per minute; zero is unlimited. |
+| `NGIT_BLOSSOM_SOURCE_HOST_CONCURRENCY` | `2` | Concurrent source requests per host. |
+| `NGIT_BLOSSOM_SOURCE_HOST_PER_MINUTE` | `30` | Source requests per host per minute; zero is unlimited. |
+| `NGIT_BLOSSOM_SOURCE_CONCURRENCY_TOTAL` | `8` | Total concurrent source requests. |
+| `NGIT_BLOSSOM_SOURCE_MIN_KIB_PER_MINUTE` | `64` | Minimum source throughput in KiB/minute; zero disables. |
+| `NGIT_BLOSSOM_TICK_INTERVAL_SECS` | `30` | Background retention tick interval in seconds. |
+| `NGIT_BLOSSOM_SWEEP_BATCH` | `256` | Maximum rows processed per sweep page. |
+| `NGIT_BLOSSOM_RECONCILE_INTERVAL_SECS` | `86400` | Keeper ownership reconciliation interval in seconds. |
+| `NGIT_BLOSSOM_VERIFY_INTERVAL_SECS` | `86400` | Retained blob verification interval in seconds. |
+| `NGIT_BLOSSOM_VERIFY_SAMPLE` | `200` | Maximum retained blobs verified per pass. |
+| `NGIT_BLOSSOM_STRAY_GRACE_SECS` | `604800` | Grace before releasing unindexed keeper ownership, in seconds. |
+| `NGIT_BLOSSOM_AUTH_LIFETIME_SECS` | `300` | Lifetime of signed Blossom authorization tokens in seconds. |
+| `NGIT_BLOSSOM_RETAIN_MAX_ATTEMPTS` | `8` | Attempts before parking a permanent retain failure. |
+| `NGIT_BLOSSOM_SERVER_PROBE` | `auto` | Startup capability probe mode: auto, always or never. |
+| `NGIT_BLOSSOM_SERVER_EXTERNAL` | `false` | External provider account (auto probe skips uploading test blobs). |
+| `NGIT_BLOSSOM_SERVER_CONCURRENCY_MAX` | `16` | Maximum adaptive keeper concurrency. |
+| `NGIT_BLOSSOM_REFUSED_RETRY_MIN_SECS` | `3600` | Minimum interval before retrying refused admission, in seconds. |
+| `NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK` | `500` | Historical events scanned per tick; zero is unlimited. |
+| `NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE` | `20` | Backfill retain operations per minute; zero is unlimited. |
+| `NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR` | `2147483648` | Backfill bytes admitted per hour; zero is unlimited. |
+| `NGIT_BLOSSOM_REPOSITORIES` | `` | Exact repository coordinates to retain: 30617:<hex-pubkey>:<identifier>, comma-separated; empty retains nothing. |
+| `NGIT_BLOSSOM_KEEPER_NSEC_FILE` | `` | Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key. |
+
+`NGIT_BLOSSOM_KEEPER_NSEC` accepts a dedicated keeper nsec, never the relay owner
+key. Secret keys are not accepted on the command line. The systemd credential
+`blossom_keeper_nsec` takes precedence over the environment, followed by
+`NGIT_BLOSSOM_KEEPER_NSEC_FILE`, then a generated private key in the relay data
+directory. Preserve this key and the retention index across restarts. In NixOS,
+set `blossomKeeperNsecFile` to load it through systemd credentials.

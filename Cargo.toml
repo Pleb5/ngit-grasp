@@ -21,6 +21,9 @@ nostr = "0.45.5"
 nostr-sdk = { version = "0.45.4", features = ["local-relay"] }
 nostr-lmdb = "0.45.3"
 nostr-memory = "0.45.2"
+# Blossom retention index. Same version and features nostr-lmdb pins, so the
+# lock already resolves it and no native build is added.
+heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 
 # Utilities
 # SHA-1 for the `Sec-WebSocket-Accept` handshake. `nostr` uses this same crate
@@ -28,6 +31,8 @@ nostr-memory = "0.45.2"
 # so depend on it directly rather than pulling in a second hash implementation.
 bitcoin_hashes = { version = "1.2", features = ["hex"] }
 futures-util = "0.3"
+# Byte buffers for Blossom blob bodies (already in the tree via reqwest/hyper)
+bytes = "1"
 tokio-tungstenite = { version = "0.30", default-features = false }
 # Message type in `nostr-sdk`'s `WebSocketTransport` signatures, which the
 # in-process self-subscription transport implements. `nostr-sdk` does not
@@ -55,6 +60,8 @@ rand = "0.10"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Blossom retention policy file
+toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
 # Logging
 tracing = "0.1"
@@ -72,7 +79,7 @@ async-trait = "0.1"
 
 # Temporary directories (used for GRASP-06 empty-repo synthesis)
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 
 # Git (for future use)
 # git-http-backend = "0.3"

@@ -71,6 +71,7 @@ pub struct GitArchiveMetadata {
 
 #[derive(Clone)]
 pub struct HoldingStore {
+    pub(crate) blob_changes: crate::nostr::blob_retention::BlobChanges,
     pub(super) db: Arc<dyn NostrDatabase>,
     metadata_signer: Keys,
     archive_root: Option<PathBuf>,
@@ -135,6 +136,7 @@ impl HoldingStore {
             })?;
 
         Ok(Self {
+            blob_changes: Default::default(),
             db: Arc::new(db),
             metadata_signer: Keys::generate(),
             archive_root: Some(git_data_path.join(".archive")),
@@ -143,6 +145,7 @@ impl HoldingStore {
 
     pub fn in_memory() -> Self {
         Self {
+            blob_changes: Default::default(),
             db: Arc::new(MemoryDatabase::unbounded()),
             metadata_signer: Keys::generate(),
             archive_root: None,
@@ -203,6 +206,7 @@ impl HoldingStore {
             anyhow::anyhow!("Failed to store holding metadata for {}: {e}", event.id)
         })?;
 
+        self.blob_changes.changed(event.id);
         Ok(())
     }
 
@@ -231,7 +235,7 @@ impl HoldingStore {
         }
     }
 
-    fn parse_holding_deleted_at(metadata_event: &Event) -> Option<Timestamp> {
+    pub(super) fn parse_holding_deleted_at(metadata_event: &Event) -> Option<Timestamp> {
         metadata_event.tags.iter().find_map(|tag| {
             let v = tag.as_slice();
             if v.len() >= 2 && v[0] == "holding-deleted-at" {
@@ -504,6 +508,7 @@ impl HoldingStore {
                 )
             })?;
 
+        self.blob_changes.changed(*id);
         Ok(true)
     }
 

@@ -48,6 +48,9 @@ pub enum OutboundTargetKind {
     EventRelay,
     /// Git smart-HTTP fetch (`http://` / `https://`).
     EventGit,
+    /// Blossom blob source named by an event (`http://` / `https://`),
+    /// mirrored or fetched for blob retention.
+    EventBlob,
 }
 
 /// Who supplied a relay URL, and therefore how much it is trusted.
@@ -108,7 +111,9 @@ impl OutboundTargetPolicy {
         let scheme = url.scheme();
         let scheme_allowed = match kind {
             OutboundTargetKind::EventRelay => scheme == "ws" || scheme == "wss",
-            OutboundTargetKind::EventGit => scheme == "http" || scheme == "https",
+            OutboundTargetKind::EventGit | OutboundTargetKind::EventBlob => {
+                scheme == "http" || scheme == "https"
+            }
         };
         if !scheme_allowed {
             return Err(format!("scheme '{scheme}' is not allowed for this target"));
@@ -473,6 +478,30 @@ mod tests {
             assert!(
                 strict()
                     .authorize(OutboundTargetKind::EventRelay, url)
+                    .is_err(),
+                "{url} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn blob_sources_share_the_http_allowlist() {
+        strict()
+            .authorize(
+                OutboundTargetKind::EventBlob,
+                "https://cdn.example.com/0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("public https blob source is allowed");
+        for url in [
+            "wss://cdn.example.com/x",
+            "file:///etc/passwd",
+            "http://127.0.0.1/x",
+            "https://blobs.internal/x",
+            "https://user:pw@cdn.example.com/x",
+        ] {
+            assert!(
+                strict()
+                    .authorize(OutboundTargetKind::EventBlob, url)
                     .is_err(),
                 "{url} must be rejected"
             );

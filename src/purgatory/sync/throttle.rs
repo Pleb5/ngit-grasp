@@ -100,6 +100,19 @@ struct ResourceSnapshot {
     memory_high: Option<u64>,
 }
 
+/// Independent sampler using the same cgroup resource rules as Git throttling.
+#[derive(Default)]
+pub(crate) struct ResourcePressureMonitor(Option<ResourceSnapshot>);
+
+impl ResourcePressureMonitor {
+    pub(crate) fn pressured(&mut self) -> bool {
+        let current = cgroup_resource_snapshot();
+        let pressured = current.is_some_and(|now| now.pressured_since(self.0.unwrap_or(now)));
+        self.0 = current;
+        pressured
+    }
+}
+
 impl ResourceSnapshot {
     fn pressured_since(self, previous: Self) -> bool {
         self.throttled_usec > previous.throttled_usec

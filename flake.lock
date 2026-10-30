@@ -3,7 +3,7 @@
     "buzz": {
       "inputs": {
         "fenix": "fenix",
-        "flake-utils": "flake-utils_2",
+        "flake-utils": "flake-utils",
         "nixpkgs": [
           "release-ngit",
           "nixpkgs"
@@ -37,6 +37,50 @@
         "owner": "ipetkov",
         "repo": "crane",
         "type": "github"
+      }
+    },
+    "deno2nix": {
+      "inputs": {
+        "nixpkgs": [
+          "reference-blossom",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1789243157,
+        "narHash": "sha256-cgGBy3rxBGRP3OU7iYS2fRE4/ngdtOCHmD0WAK2BFRk=",
+        "owner": "hzrd149",
+        "repo": "deno2nix",
+        "rev": "0f4bdf687c3e73beed19c54b3539228e546f2ef1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hzrd149",
+        "repo": "deno2nix",
+        "type": "github"
+      }
+    },
+    "ditto-blossom": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "allRefs": true,
+        "lastModified": 1793235742,
+        "narHash": "sha256-BVIVtiVFNh3JJmS49PeRaP4ipB0OgezbH+5r5oTvosk=",
+        "ref": "refs/heads/main",
+        "rev": "f3c9cf1bb7735ace5399712c0010ed9c8cabaf7d",
+        "revCount": 19,
+        "type": "git",
+        "url": "https://relay.ngit.dev/npub10qdp2fc9ta6vraczxrcs8prqnv69fru2k6s2dj48gqjcylulmtjsg9arpj/ditto-blossom.git"
+      },
+      "original": {
+        "allRefs": true,
+        "rev": "f3c9cf1bb7735ace5399712c0010ed9c8cabaf7d",
+        "type": "git",
+        "url": "https://relay.ngit.dev/npub10qdp2fc9ta6vraczxrcs8prqnv69fru2k6s2dj48gqjcylulmtjsg9arpj/ditto-blossom.git"
       }
     },
     "fenix": {
@@ -114,10 +158,32 @@
         "type": "github"
       }
     },
+    "reference-blossom": {
+      "inputs": {
+        "deno2nix": "deno2nix",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1791336342,
+        "narHash": "sha256-IAZ359fpDVVVYL3fj/ZZ3/2fl0JBe5l0plKa3YWxGqc=",
+        "owner": "hzrd149",
+        "repo": "blossom-server",
+        "rev": "a492dc61c4a581bbd0992546b2aec6f9aa543f75",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hzrd149",
+        "repo": "blossom-server",
+        "rev": "a492dc61c4a581bbd0992546b2aec6f9aa543f75",
+        "type": "github"
+      }
+    },
     "release-ngit": {
       "inputs": {
         "buzz": "buzz",
-        "flake-utils": "flake-utils",
+        "flake-utils": "flake-utils_2",
         "nixpkgs": [
           "nixpkgs"
         ],
@@ -145,7 +211,9 @@
     "root": {
       "inputs": {
         "crane": "crane",
+        "ditto-blossom": "ditto-blossom",
         "nixpkgs": "nixpkgs",
+        "reference-blossom": "reference-blossom",
         "release-ngit": "release-ngit",
         "rust-overlay": "rust-overlay"
       }

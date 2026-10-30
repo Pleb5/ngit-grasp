@@ -258,6 +258,37 @@ runtime settings, or quota features
 
 ---
 
+### [Blossom Blob Retention: Design](blossom-retention-design.md)
+**Keep blobs referenced by opted-in repositories, with lifecycle handling and byte budgets**
+
+**Topics:**
+- Keeper-pubkey ownership as the only retention primitive
+- Lifecycle hooks from accepted events, purgatory, deletion, and cleanup
+- Retention classes, size caps, and byte budgets
+- Server compatibility (hzrd149, ditto-blossom, route96, paid providers)
+- Reuse by ngit-ci coordinators and providers
+- Work packages for implementation
+
+**Read when:** You are building or reviewing blob retention, or choosing a Blossom server for a relay
+
+---
+
+### [Blossom Blob Retention: Module Design](blossom-retention-module.md)
+**Detailed design for the `src/blossom/` retention module (work package 1)**
+
+**Topics:**
+- `BlossomServer` trait, error taxonomy, BUD-11 tokens, and per-server fallbacks
+- Fake Blossom server ownership rules for lifecycle tests
+- Reference extraction rule table and the `Reference` record
+- Class table, plans, resolver, and the member and non-member pools
+- LMDB index tables, key encodings, state machine, and invariants
+- Retain, release, verify, reconciliation, backfill, metrics, and test plan
+- Where the implementation departed from the brief
+
+**Read when:** You are implementing or reviewing the retention module, or wiring it into the relay
+
+---
+
 ## Planned Explanation Documentation
 
 ### GRASP Protocol Design

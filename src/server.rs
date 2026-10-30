@@ -50,6 +50,7 @@ const SYNC_STATE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 /// [`RelayServer::run_until`].
 pub struct RelayServer {
     config: Config,
+    blossom: Option<Arc<nostr::blob_retention::RelayBlobRetention>>,
     listener: TcpListener,
     local_addr: SocketAddr,
     relay: LocalRelay,
@@ -243,6 +244,16 @@ impl RelayServer {
             .write_policy
             .set_local_relay(relay_runtime.relay.clone());
 
+        let blossom = nostr::blob_retention::RelayBlobRetention::open(
+            &config,
+            &relay_runtime.stores,
+            purgatory.clone(),
+        )
+        .await?;
+        if let Some(blossom) = &blossom {
+            relay_runtime.write_policy.set_blossom(blossom.clone());
+        }
+
         let deletion_runtime = relay_runtime.deletion_runtime.clone();
         deletion_runtime
             .run_startup_tasks()
@@ -363,6 +374,9 @@ impl RelayServer {
             .set_rejected_events_index(rejected_events_index.clone());
 
         let mut background_tasks = Vec::new();
+        if let Some(blossom) = &blossom {
+            background_tasks.push(blossom.spawn());
+        }
         background_tasks.push(relay_runtime.write_policy.spawn_pending_save_worker());
 
         if let Some(task) = relay_identity::spawn_user_index_publication(
@@ -383,6 +397,8 @@ impl RelayServer {
         // bound any later crash loss to one interval.
         let checkpoint_purgatory = purgatory.clone();
         let checkpoint_rejected = rejected_events_index.clone();
+        let checkpoint_blossom = blossom.clone();
+        let checkpoint_runtime = tokio::runtime::Handle::current();
         let checkpoint_root = PathBuf::from(config.effective_git_data_path());
         let checkpoint =
             crate::checkpoint::CheckpointTask::start(SYNC_STATE_CHECKPOINT_INTERVAL, move || {
@@ -393,6 +409,12 @@ impl RelayServer {
                 let rejected_path = checkpoint_root.join("rejected-events-cache.json");
                 if let Err(error) = checkpoint_rejected.save_to_disk(&rejected_path) {
                     warn!(%error, "Failed to checkpoint rejected-events cache");
+                }
+                if let Some(blossom) = &checkpoint_blossom {
+                    if let Err(error) = checkpoint_runtime.block_on(blossom.retention.checkpoint())
+                    {
+                        warn!(%error, "Failed to checkpoint Blossom index");
+                    }
                 }
             });
         info!(
@@ -506,6 +528,7 @@ impl RelayServer {
         let git_data_path = config.effective_git_data_path();
 
         Ok(Self {
+            blossom,
             relay: relay_runtime.relay,
             database: relay_runtime.stores.database,
             write_policy: Arc::new(relay_runtime.write_policy),
@@ -579,6 +602,9 @@ impl RelayServer {
         self.checkpoint.shutdown().await;
 
         self.deletion_cleanup.shutdown().await;
+        if let Some(blossom) = &self.blossom {
+            blossom.retention.checkpoint().await?;
+        }
 
         // Save purgatory state to disk
         let purgatory_save_path = PathBuf::from(&self.git_data_path).join("purgatory-state.json");

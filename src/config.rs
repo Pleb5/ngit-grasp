@@ -1,3 +1,5 @@
+mod blossom;
+
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, ValueEnum};
 use ipnet::IpNet;
@@ -321,6 +323,203 @@ impl std::fmt::Display for DatabaseBackend {
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Config {
+    /// Enable repository-scoped Blossom retention (requires explicit repositories).
+    #[arg(long, env = "NGIT_BLOSSOM_ENABLED", action = clap::ArgAction::Set, default_value_t = false)]
+    pub blossom_enabled: bool,
+
+    /// Keeper Blossom server base URL.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_URL")]
+    pub blossom_server_url: Option<Url>,
+
+    /// Release keeper-owned blobs missing from the retention index after the stray grace period.
+    #[arg(long, env = "NGIT_BLOSSOM_RELEASE_STRAYS", action = clap::ArgAction::Set, default_value_t = true)]
+    pub blossom_release_strays: bool,
+
+    /// Override the hostname in Blossom authorization server tags.
+    #[arg(long, env = "NGIT_BLOSSOM_AUTH_SERVER")]
+    pub blossom_auth_server: Option<String>,
+
+    /// Use bodyless hash-only upload to claim existing blobs.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT", action = clap::ArgAction::Set, default_value_t = false)]
+    pub blossom_server_hash_short_circuit: bool,
+
+    /// Use BUD-04 mirroring, with verified upload fallback.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_MIRROR", action = clap::ArgAction::Set, default_value_t = true)]
+    pub blossom_server_mirror: bool,
+
+    /// Use authenticated ownership listing for reconciliation.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_LIST", action = clap::ArgAction::Set, default_value_t = false)]
+    pub blossom_server_list: bool,
+
+    /// Optional TOML retention class and plan overrides.
+    #[arg(long, env = "NGIT_BLOSSOM_POLICY_FILE")]
+    pub blossom_policy_file: Option<PathBuf>,
+
+    /// Total bytes retained for maintainers and members; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_TOTAL_MEMBER_BYTES",
+        default_value_t = 53687091200
+    )]
+    pub blossom_total_member_bytes: u64,
+
+    /// Total bytes retained for other authors; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES",
+        default_value_t = 10737418240
+    )]
+    pub blossom_total_non_member_bytes: u64,
+
+    /// Rollback-history blob retention in seconds.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_HISTORY_RETENTION_SECS",
+        default_value_t = 86400
+    )]
+    pub blossom_history_retention_secs: u64,
+
+    /// Initial keeper request concurrency.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_CONCURRENCY", default_value_t = 4)]
+    pub blossom_server_concurrency: usize,
+
+    /// Keeper requests per minute; zero is unlimited.
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_PER_MINUTE", default_value_t = 120)]
+    pub blossom_server_per_minute: u32,
+
+    /// Concurrent source requests per host.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SOURCE_HOST_CONCURRENCY",
+        default_value_t = 2
+    )]
+    pub blossom_source_host_concurrency: usize,
+
+    /// Source requests per host per minute; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SOURCE_HOST_PER_MINUTE",
+        default_value_t = 30
+    )]
+    pub blossom_source_host_per_minute: u32,
+
+    /// Total concurrent source requests.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SOURCE_CONCURRENCY_TOTAL",
+        default_value_t = 8
+    )]
+    pub blossom_source_concurrency_total: usize,
+
+    /// Minimum source throughput in KiB/minute; zero disables.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SOURCE_MIN_KIB_PER_MINUTE",
+        default_value_t = 64
+    )]
+    pub blossom_source_min_kib_per_minute: u64,
+
+    /// Background retention tick interval in seconds.
+    #[arg(long, env = "NGIT_BLOSSOM_TICK_INTERVAL_SECS", default_value_t = 30)]
+    pub blossom_tick_interval_secs: u64,
+
+    /// Maximum rows processed per sweep page.
+    #[arg(long, env = "NGIT_BLOSSOM_SWEEP_BATCH", default_value_t = 256)]
+    pub blossom_sweep_batch: usize,
+
+    /// Keeper ownership reconciliation interval in seconds.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_RECONCILE_INTERVAL_SECS",
+        default_value_t = 86400
+    )]
+    pub blossom_reconcile_interval_secs: u64,
+
+    /// Retained blob verification interval in seconds.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_VERIFY_INTERVAL_SECS",
+        default_value_t = 86400
+    )]
+    pub blossom_verify_interval_secs: u64,
+
+    /// Maximum retained blobs verified per pass.
+    #[arg(long, env = "NGIT_BLOSSOM_VERIFY_SAMPLE", default_value_t = 200)]
+    pub blossom_verify_sample: usize,
+
+    /// Grace before releasing unindexed keeper ownership, in seconds.
+    #[arg(long, env = "NGIT_BLOSSOM_STRAY_GRACE_SECS", default_value_t = 604800)]
+    pub blossom_stray_grace_secs: u64,
+
+    /// Lifetime of signed Blossom authorization tokens in seconds.
+    #[arg(long, env = "NGIT_BLOSSOM_AUTH_LIFETIME_SECS", default_value_t = 300)]
+    pub blossom_auth_lifetime_secs: u64,
+
+    /// Attempts before parking a permanent retain failure.
+    #[arg(long, env = "NGIT_BLOSSOM_RETAIN_MAX_ATTEMPTS", default_value_t = 8)]
+    pub blossom_retain_max_attempts: u32,
+
+    /// Startup capability probe mode: auto, always or never.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SERVER_PROBE",
+        value_enum,
+        default_value = "auto"
+    )]
+    pub blossom_server_probe: crate::blossom::ServerProbe,
+
+    /// External provider account (auto probe skips uploading test blobs).
+    #[arg(long, env = "NGIT_BLOSSOM_SERVER_EXTERNAL", action = clap::ArgAction::Set, default_value_t = false)]
+    pub blossom_server_external: bool,
+
+    /// Maximum adaptive keeper concurrency.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_SERVER_CONCURRENCY_MAX",
+        default_value_t = 16
+    )]
+    pub blossom_server_concurrency_max: usize,
+
+    /// Minimum interval before retrying refused admission, in seconds.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_REFUSED_RETRY_MIN_SECS",
+        default_value_t = 3600
+    )]
+    pub blossom_refused_retry_min_secs: u64,
+
+    /// Historical events scanned per tick; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK",
+        default_value_t = 500
+    )]
+    pub blossom_backfill_events_per_tick: usize,
+
+    /// Backfill retain operations per minute; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE",
+        default_value_t = 20
+    )]
+    pub blossom_backfill_retains_per_minute: u32,
+
+    /// Backfill bytes admitted per hour; zero is unlimited.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR",
+        default_value_t = 2147483648
+    )]
+    pub blossom_backfill_bytes_per_hour: u64,
+
+    /// Exact repository coordinates to retain: 30617:<hex-pubkey>:<identifier>, comma-separated; empty retains nothing.
+    #[arg(long, env = "NGIT_BLOSSOM_REPOSITORIES", value_delimiter = ',')]
+    pub blossom_repositories: Vec<String>,
+
+    /// Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key.
+    #[arg(long, env = "NGIT_BLOSSOM_KEEPER_NSEC_FILE")]
+    pub blossom_keeper_nsec_file: Option<PathBuf>,
+
     /// Domain where this instance is hosted (required, used in GRASP validation)
     #[arg(long, env = "NGIT_DOMAIN")]
     pub domain: String,
@@ -704,6 +903,46 @@ pub struct Config {
 }
 
 impl Config {
+    /// Translate operator settings to the standalone retention module.
+    pub fn blossom_config(&self) -> crate::blossom::BlossomConfig {
+        crate::blossom::BlossomConfig {
+            enabled: self.blossom_enabled,
+            server_url: self.blossom_server_url.clone(),
+            release_strays: self.blossom_release_strays,
+            auth_server: self.blossom_auth_server.clone(),
+            server_hash_short_circuit: self.blossom_server_hash_short_circuit,
+            server_mirror: self.blossom_server_mirror,
+            server_list: self.blossom_server_list,
+            policy_file: self.blossom_policy_file.clone(),
+            total_member_bytes: self.blossom_total_member_bytes,
+            total_non_member_bytes: self.blossom_total_non_member_bytes,
+            history_retention_secs: self.blossom_history_retention_secs,
+            server_concurrency: self.blossom_server_concurrency,
+            server_per_minute: self.blossom_server_per_minute,
+            source_host_concurrency: self.blossom_source_host_concurrency,
+            source_host_per_minute: self.blossom_source_host_per_minute,
+            source_concurrency_total: self.blossom_source_concurrency_total,
+            source_min_kib_per_minute: self.blossom_source_min_kib_per_minute,
+            tick_interval_secs: self.blossom_tick_interval_secs,
+            sweep_batch: self.blossom_sweep_batch,
+            reconcile_interval_secs: self.blossom_reconcile_interval_secs,
+            verify_interval_secs: self.blossom_verify_interval_secs,
+            verify_sample: self.blossom_verify_sample,
+            stray_grace_secs: self.blossom_stray_grace_secs,
+            auth_lifetime_secs: self.blossom_auth_lifetime_secs,
+            retain_max_attempts: self.blossom_retain_max_attempts,
+            server_probe: self.blossom_server_probe,
+            server_external: self.blossom_server_external,
+            server_concurrency_max: self.blossom_server_concurrency_max,
+            refused_retry_min_secs: self.blossom_refused_retry_min_secs,
+            backfill_events_per_tick: self.blossom_backfill_events_per_tick,
+            backfill_retains_per_minute: self.blossom_backfill_retains_per_minute,
+            backfill_bytes_per_hour: self.blossom_backfill_bytes_per_hour,
+            allow_non_global_targets: self.sync_allow_non_global_targets,
+            keeper_nsec: None,
+        }
+    }
+
     /// Path to the relay owner key file
     const RELAY_OWNER_KEY_FILE: &'static str = ".relay-owner.nsec";
 
@@ -961,6 +1200,7 @@ impl Config {
     /// This should be called immediately after Config::load() to fail fast on config errors.
     /// Recoverable issues (e.g., malformed whitelist entries) are logged as warnings and skipped.
     pub fn validate(&self) -> Result<()> {
+        self.validate_blossom()?;
         // Validate relay owner nsec (should always be set by Config::load())
         let nsec = self
             .relay_owner_nsec
@@ -1329,6 +1569,40 @@ impl Config {
             .expect("Failed to generate test nsec");
 
         Self {
+            blossom_enabled: false,
+            blossom_server_url: None,
+            blossom_release_strays: true,
+            blossom_auth_server: None,
+            blossom_server_hash_short_circuit: false,
+            blossom_server_mirror: true,
+            blossom_server_list: false,
+            blossom_policy_file: None,
+            blossom_total_member_bytes: 53687091200,
+            blossom_total_non_member_bytes: 10737418240,
+            blossom_history_retention_secs: 86400,
+            blossom_server_concurrency: 4,
+            blossom_server_per_minute: 120,
+            blossom_source_host_concurrency: 2,
+            blossom_source_host_per_minute: 30,
+            blossom_source_concurrency_total: 8,
+            blossom_source_min_kib_per_minute: 64,
+            blossom_tick_interval_secs: 30,
+            blossom_sweep_batch: 256,
+            blossom_reconcile_interval_secs: 86400,
+            blossom_verify_interval_secs: 86400,
+            blossom_verify_sample: 200,
+            blossom_stray_grace_secs: 604800,
+            blossom_auth_lifetime_secs: 300,
+            blossom_retain_max_attempts: 8,
+            blossom_server_probe: crate::blossom::ServerProbe::Auto,
+            blossom_server_external: false,
+            blossom_server_concurrency_max: 16,
+            blossom_refused_retry_min_secs: 3600,
+            blossom_backfill_events_per_tick: 500,
+            blossom_backfill_retains_per_minute: 20,
+            blossom_backfill_bytes_per_hour: 2147483648,
+            blossom_repositories: Vec::new(),
+            blossom_keeper_nsec_file: None,
             domain: "localhost:7334".to_string(),
             base_path: "/".to_string(),
             relay_owner_nsec: Some(nsec),

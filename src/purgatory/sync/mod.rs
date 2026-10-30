@@ -21,6 +21,7 @@ pub use functions::{
 };
 pub(crate) use git_budget::GitBudgetDeferred;
 pub use queue::SyncQueueEntry;
+pub(crate) use throttle::ResourcePressureMonitor;
 pub use throttle::{DomainThrottle, ThrottleManager};
 
 #[cfg(test)]

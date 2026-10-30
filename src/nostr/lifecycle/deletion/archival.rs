@@ -451,11 +451,14 @@ impl DeletionPolicy {
         // Deterministic single-winner attribution remains strict for the more
         // important case of one later admission matching many pending requests.
         let deleted_count = deletable.len();
-        let delete_filter = Filter::new().ids(deletable);
+        let delete_filter = Filter::new().ids(deletable.iter().copied());
         if let Err(e) = self.ctx.database.delete(delete_filter).await {
             tracing::warn!(error = %e, op = %context, "Failed to delete events from main DB");
             outcome.failures = outcome.failures.saturating_add(1);
             return outcome;
+        }
+        for id in deletable {
+            self.ctx.holding.blob_changes.changed(id);
         }
         for scope in deleted_announcement_repo_scopes {
             self.remove_live_repo_if_announcement_scope_unserved(scope, context)
