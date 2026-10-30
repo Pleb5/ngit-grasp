@@ -13,6 +13,7 @@
 pub mod extract;
 pub mod index;
 pub mod limiter;
+pub mod manifest;
 pub mod metrics;
 pub mod policy;
 pub mod reconcile;
@@ -475,6 +476,7 @@ impl BlossomRetention {
                     .into();
                 }
                 Reference {
+                    manifest: manifest::Expansion::from_event(event, extracted.sha256),
                     budget: self
                         .inner
                         .cfg

@@ -1456,8 +1456,16 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
 5. **ngit-ci rule rows.** Job Result (9841) and Job Progress (39846) use
    the CI class rules. `logs` and `artifact` URLs are extracted explicitly;
    generic scanning keeps both manifest and archive URLs in `artifacts`.
-   Unknown MIME uses the finite CI artifact policy. Manifest contents are not
-   recursively fetched: only hash-addressed URLs present in the event are kept.
+   Unknown MIME uses the finite CI artifact policy. With fair CI budgets enabled,
+   an owned individual-file manifest from a verified run is expanded into child
+   references sharing the signed event's lifecycle and repository scope. Each
+   child must pass ordinary budget admission. Expansion is not recursive and
+   does not unpack archives. Local bounds are 1 MiB, 4096 entries, and 64 entries
+   per sweep; manifests exceeding these bounds remain retained without their
+   contents. The durable cursor resumes after restart, and hold/delete races
+   cannot insert children from a stale parent. Restoring a held event replays
+   its pages to restore child references. These are retention bounds, narrower
+   than the CI protocol's manifest transport limits.
 
 ## 15. Concerns about the parent design
 

@@ -346,3 +346,209 @@ async fn fair_ci_budgets_verify_provenance_evict_old_borrowing_and_survive_resta
     relay.stop().await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn ci_individual_manifest_copies_external_files_and_releases_after_restart() {
+    let keeper = Keys::generate();
+    let owner = Keys::generate();
+    let coordinator = Keys::generate();
+    let provider = Keys::generate();
+    let Some(server) = KeeperServer::start(std::slice::from_ref(&keeper), 3600, true).await else {
+        return;
+    };
+    let Some(source) = KeeperServer::start(std::slice::from_ref(&owner), 3600, true).await else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let budget = data.path().join("budget.toml");
+    // Unknown external sizes reserve the class cap until hash-verified transfer.
+    std::fs::write(&budget, "total_bytes=4294967296\nmember_bytes=0\nnon_member_bytes=0\nlog_bytes=0\nartifact_bytes=4294967296\n[default_share]\nlogs=0\nartifacts=4294967296\n").unwrap();
+    let address = format!("30617:{}:site", owner.public_key());
+    let relay = TestRelay::start_with_blossom(BlossomOptions {
+        data_path: data.path().to_path_buf(),
+        server_url: server.url.to_string(),
+        keeper_keys: keeper.clone(),
+        repositories: vec![address.clone()],
+        budget_file: Some(budget),
+    })
+    .await;
+    setup_announcement_on_relay(&relay, &owner, &[&relay.domain()], "site").await;
+    let uploader = source.client(&owner);
+    let mut files = Vec::new();
+    let mut hashes = Vec::new();
+    for (name, bytes) in [
+        ("index.html", b"<h1>Site</h1>".as_slice()),
+        ("style.css", b"h1 { color: blue; }".as_slice()),
+    ] {
+        let hash = Sha256::digest(bytes);
+        let descriptor = uploader
+            .upload(VerifiedBody::from_bytes(bytes, hash, 1024, None).unwrap())
+            .await
+            .unwrap();
+        files.push((descriptor.url.to_string(), name, "site"));
+        hashes.push(hash);
+    }
+    let manifest = serde_json::to_vec(&serde_json::json!({"version":1,"files":files})).unwrap();
+    let hash = Sha256::digest(&manifest);
+    hashes.push(hash);
+    let descriptor = uploader
+        .upload(
+            VerifiedBody::from_bytes(&manifest, hash, 4096, Some("application/json".into()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let client = Client::new();
+    client.add_relay(relay.url()).await.unwrap();
+    client.connect().await;
+    let grant = EventBuilder::new(Kind::from(9843), "")
+        .tags([
+            Tag::custom("a", [address.clone()]),
+            Tag::public_key(coordinator.public_key()),
+        ])
+        .finalize(&owner)
+        .unwrap();
+    client.send_event(&grant).await.unwrap();
+    let bindings = vec![
+        Tag::custom("a", [address]),
+        Tag::custom("c", ["0123456789012345678901234567890123456789"]),
+        Tag::custom("w", [".ngit/test.yaml", "hash"]),
+        Tag::custom("o", ["push"]),
+    ];
+    let mut tags = bindings.clone();
+    tags.extend([
+        Tag::custom(
+            "q",
+            [format!("39842:{}:site-run", coordinator.public_key())],
+        ),
+        Tag::custom("job", ["build"]),
+        Tag::custom(
+            "artifacts",
+            [
+                descriptor.url.to_string(),
+                String::new(),
+                "2".into(),
+                "site".into(),
+            ],
+        ),
+    ]);
+    let event = EventBuilder::new(Kind::from(9841), "")
+        .tags(tags)
+        .finalize(&provider)
+        .unwrap();
+    client.send_event(&event).await.unwrap();
+    let mut tags = bindings;
+    tags.extend([
+        Tag::custom("r", ["site-run"]),
+        Tag::custom("queued_at", [Timestamp::now().as_secs().to_string()]),
+        Tag::custom(
+            "q",
+            [
+                grant.id.to_hex(),
+                String::new(),
+                owner.public_key().to_hex(),
+                "service-request".into(),
+            ],
+        ),
+        Tag::custom(
+            "q",
+            [
+                event.id.to_hex(),
+                String::new(),
+                provider.public_key().to_hex(),
+                "build".into(),
+                "success".into(),
+            ],
+        ),
+    ]);
+    let proof = EventBuilder::new(Kind::from(9842), "")
+        .tags(tags)
+        .finalize(&coordinator)
+        .unwrap();
+    client.send_event(&proof).await.unwrap();
+    let k = server.client(&keeper);
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let list = k.list(ListPage::first(20)).await.unwrap();
+            if hashes
+                .iter()
+                .all(|hash| list.blobs.iter().any(|b| b.sha256 == *hash))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("manifest and its external files retained");
+    for hash in &hashes {
+        let body = k.fetch(*hash, 4096).await.unwrap();
+        assert_eq!(body.sha256, *hash);
+    }
+    // LIST can observe the server commit before the relay records its receipt.
+    // Restart only after durable retention is visible; interrupting an in-flight
+    // transfer deliberately waits for its recovery lease, tested separately.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let metrics = reqwest::get(format!("http://{}/metrics", relay.domain()))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            if metrics
+                .lines()
+                .any(|line| line == "ngit_blossom_retained_blobs{class=\"ci-artifact\"} 3")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("relay records all three durable retention receipts before restart");
+    client.disconnect().await;
+    let relay = relay.restart().await;
+    let client = Client::new();
+    client.add_relay(relay.url()).await.unwrap();
+    client.connect().await;
+    let deletion = EventBuilder::new(Kind::EventDeletion, "")
+        .tags([Tag::event(event.id)])
+        .finalize(&provider)
+        .unwrap();
+    client.send_event(&deletion).await.unwrap();
+    let released = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let list = k.list(ListPage::first(20)).await.unwrap();
+            if hashes
+                .iter()
+                .all(|hash| list.blobs.iter().all(|b| b.sha256 != *hash))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if released.is_err() {
+        let metrics = reqwest::get(format!("http://{}/metrics", relay.domain()))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        eprintln!(
+            "Keeper list: {:?}; hashes: {:?}\n{}",
+            k.list(ListPage::first(20)).await.unwrap(),
+            hashes,
+            metrics
+                .lines()
+                .filter(|l| l.starts_with("ngit_blossom"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    released.expect("parent deletion releases all child ownership after restart");
+    client.disconnect().await;
+    relay.stop().await;
+}

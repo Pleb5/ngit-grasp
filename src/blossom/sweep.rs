@@ -98,6 +98,11 @@ impl Inner {
             timer.observe_duration();
         }
 
+        // Expand at most one already-retained CI manifest, in bounded pages.
+        if let Err(error) = self.expand_manifest(now, batch).await {
+            tracing::warn!(%error, "CI artifact manifest expansion will retry");
+        }
+
         let budget_rebuilding = self.index.rebuild_budget_step(now, batch).await?;
         if !budget_rebuilding {
             let hashes = self.index.pending_budget_hashes(now, batch).await?;

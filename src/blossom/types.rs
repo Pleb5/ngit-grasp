@@ -255,6 +255,9 @@ impl Outcome {
 /// One row per `(sha256, event_id)`: the source of truth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
+    /// Bounded expansion of a hash-addressed individual-file CI manifest.
+    #[serde(default)]
+    pub manifest: Option<crate::blossom::manifest::Expansion>,
     /// Absent on legacy rows. Budget-enabled admission persists explicit scopes
     /// separately from event lifecycle; an empty set retains no bytes.
     #[serde(default)]
@@ -504,6 +507,7 @@ mod tests {
             ..hosted.clone()
         };
         let reference = Reference {
+            manifest: None,
             budget: None,
             sha256: Sha256([1; 32]),
             event_id: EventId::from_byte_array([0; 32]),
