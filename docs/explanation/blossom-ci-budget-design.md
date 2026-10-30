@@ -1,14 +1,14 @@
 # Fair CI retention budgets
 
-Status: proposed implementation design, following the agreed
+Status: implemented and production-canary tested, following the agreed
 [budget scope](blossom-retention-design.md#follow-up-fair-ci-budgets-with-borrowed-capacity).
 The original merged retention implementation supplies the lifecycle and keeper machinery.
 
 Implementation: the pure planner, durable admission and eviction records,
 relay configuration, CI authorization and periodic admission are implemented.
 Memory, LMDB and fake-server tests cover shared charges, protected shares,
-release uncertainty, replay, restart and concurrent admission. The production
-acceptance section remains the rollout checklist until its results are recorded.
+release uncertainty, replay, restart and concurrent admission. The [production rehearsal](../how-to/test-blossom-budgets.md) passed on
+2026-10-30, including cleanup.
 
 ### Implementation decisions
 
