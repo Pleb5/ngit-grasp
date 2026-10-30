@@ -1,5 +1,6 @@
 //! The class function, plans, and pools. Pure.
 
+pub mod budget;
 pub mod plan;
 pub mod pools;
 

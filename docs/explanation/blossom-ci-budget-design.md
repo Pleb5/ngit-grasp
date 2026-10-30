@@ -4,6 +4,13 @@ Status: proposed implementation design, following the agreed
 [budget scope](blossom-retention-design.md#follow-up-fair-ci-budgets-with-borrowed-capacity).
 The merged retention implementation does not yet implement this policy.
 
+Implementation progress: `src/blossom/policy/budget.rs` contains the pure
+accounting and eviction planner with protected-share, shared-blob and category
+isolation tests. It is not yet connected to admission or relay configuration.
+When category and physical limits are exceeded together, the planner considers
+the pressured category first; artifact admission cannot evict logs to satisfy
+the physical limit as a side effect.
+
 ## Objective and boundaries
 
 Repositories explicitly opted into Blossom retention may borrow unused storage
