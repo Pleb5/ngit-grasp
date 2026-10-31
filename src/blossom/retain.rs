@@ -215,7 +215,7 @@ impl Retainer {
         let head = match head {
             Ok(head) => head,
             Err(error) => {
-                tracing::debug!(%sha, %error, "Budget admission HEAD deferred");
+                tracing::info!(%sha, %error, reason = "keeper_head_failed", "Blossom budget admission deferred");
                 return Ok(Vec::new());
             }
         };
@@ -223,10 +223,15 @@ impl Retainer {
         let cap = self.cap_for(&reasons, known);
         let bytes = known.unwrap_or(cap);
         if bytes > cap {
+            tracing::info!(%sha, known_bytes = bytes, class_cap_bytes = cap,
+                reason = "class_size_cap", "Blossom budget admission refused before planning");
             return Ok(Vec::new());
         }
         let (result, effects) = self.index.admit_budget(sha, bytes, now).await?;
         super::metrics::record_budget(result);
+        tracing::info!(%sha, ?result, admission_bytes = bytes, class_cap_bytes = cap,
+            size_source = if known.is_some() { "keeper_head" } else { "class_cap_estimate" },
+            "Blossom budget admission completed");
         Ok(effects)
     }
     pub fn new(

@@ -173,6 +173,30 @@ rollback so a later restart can reconcile them. NIP-09 holding preserves event
 metadata but is not a reason to keep its blobs: restoration may need another
 owner or source from which to fetch them again.
 
+## Diagnose budget refusals
+
+Budget admission diagnostics are emitted at `info` level by
+`ngit_grasp::blossom::retain` and `ngit_grasp::blossom::index::budget`.
+Search the service journal for `Blossom budget admission` and correlate entries
+by `sha`. Each completed admission attempt reports its result, admission bytes,
+class cap, and whether size came from `keeper_head` or `class_cap_estimate`.
+The latter reserves the class maximum when the keeper has no copy; it is not
+the measured size of the source file.
+
+An evaluation requiring refusal or reclamation also reports current physical
+and category charges, limits, affected repository shares and usage, incoming
+run groups, and proposed eviction hashes. Refusal reasons distinguish
+`incoming_exceeds_limit`, `no_safe_victim` (protected, pinned or otherwise
+ineligible space cannot be reclaimed), and `victim_limit_reached` (64 victims).
+The evaluation is a proposal, not confirmation that its evictions committed.
+Separate deferral entries identify rebuilding, missing eligible scopes,
+pending releases, changed snapshots, or failed keeper HEAD requests.
+
+These logs describe each attempt and can repeat while work is retried. Likewise,
+`ngit_blossom_budget_admissions_total` counts decisions, not distinct blobs.
+Logs contain hashes, repository coordinates and run IDs, but omit source URLs
+and credentials. Size discovery and admission policy are unchanged by logging.
+
 ## Run compatibility tests
 
 The development shell pins ditto-blossom and, on x86_64 Linux, hzrd149's reference

@@ -219,13 +219,23 @@ pub fn plan(
     hash: Sha256,
     incoming: Charge,
 ) -> Decision {
+    plan_with_reason(policy, snapshot, hash, incoming).0
+}
+
+/// The decision plus a stable refusal reason for operational diagnostics.
+pub fn plan_with_reason(
+    policy: &BudgetPolicy,
+    snapshot: &Snapshot,
+    hash: Sha256,
+    incoming: Charge,
+) -> (Decision, Option<&'static str>) {
     if incoming.bytes > policy.total_bytes
         || incoming
             .groups
             .keys()
             .any(|c| policy.cap(*c) == 0 || incoming.bytes > policy.cap(*c))
     {
-        return Decision::Refuse;
+        return (Decision::Refuse, Some("incoming_exceeds_limit"));
     }
     let mut proposed = snapshot.clone();
     proposed.insert(hash, incoming);
@@ -233,16 +243,19 @@ pub fn plan(
     loop {
         let usage = Usage::of(&proposed);
         if usage.fits(policy) {
-            return if victims.is_empty() {
-                Decision::Admit
-            } else {
-                Decision::Reclaim(victims)
-            };
+            return (
+                if victims.is_empty() {
+                    Decision::Admit
+                } else {
+                    Decision::Reclaim(victims)
+                },
+                None,
+            );
         }
         // A single admission never monopolizes the scheduler or creates an
         // unbounded writer transaction. Refusing leaves every reason intact.
         if victims.len() >= 64 {
-            return Decision::Refuse;
+            return (Decision::Refuse, Some("victim_limit_reached"));
         }
         let physical_pressure = usage.physical > policy.total_bytes as u128;
         let pressured_categories: BTreeSet<_> = Category::ALL
@@ -328,7 +341,7 @@ pub fn plan(
             }
         }
         let Some(victim) = selected else {
-            return Decision::Refuse;
+            return (Decision::Refuse, Some("no_safe_victim"));
         };
         let charge = proposed
             .get_mut(&victim.hash)
@@ -381,6 +394,38 @@ mod tests {
     }
     fn hash(n: u8) -> Sha256 {
         Sha256([n; 32])
+    }
+
+    #[test]
+    fn diagnostics_distinguish_size_pressure_and_bounded_planning() {
+        let mut policy = policy();
+        assert_eq!(
+            plan_with_reason(&policy, &Snapshot::new(), hash(0), charge("a", 101, 0)),
+            (Decision::Refuse, Some("incoming_exceeds_limit"))
+        );
+        let mut pinned = charge("a", 50, 0);
+        pinned.pinned = true;
+        assert_eq!(
+            plan_with_reason(
+                &policy,
+                &Snapshot::from([(hash(1), pinned)]),
+                hash(0),
+                charge("a", 60, 1)
+            ),
+            (Decision::Refuse, Some("no_safe_victim"))
+        );
+        policy.default_share.logs = 0;
+        let snapshot: Snapshot = (1..=65)
+            .map(|n| (hash(n), charge("a", 1, n.into())))
+            .collect();
+        assert_eq!(
+            plan_with_reason(&policy, &snapshot, hash(0), charge("a", 100, 100)),
+            (Decision::Refuse, Some("victim_limit_reached"))
+        );
+        assert_eq!(
+            plan_with_reason(&policy, &Snapshot::new(), hash(0), charge("a", 1, 0)),
+            (Decision::Admit, None)
+        );
     }
 
     #[test]

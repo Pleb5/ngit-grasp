@@ -413,6 +413,8 @@ impl Index {
         let state = self
             .read(move |view| {
                 if !view.budget_ready()? {
+                    tracing::info!(sha = %hash, reason = "budget_rebuilding",
+                        "Blossom budget admission deferred");
                     return Ok(None);
                 }
                 let snapshot = view.budget_snapshot()?;
@@ -435,9 +437,59 @@ impl Index {
                     }
                 }
                 if pending.is_empty() {
+                    tracing::info!(sha = %hash, reason = "no_eligible_pending_scope",
+                        "Blossom budget admission deferred");
                     return Ok(None);
                 }
-                let decision = budget::plan(&policy, &snapshot, hash, incoming);
+                let (decision, refusal_reason) =
+                    budget::plan_with_reason(&policy, &snapshot, hash, incoming.clone());
+                if !matches!(decision, Decision::Admit) {
+                    let current = budget::Usage::of(&snapshot);
+                    let category_limits: BTreeMap<_, _> = Category::ALL
+                        .into_iter()
+                        .map(|category| (category, policy.cap(category)))
+                        .collect();
+                    let repository_shares: Vec<_> = incoming
+                        .groups
+                        .iter()
+                        .flat_map(|(category, groups)| {
+                            let policy = &policy;
+                            groups
+                                .keys()
+                                .map(move |repo| (repo, category, policy.share(repo, *category)))
+                        })
+                        .collect();
+                    let repository_usage: Vec<_> = incoming
+                        .groups
+                        .iter()
+                        .flat_map(|(category, groups)| {
+                            let current = &current;
+                            groups.keys().map(move |repo| {
+                                (
+                                    repo,
+                                    category,
+                                    current
+                                        .repositories
+                                        .get(&(repo.clone(), *category))
+                                        .copied()
+                                        .unwrap_or(0),
+                                )
+                            })
+                        })
+                        .collect();
+                    // This is a snapshot evaluation, not a committed eviction:
+                    // the writer still checks generation and pending releases.
+                    tracing::info!(
+                        sha = %hash, ?decision, refusal_reason,
+                        incoming_bytes = incoming.bytes,
+                        total_limit_bytes = policy.total_bytes,
+                        current_physical_bytes = %current.physical,
+                        current_category_bytes = ?current.categories,
+                        ?category_limits, ?repository_shares, ?repository_usage,
+                        incoming_groups = ?incoming.groups,
+                        "Blossom budget admission requires reclamation or refusal"
+                    );
+                }
                 if !matches!(decision, Decision::Admit) {
                     // Already retired victims still occupy disk until their DELETE
                     // succeeds. Do not evict another batch to replace promised space.
@@ -447,6 +499,8 @@ impl Index {
                                 kind == crate::blossom::types::WorkKind::Release
                             })
                         }) {
+                            tracing::info!(sha = %hash, releasing_sha = %sha,
+                                reason = "release_pending", "Blossom budget admission deferred");
                             return Ok(None);
                         }
                     }
@@ -459,6 +513,8 @@ impl Index {
         };
         self.write(move |tx| {
             if tx.view().budget_generation()? != generation {
+                tracing::info!(sha = %hash, reason = "snapshot_changed",
+                    "Blossom budget admission deferred");
                 return Ok((BudgetAdmission::Waiting, Vec::new()));
             }
             tx.budget_now = now;
