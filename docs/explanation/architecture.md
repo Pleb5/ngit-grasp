@@ -1126,6 +1126,15 @@ backfill and a bounded census repair missed hooks; keeper HTTP work runs in a
 background task, outside event acceptance. Source-store read errors never mean
 that a retention reason has disappeared.
 
+At startup the adapter compares the canonical repository whitelist with its
+persisted scan scope. A changed whitelist restarts a complete bounded historical
+scan, even when the previous scan was unfinished. Scope and cursor are saved
+atomically. An unchanged whitelist resumes an unfinished scan; ordering and
+duplicates do not count as changes. Upgrades without a saved scope restart once.
+As before, startup after a completed scan begins a new pass. Targeted scans for
+newly eligible repositories are a future optimization; this scan reads local
+events and does not recursively fetch missing events from other relays.
+
 NIP-11 and the relay owner's optional kind-10063 identity advertise the keeper
 server. Private relays cannot enable public blob retention. See the
 [retention design](blossom-retention-design.md) and

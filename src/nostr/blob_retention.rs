@@ -7,7 +7,7 @@ mod ci;
 use super::{builder::RelayStores, policy::RelatedEventPolicy, SharedDatabase};
 use crate::blossom::{
     self,
-    index::{codec, lmdb::LmdbIndex, Table},
+    index::{codec, lmdb::LmdbIndex, meta, Table},
     policy::SinglePlanResolver,
     server::http::HttpBlossomServer,
     AuthorRole, BackfillCursor, BackfillItem, BackfillState, BlossomRetention, EndCause,
@@ -92,7 +92,8 @@ impl RelayBlobRetention {
         // Hooks perform durable index writes only. Network work runs in the
         // background, so an unavailable keeper cannot delay event acceptance.
         retention.set_immediate_attempts(false);
-        retention.backfill_begin(Timestamp::now()).await?;
+        let scopes = config.blossom_repository_coordinates()?;
+        Self::begin_scoped_backfill(&retention, &scopes, Timestamp::now()).await?;
         let this = Arc::new(Self {
             retention,
             config: config.clone(),
@@ -100,7 +101,7 @@ impl RelayBlobRetention {
             holding: stores.holding.clone(),
             history: stores.history.clone(),
             purgatory,
-            scopes: config.blossom_repository_coordinates()?,
+            scopes,
             operations: AsyncMutex::new(()),
             progress: AsyncMutex::new(Progress::default()),
             dirty: Mutex::new(BTreeSet::new()),
@@ -448,6 +449,35 @@ impl RelayBlobRetention {
         Ok(())
     }
 
+    // Persist scope and cursor together so a restart cannot acknowledge a new
+    // scope while leaving its already-scanned events behind the old cursor.
+    async fn begin_scoped_backfill(
+        retention: &BlossomRetention,
+        scopes: &[RepoCoordinate],
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        let mut addresses: Vec<_> = scopes.iter().map(RepoCoordinate::address).collect();
+        addresses.sort();
+        addresses.dedup();
+        retention
+            .index()
+            .write(move |tx| {
+                let previous: Option<Vec<String>> = tx.view().meta("relay_backfill_scope")?;
+                let cursor: Option<BackfillCursor> = tx.view().meta(meta::BACKFILL)?;
+                if previous.as_ref() != Some(&addresses) || cursor.is_none() {
+                    tx.put_meta(
+                        meta::BACKFILL,
+                        &BackfillCursor {
+                            started_at: now,
+                            last: None,
+                        },
+                    )?;
+                }
+                tx.put_meta("relay_backfill_scope", &addresses)
+            })
+            .await
+    }
+
     async fn backfill(&self) -> anyhow::Result<()> {
         let Some(cursor) = self.retention.backfill_cursor().await? else {
             return Ok(());
@@ -695,6 +725,89 @@ mod tests {
             rescan: AtomicBool::new(false),
             ci_cache: Mutex::new(ci::Cache::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn scope_changes_restart_backfill_but_equivalent_scopes_resume() {
+        let owner = Keys::generate();
+        let adapter = fixture(owner.public_key(), true).await;
+        let scopes = adapter.scopes.clone();
+        let begin = |scopes: Vec<RepoCoordinate>, now| {
+            let retention = adapter.retention.clone();
+            async move {
+                RelayBlobRetention::begin_scoped_backfill(
+                    &retention,
+                    &scopes,
+                    Timestamp::from_secs(now),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        // An older installation has a cursor but no saved scope: replay once.
+        let progressed = BackfillCursor {
+            started_at: Timestamp::from_secs(100),
+            last: Some((Timestamp::from_secs(50), EventId::from_byte_array([0; 32]))),
+        };
+        adapter
+            .retention
+            .index()
+            .put_meta(meta::BACKFILL, progressed)
+            .await
+            .unwrap();
+        begin(scopes.clone(), 200).await;
+        let cursor = adapter.retention.backfill_cursor().await.unwrap().unwrap();
+        assert!(cursor.last.is_none());
+        assert_eq!(cursor.started_at, Timestamp::from_secs(200));
+
+        let mut expanded = scopes.clone();
+        let mut second = scopes[0].clone();
+        second.identifier = "another-repo".into();
+        expanded.push(second);
+        begin(expanded.clone(), 300).await;
+        adapter
+            .retention
+            .index()
+            .put_meta(meta::BACKFILL, progressed)
+            .await
+            .unwrap();
+        expanded.reverse();
+        expanded.push(expanded[0].clone());
+        begin(expanded, 400).await;
+        let cursor = adapter.retention.backfill_cursor().await.unwrap().unwrap();
+        assert_eq!(cursor.last, progressed.last);
+        assert_eq!(cursor.started_at, progressed.started_at);
+
+        // Both removal and expansion invalidate a partially completed scan.
+        for (scope, now) in [(Vec::new(), 500), (scopes.clone(), 600)] {
+            adapter
+                .retention
+                .index()
+                .put_meta(meta::BACKFILL, progressed)
+                .await
+                .unwrap();
+            begin(scope, now).await;
+            let cursor = adapter.retention.backfill_cursor().await.unwrap().unwrap();
+            assert!(cursor.last.is_none());
+            assert_eq!(cursor.started_at, Timestamp::from_secs(now));
+        }
+        adapter
+            .retention
+            .index()
+            .delete_meta(meta::BACKFILL)
+            .await
+            .unwrap();
+        begin(scopes, 700).await;
+        assert_eq!(
+            adapter
+                .retention
+                .backfill_cursor()
+                .await
+                .unwrap()
+                .unwrap()
+                .started_at,
+            Timestamp::from_secs(700)
+        );
     }
 
     #[tokio::test]
