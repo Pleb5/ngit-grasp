@@ -250,12 +250,11 @@ values, resolved by the relay and passed to the retention code as an input:
   pool a blob is charged to.
 - **Other:** everyone else, including invitees and former maintainers.
 
-Its reason ends when its plan's duration for that class, measured from
-acceptance, passes. Provisional and history references end when their
-store says so, and held references are never reasons, as listed under
-lifecycle hooks. The class is remembered across state changes, so a
-restored reference resumes its class from the original acceptance time
-rather than starting afresh.
+Its reason ends when its class duration passes. CI logs and artifacts measure
+that duration from signed event creation, capped at first acceptance; other
+classes measure from acceptance. CI expiry also bounds provisional and history
+references. Store lifecycle can shorten retention, and held references never
+justify retention. Restore and backfill do not restart a CI lifetime.
 
 Classes are configuration. Starting defaults for the implementers to refine:
 
@@ -314,7 +313,9 @@ and a resolver that knows which repositories pay. How payment is taken and
 recorded is out of scope; the resolver is the only seam it needs.
 
 **Store inputs, not deadlines.** Each reference records its class, acceptance
-time, size, and accounting scopes. Its deadline is computed from the current
+time, signed event creation time, size, and accounting scopes. CI log/artifact
+retention starts at the earlier of event creation and acceptance, so historical
+sync cannot restart an expired CI lifetime. Its deadline is computed from the current
 plan, so an upgrade lengthens retention and a downgrade shortens it without
 rewriting references. Sweeps still need deadline order, so the index keeps a
 derived deadline view. When a scope's plan changes, its references are

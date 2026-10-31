@@ -1249,3 +1249,53 @@ async fn budget_tick_retains_authorized_logs_and_reclaims_only_borrowed_history(
     }
     assert!(!world.blob(hashes[1]).await.unwrap().ownership.is_owned());
 }
+
+#[tokio::test]
+async fn historical_ci_events_do_not_fetch_expired_blobs_live_or_in_backfill() {
+    for backfill in [false, true] {
+        let world = world(ServerCapabilities::ALL).await;
+        world.advance(100 * DAY);
+        let author = Keys::generate();
+        let (hash, url) = world.source(b"expired CI artifact");
+        let event = EventBuilder::new(Kind::from(9841), "")
+            .custom_created_at(Timestamp::from(world.now().as_secs() - 61 * DAY))
+            .tags([Tag::custom("artifact", [url.as_str()])])
+            .finalize(&author)
+            .unwrap();
+        let ctx = world.ctx(AuthorRole::Other);
+        if backfill {
+            world.retention.backfill_begin(world.now()).await.unwrap();
+            world
+                .retention
+                .backfill_apply(
+                    vec![BackfillItem {
+                        event: event.clone(),
+                        ctx: ctx.clone(),
+                        state: BackfillState::Served,
+                    }],
+                    None,
+                )
+                .await
+                .unwrap();
+        } else {
+            world.retention.event_served(&event, &ctx).await.unwrap();
+        }
+        world.tick().await;
+        assert_eq!(
+            world.refs(hash).await[0].event_created_at,
+            Some(event.created_at)
+        );
+        assert_eq!(world.refs(hash).await[0].class, "ci-artifact");
+        assert!(!world.server.has(hash));
+        assert!(world.server.ops().iter().all(|op| *op == Op::List));
+        // An independent current reference still makes the shared hash wanted.
+        let fresh = EventBuilder::new(Kind::from(9841), "")
+            .custom_created_at(world.now())
+            .tags([Tag::custom("artifact", [url.as_str()])])
+            .finalize(&author)
+            .unwrap();
+        world.retention.event_served(&fresh, &ctx).await.unwrap();
+        world.tick().await;
+        assert!(world.server.has(hash));
+    }
+}

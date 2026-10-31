@@ -495,6 +495,7 @@ impl BlossomRetention {
                     declared_size: extracted.declared_size,
                     class,
                     plan: plan.clone(),
+                    event_created_at: Some(event.created_at),
                     accepted_at,
                     state,
                     state_changed_at: now,
@@ -641,7 +642,8 @@ impl BlossomRetention {
 
     /// Record one page of stored events with `accepted_at` = the backfill
     /// start, and advance the cursor in the same transaction (`None` clears
-    /// it). Already indexed events are no-ops. Returns the number of
+    /// it). Replay preserves first-seen time and upgrades missing legacy metadata.
+    /// Signed event time remains the CI retention origin. Returns the number of
     /// references recorded or confirmed.
     pub async fn backfill_apply(
         &self,

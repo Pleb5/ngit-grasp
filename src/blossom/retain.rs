@@ -1302,6 +1302,7 @@ pub(crate) mod tests {
                 declared_size: declared,
                 class: "other".into(),
                 plan: "default".into(),
+                event_created_at: None,
                 accepted_at: self.now(),
                 state: ReferenceState::Served,
                 state_changed_at: self.now(),

@@ -468,6 +468,7 @@ pub struct Reference {
     pub declared_size: Option<u64>,
     pub class: String,                         // ClassId, remembered across states
     pub plan: String,                          // PlanId from the resolver at record time
+    pub event_created_at: Option<Timestamp>,   // signed time; absent on legacy rows
     pub accepted_at: Timestamp,                // first-seen; never reset
     pub state: ReferenceState,
     pub state_changed_at: Timestamp,
@@ -585,10 +586,21 @@ Default plan, from the parent design's starting defaults:
 History retention default 24 hours. Pools default to 50 GiB member and
 10 GiB non-member; `0` in configuration means unlimited.
 
-Deadline for a served reference: `accepted_at + plan.classes[class].retention`,
-`None` for indefinite. Deadline for history: `superseded_at +
-plan.history_retention`. Provisional and held references have no deadline;
-their reasons end through `reference_ended`.
+CI log/artifact deadlines use the signed event's `created_at`, capped at
+`accepted_at` so future timestamps cannot extend the window. This applies to
+live ingestion, historical sync, backfill, provisional references and expanded
+manifest children. History can shorten the deadline, never restart it. Expired
+CI references are recorded but are not reasons to fetch or retain a blob.
+Other served references use `accepted_at + class retention`; `None` is indefinite.
+History also has `superseded_at + history_retention`. Non-CI provisional and held
+references have no deadline; held references never justify retention.
+
+`event_created_at` is optional on persisted legacy rows. Missing values use the
+original first-seen time (never a new startup time); replay upgrades the row when
+the signed event is available. The policy fingerprint versions these semantics
+so opening an existing index rebuilds its derived deadlines. Existing manifest
+children preserve their prior lifetime until individually upgraded or removed;
+new children inherit the parent's event timestamp.
 
 ### 5.3 Pools
 
@@ -715,7 +727,7 @@ are rare and the scan is bounded by `sweep_batch`.
 `deadlines` holds exactly the live references with a finite deadline. When a
 deadline passes, the sweep deletes the row, re-evaluates the blob, and leaves
 the `Reference` row in place with its state unchanged: expiry is a property of
-`(accepted_at, class, plan)`, not a stored state, so a later plan with a
+`(event_created_at, accepted_at, class, plan)`, not a stored state, so a later plan with a
 longer duration makes the reference a reason again when the deadline view is
 rebuilt.
 
@@ -1429,12 +1441,10 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
 
 ## 14. Open questions
 
-1. **Backfill `accepted_at`.** This design uses the backfill start time,
-   following the tombstone migration's precedent. The alternative, the
-   event's `created_at`, retains nothing older than a class duration when
-   the feature is enabled on an existing relay. Recommendation: keep the
-   backfill start time; it is what an operator enabling the feature expects,
-   and the pools bound the cost.
+1. **Backfill age (resolved).** Keep first-seen accounting at the backfill
+   start, but use signed event creation time for CI retention. Old CI data
+   must not gain a fresh lifetime merely because sync is enabled. Indefinite
+   classes retain their existing lifecycle policy. See section 5.2.
 2. **`NO_META_SYNC` on the index environment.** It would save one fsync per
    commit while keeping integrity, with the checkpoint task issuing
    `force_sync`. Recommendation: not now; commits are already batched by the

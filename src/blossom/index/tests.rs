@@ -49,6 +49,7 @@ pub fn reference(
         declared_size: Some(1),
         class: class.into(),
         plan: "default".into(),
+        event_created_at: None,
         accepted_at: Timestamp::from(accepted_at),
         state,
         state_changed_at: Timestamp::from(accepted_at),
@@ -1497,5 +1498,94 @@ async fn hardening_maximum_reference_key_finishes_deadline_rebuild() {
             .unwrap()
             .is_none());
         check(&index, ts(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn replay_upgrades_legacy_ci_age_without_resetting_acceptance() {
+    for store in [
+        Arc::new(super::memory::MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let index = Index::new(store, IndexPolicy::default());
+        let now = ts(100 * DAY);
+        let mut r = reference(
+            sha(9),
+            event(9),
+            Keys::generate().public_key(),
+            AuthorRole::Other,
+            "ci-log",
+            ReferenceState::Served,
+            now.as_secs(),
+        );
+        let mut legacy = serde_json::to_value(&r).unwrap();
+        legacy.as_object_mut().unwrap().remove("event_created_at");
+        r = serde_json::from_value(legacy).unwrap();
+        index
+            .record(vec![r.clone()], now, WorkOrigin::Live)
+            .await
+            .unwrap();
+        index
+            .set_ownership(r.sha256, Ownership::Owned { since: now }, Some(1), now)
+            .await
+            .unwrap();
+        r.event_created_at = Some(ts(DAY));
+        r.accepted_at = ts(now.as_secs() + DAY);
+        index
+            .record(vec![r.clone()], now, WorkOrigin::Backfill)
+            .await
+            .unwrap();
+        let stored = index.refs(r.sha256).await.unwrap().pop().unwrap();
+        assert_eq!(stored.accepted_at, now);
+        assert_eq!(stored.event_created_at, Some(ts(DAY)));
+        assert!(!index.policy().plans.is_reason(&stored, now));
+        assert!(matches!(
+            index.blob(r.sha256).await.unwrap().unwrap().work.unwrap().0,
+            WorkKind::Release
+        ));
+        check(&index, now).await;
+    }
+}
+
+#[tokio::test]
+async fn provisional_ci_deadline_releases_owned_blob() {
+    for store in [
+        Arc::new(super::memory::MemoryIndex::new()) as Arc<dyn BlobIndex>,
+        Arc::new(super::lmdb::LmdbIndex::open_temporary().unwrap()) as Arc<dyn BlobIndex>,
+    ] {
+        let index = Index::new(store, IndexPolicy::default());
+        let mut r = reference(
+            sha(10),
+            event(10),
+            Keys::generate().public_key(),
+            AuthorRole::Other,
+            "ci-log",
+            ReferenceState::Provisional,
+            100,
+        );
+        r.event_created_at = Some(ts(0));
+        index
+            .record(vec![r.clone()], ts(100), WorkOrigin::Live)
+            .await
+            .unwrap();
+        index
+            .set_ownership(
+                r.sha256,
+                Ownership::Owned { since: ts(100) },
+                Some(1),
+                ts(100),
+            )
+            .await
+            .unwrap();
+        check(&index, ts(100)).await;
+        assert_eq!(
+            index.expire_deadlines(ts(14 * DAY), 100).await.unwrap().0,
+            1
+        );
+        assert_eq!(
+            index.blob(r.sha256).await.unwrap().unwrap().work.unwrap().0,
+            WorkKind::Release
+        );
+        check(&index, ts(14 * DAY)).await;
     }
 }
