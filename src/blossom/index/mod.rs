@@ -505,16 +505,10 @@ impl<'a> Tx<'a> {
     }
 
     fn deadline_row(&self, reference: &Reference) -> Option<Vec<u8>> {
-        if matches!(
-            reference.state,
-            ReferenceState::Served | ReferenceState::History { .. }
-        ) {
-            self.policy.plans.deadline(reference).map(|deadline| {
-                codec::deadline_key(deadline, reference.sha256, &reference.event_id)
-            })
-        } else {
-            None
-        }
+        self.policy
+            .plans
+            .deadline(reference)
+            .map(|deadline| codec::deadline_key(deadline, reference.sha256, &reference.event_id))
     }
 
     /// Write a reference and keep its reverse indexes and deadline row in
@@ -785,16 +779,18 @@ impl<'a> Tx<'a> {
                 && matches!(incoming.state, ReferenceState::Served);
             let new = match transition(old.as_ref().map(|old| &old.state), &incoming.state) {
                 Transition::Keep => {
-                    // Backfill upgrades legacy parent rows without changing
-                    // their lifecycle, provenance or first-seen timestamp.
-                    if let Some(old) = &old {
-                        if old.manifest.is_none() && incoming.manifest.is_some() {
-                            let mut new = old.clone();
-                            new.manifest = incoming.manifest.clone();
-                            self.write_reference(Some(old), &new)?;
-                        }
+                    let old = old.as_ref().expect("keep has an old row");
+                    let mut new = old.clone();
+                    if new.manifest.is_none() {
+                        new.manifest = incoming.manifest.clone();
                     }
-                    continue;
+                    if new.event_created_at.is_none() {
+                        new.event_created_at = incoming.event_created_at;
+                    }
+                    if &new == old {
+                        continue;
+                    }
+                    new
                 }
                 Transition::Insert => {
                     let mut new = incoming.clone();
@@ -805,6 +801,9 @@ impl<'a> Tx<'a> {
                     let old = old.as_ref().expect("change has an old row");
                     let mut new = old.clone();
                     new.state = incoming.state;
+                    if new.event_created_at.is_none() {
+                        new.event_created_at = incoming.event_created_at;
+                    }
                     if restored {
                         if let Some(manifest) = &mut new.manifest {
                             manifest.next = 0;

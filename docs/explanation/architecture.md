@@ -1147,3 +1147,7 @@ repository scope, then compete for normal CI artifact budgets. Expansion uses a
 durable cursor and bounded pages, rechecks the parent transactionally, and never
 recurses into child files. See the [module design](blossom-retention-module.md)
 for the local manifest limits.
+
+CI blob retention uses original signed event time, capped at local acceptance,
+so historical sync does not restart log/artifact lifetimes. See the
+[retention module design](blossom-retention-module.md) for legacy-row behavior.

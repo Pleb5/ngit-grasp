@@ -115,6 +115,7 @@ mod tests {
             ReferenceState::Served,
             900,
         );
+        parent.event_created_at = Some(Timestamp::from(800));
         parent.rule_id = "ngit-ci".into();
         parent.event_kind = 9841;
         parent.manifest = Some(manifest::Expansion {
@@ -154,6 +155,7 @@ mod tests {
             .await
             .unwrap();
         let refs = index.refs(child).await.unwrap();
+        assert_eq!(refs[0].event_created_at, parent.event_created_at);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].event_id, id);
         assert_eq!(refs[0].accepted_at, parent.accepted_at);

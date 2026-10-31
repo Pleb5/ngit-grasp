@@ -113,22 +113,36 @@ impl PlanBook {
             .map_or(u64::MAX, |terms| terms.max_blob_bytes)
     }
 
-    /// When a reference stops being a reason, under the current plan.
-    ///
-    /// Served: acceptance plus the class duration. History: supersession
-    /// plus the history window. Provisional and held: no deadline; their
-    /// reasons end through hooks.
+    /// CI lifetimes start at signed event time, capped at first acceptance so
+    /// future-dated events cannot extend retention. History may shorten that
+    /// lifetime but never restart it. Other classes keep their lifecycle policy.
     pub fn deadline(&self, reference: &Reference) -> Option<Timestamp> {
         let plan = self.plan(&reference.plan);
-        match reference.state {
-            ReferenceState::Served => plan
-                .terms(&reference.class)
-                .and_then(|terms| terms.retention)
-                .map(|retention| add(reference.accepted_at, retention)),
+        let duration = plan
+            .terms(&reference.class)
+            .and_then(|terms| terms.retention);
+        let ci_deadline = matches!(reference.class.as_str(), "ci-log" | "ci-artifact")
+            .then(|| {
+                duration.map(|duration| {
+                    let start = reference
+                        .event_created_at
+                        .unwrap_or(reference.accepted_at)
+                        .min(reference.accepted_at);
+                    add(start, duration)
+                })
+            })
+            .flatten();
+        let lifecycle = match reference.state {
+            ReferenceState::Served => duration.map(|duration| add(reference.accepted_at, duration)),
             ReferenceState::History { superseded_at } => {
                 Some(add(superseded_at, plan.history_retention))
             }
             ReferenceState::Provisional | ReferenceState::Held { .. } => None,
+        };
+        match (ci_deadline, lifecycle) {
+            (Some(ci), Some(state)) => Some(ci.min(state)),
+            (Some(ci), None) => Some(ci),
+            (None, state) => state,
         }
     }
 
@@ -153,7 +167,7 @@ impl PlanBook {
     /// A hash of every duration in the book. A change means the derived
     /// deadline view must be rebuilt.
     pub fn fingerprint(&self) -> String {
-        let mut text = String::new();
+        let mut text = String::from("ci-event-time-v1;");
         for plan in self.plans.values() {
             text.push_str(&format!(
                 "plan {} history {};",
@@ -283,11 +297,44 @@ mod tests {
             declared_size: None,
             class: class.into(),
             plan: DEFAULT_PLAN.into(),
+            event_created_at: None,
             accepted_at: Timestamp::from(1_000),
             state,
             state_changed_at: Timestamp::from(1_000),
             outcome: Outcome::Pending,
             rule_id: "x".into(),
+        }
+    }
+
+    #[test]
+    fn ci_event_age_survives_backfill_history_and_future_timestamps() {
+        let book = PlanBook::default();
+        for (class, days) in [("ci-log", 14), ("ci-artifact", 60)] {
+            let mut r = reference(class, ReferenceState::Served);
+            r.accepted_at = Timestamp::from(100 * DAY);
+            r.event_created_at = Some(Timestamp::from(DAY));
+            let deadline = Timestamp::from((days + 1) * DAY);
+            for state in [
+                ReferenceState::Served,
+                ReferenceState::Provisional,
+                ReferenceState::History {
+                    superseded_at: r.accepted_at,
+                },
+            ] {
+                r.state = state;
+                assert_eq!(book.deadline(&r), Some(deadline));
+                assert!(!book.is_reason(&r, deadline));
+            }
+            r.state = ReferenceState::Served;
+            r.event_created_at = Some(Timestamp::from(200 * DAY));
+            assert_eq!(book.deadline(&r), Some(Timestamp::from((100 + days) * DAY)));
+            r.event_created_at = None;
+            assert_eq!(book.deadline(&r), Some(Timestamp::from((100 + days) * DAY)));
+        }
+        for class in ["image", "release-artifact"] {
+            let mut r = reference(class, ReferenceState::Served);
+            r.event_created_at = Some(Timestamp::from(0));
+            assert_eq!(book.deadline(&r), None);
         }
     }
 
@@ -313,7 +360,7 @@ mod tests {
         );
         assert_eq!(
             book.deadline(&reference("ci-log", ReferenceState::Provisional)),
-            None
+            Some(Timestamp::from(1_000 + 14 * DAY))
         );
         let held = reference(
             "other",

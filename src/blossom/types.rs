@@ -278,6 +278,9 @@ pub struct Reference {
     pub class: String,
     /// Plan id from the resolver at record time.
     pub plan: String,
+    /// Signed event timestamp. Legacy rows fall back to first-seen until replayed.
+    #[serde(default)]
+    pub event_created_at: Option<Timestamp>,
     /// First-seen time; never reset.
     pub accepted_at: Timestamp,
     pub state: ReferenceState,
@@ -521,6 +524,7 @@ mod tests {
             declared_size: None,
             class: "other".into(),
             plan: "default".into(),
+            event_created_at: None,
             accepted_at: Timestamp::from(1),
             state: ReferenceState::Served,
             state_changed_at: Timestamp::from(1),

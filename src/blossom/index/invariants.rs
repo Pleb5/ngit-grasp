@@ -7,7 +7,7 @@ use nostr_sdk::prelude::Timestamp;
 
 use super::{codec, Index, RefusedEntry, Table, View, WorkItem};
 use crate::blossom::policy::PoolUsage;
-use crate::blossom::types::{BlobRecord, Ownership, Pool, Reference, ReferenceState, WorkKind};
+use crate::blossom::types::{BlobRecord, Ownership, Pool, Reference, WorkKind};
 
 /// Panic with a description of the first violated invariant.
 pub async fn check(index: &Index, now: Timestamp) {
@@ -64,17 +64,11 @@ pub fn violations(view: &View, now: Timestamp) -> Vec<String> {
         out.push("1: refs and author_refs disagree".into());
     }
 
-    // 2. Deadline rows name existing served or history references with that
+    // 2. Deadline rows name existing references with that
     // deadline, and every such reference with a future deadline has a row.
     let plans = &view.policy().plans;
     let expected: BTreeMap<Vec<u8>, &Reference> = refs
         .iter()
-        .filter(|r| {
-            matches!(
-                r.state,
-                ReferenceState::Served | ReferenceState::History { .. }
-            )
-        })
         .filter_map(|r| {
             plans
                 .deadline(r)
