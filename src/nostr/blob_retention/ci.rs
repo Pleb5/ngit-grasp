@@ -579,8 +579,7 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test]
-    async fn admission_page_refreshes_expired_ci_authority_before_tick() {
+    async fn refresh_expired_candidate_authority(manifest: bool) {
         use crate::blossom::{
             index::{budget::BudgetAdmission, memory::MemoryIndex},
             policy::{
@@ -602,11 +601,11 @@ mod tests {
             total_bytes: 100,
             member_bytes: 0,
             non_member_bytes: 0,
-            log_bytes: 100,
-            artifact_bytes: 0,
+            log_bytes: if manifest { 0 } else { 100 },
+            artifact_bytes: if manifest { 100 } else { 0 },
             default_share: Shares {
-                logs: 100,
-                artifacts: 0,
+                logs: if manifest { 0 } else { 100 },
+                artifacts: if manifest { 100 } else { 0 },
             },
             repositories: Default::default(),
         });
@@ -641,7 +640,10 @@ mod tests {
         tags.extend([
             Tag::custom("job", ["build"]),
             Tag::custom("q", [format!("39842:{}:run", coordinator.public_key())]),
-            Tag::custom("logs", [format!("https://cdn.example/{hash}.txt")]),
+            Tag::custom(
+                if manifest { "artifacts" } else { "logs" },
+                [format!("https://cdn.example/{hash}")],
+            ),
         ]);
         let job = signed(&provider, 9841, now.as_secs() - 10, tags);
         let grant = signed(
@@ -682,6 +684,21 @@ mod tests {
             adapter.database.save_event(event).await.unwrap();
         }
         adapter.refresh(job.id).await.unwrap();
+        if manifest {
+            assert_eq!(
+                index.admit_budget(hash, 7, now).await.unwrap().0,
+                BudgetAdmission::Admitted
+            );
+            index
+                .set_ownership(
+                    hash,
+                    crate::blossom::Ownership::Owned { since: now },
+                    Some(7),
+                    now,
+                )
+                .await
+                .unwrap();
+        }
         let reference = index.refs(hash).await.unwrap().remove(0);
         // Expire the admission lease without sleeping or changing event ages.
         index
@@ -693,7 +710,26 @@ mod tests {
             .await
             .unwrap();
         assert!(index.budget_candidates(hash, now).await.unwrap().is_empty());
-        adapter.refresh_budget_candidates().await.unwrap();
+        if manifest {
+            assert!(index
+                .pending_budget_events(now, 100)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                index.pending_manifest_event(now, 100).await.unwrap(),
+                Some(job.id)
+            );
+        }
+        adapter.refresh_retention_candidates().await.unwrap();
+        if manifest {
+            assert!(index
+                .next_manifest(Timestamp::now(), 100)
+                .await
+                .unwrap()
+                .is_some());
+            return;
+        }
         assert_eq!(
             index
                 .budget_candidates(hash, Timestamp::now())
@@ -710,6 +746,16 @@ mod tests {
                 .0,
             BudgetAdmission::Admitted
         );
+    }
+
+    #[tokio::test]
+    async fn admission_page_refreshes_expired_ci_authority_before_tick() {
+        refresh_expired_candidate_authority(false).await;
+    }
+
+    #[tokio::test]
+    async fn owned_manifest_refreshes_expired_ci_authority_before_tick() {
+        refresh_expired_candidate_authority(true).await;
     }
 
     #[test]

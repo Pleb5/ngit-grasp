@@ -234,12 +234,16 @@ proof paths, freshness limits, and explicit revocation behavior against ngit-ci
 before writing the resolver. The implemented proof paths and freshness limits are recorded above.
 
 Before each admission tick, the relay peeks at the next bounded admission page
-and refreshes those events' scope and CI authorization. Discovery includes expired
+and the next owned, incomplete manifest, then refreshes those events' scope and
+CI authorization. Discovery includes expired
 authorization leases, but admission still requires a current lease. The ordinary
 lifecycle census uses event-ID order while admission uses blob-hash order; relying
 on their independent walks to overlap within a 60-second lease can indefinitely
 delay eligible blobs. The peek does not advance the admission cursor, and retains
-the existing scan-page and eight-hash bounds. Deleted, ineligible or revoked
+the existing scan-page and eight-hash admission bounds, plus at most one manifest
+parent. Manifest selection and child insertion still require fresh authority;
+retaining a parent must not leave its children waiting for unrelated census order.
+Deleted, ineligible or revoked
 references remain subject to the normal lifecycle and authorization checks.
 
 ## Migration, visibility and delivery
