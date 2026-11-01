@@ -579,6 +579,139 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn admission_page_refreshes_expired_ci_authority_before_tick() {
+        use crate::blossom::{
+            index::{budget::BudgetAdmission, memory::MemoryIndex},
+            policy::{
+                budget::{BudgetPolicy, Shares},
+                SinglePlanResolver,
+            },
+            server::{fake::FakeBlossomServer, ServerCapabilities},
+            BlossomRetention, Sha256,
+        };
+        use std::sync::Arc;
+
+        let owner = Keys::generate();
+        let coordinator = Keys::generate();
+        let provider = Keys::generate();
+        let mut adapter = super::super::tests::fixture(owner.public_key(), true).await;
+        adapter.config.blossom_budget_file = Some("test-policy".into());
+        let mut config = adapter.config.blossom_config();
+        config.budget_policy = Some(BudgetPolicy {
+            total_bytes: 100,
+            member_bytes: 0,
+            non_member_bytes: 0,
+            log_bytes: 100,
+            artifact_bytes: 0,
+            default_share: Shares {
+                logs: 100,
+                artifacts: 0,
+            },
+            repositories: Default::default(),
+        });
+        adapter.retention = BlossomRetention::open(
+            config,
+            Arc::new(FakeBlossomServer::new(
+                Keys::generate(),
+                ServerCapabilities::ALL,
+            )),
+            Arc::new(MemoryIndex::default()),
+            Arc::new(SinglePlanResolver),
+        )
+        .await
+        .unwrap();
+        adapter.retention.set_immediate_attempts(false);
+        let index = adapter.retention.index();
+        let now = Timestamp::now();
+        index.rebuild_budget_step(now, 100).await.unwrap();
+        assert!(!index.rebuild_budget_step(now, 100).await.unwrap());
+        adapter
+            .database
+            .save_event(&super::super::tests::announcement(
+                &owner,
+                &adapter.config.service_address(),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let address = format!("30617:{}:repo", owner.public_key());
+        let hash = Sha256::digest(b"job log");
+        let mut tags = common(&address);
+        tags.extend([
+            Tag::custom("job", ["build"]),
+            Tag::custom("q", [format!("39842:{}:run", coordinator.public_key())]),
+            Tag::custom("logs", [format!("https://cdn.example/{hash}.txt")]),
+        ]);
+        let job = signed(&provider, 9841, now.as_secs() - 10, tags);
+        let grant = signed(
+            &owner,
+            9843,
+            now.as_secs() - 30,
+            vec![
+                Tag::custom("a", [&address]),
+                Tag::public_key(coordinator.public_key()),
+            ],
+        );
+        let mut tags = common(&address);
+        tags.extend([
+            Tag::custom("r", ["run"]),
+            Tag::custom("queued_at", [(now.as_secs() - 20).to_string()]),
+            Tag::custom(
+                "q",
+                [
+                    grant.id.to_hex(),
+                    String::new(),
+                    owner.public_key().to_hex(),
+                    "service-request".into(),
+                ],
+            ),
+            Tag::custom(
+                "q",
+                [
+                    job.id.to_hex(),
+                    String::new(),
+                    provider.public_key().to_hex(),
+                    "build".into(),
+                    "success".into(),
+                ],
+            ),
+        ]);
+        let finished = signed(&coordinator, 9842, now.as_secs() - 5, tags);
+        for event in [&grant, &job, &finished] {
+            adapter.database.save_event(event).await.unwrap();
+        }
+        adapter.refresh(job.id).await.unwrap();
+        let reference = index.refs(hash).await.unwrap().remove(0);
+        // Expire the admission lease without sleeping or changing event ages.
+        index
+            .set_budget_run(
+                job.id,
+                reference.budget.unwrap().run.unwrap(),
+                Timestamp::from(now.as_secs() - 61),
+            )
+            .await
+            .unwrap();
+        assert!(index.budget_candidates(hash, now).await.unwrap().is_empty());
+        adapter.refresh_budget_candidates().await.unwrap();
+        assert_eq!(
+            index
+                .budget_candidates(hash, Timestamp::now())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            index
+                .admit_budget(hash, 7, Timestamp::now())
+                .await
+                .unwrap()
+                .0,
+            BudgetAdmission::Admitted
+        );
+    }
+
     #[test]
     fn cache_is_bounded_expires_and_can_be_invalidated() {
         let mut cache = Cache::default();

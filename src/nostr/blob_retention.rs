@@ -574,6 +574,18 @@ impl RelayBlobRetention {
         Ok(())
     }
 
+    async fn refresh_budget_candidates(&self) -> anyhow::Result<()> {
+        let events = self
+            .retention
+            .index()
+            .pending_budget_events(Timestamp::now(), self.config.blossom_sweep_batch)
+            .await?;
+        for id in events {
+            self.refresh(id).await?;
+        }
+        Ok(())
+    }
+
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
@@ -627,7 +639,11 @@ impl RelayBlobRetention {
                         tracing::warn!(%error, "Blossom overflow rescan will retry");
                     }
                 }
-                for result in [this.backfill().await, this.census().await] {
+                for result in [
+                    this.backfill().await,
+                    this.census().await,
+                    this.refresh_budget_candidates().await,
+                ] {
                     if let Err(error) = result {
                         tracing::warn!(%error, "Blossom lifecycle scan will retry");
                     }
