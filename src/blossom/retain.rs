@@ -220,8 +220,43 @@ impl Retainer {
             }
         };
         let known = head.map(|h| h.size);
-        let cap = self.cap_for(&reasons, known);
-        let bytes = known.unwrap_or(cap);
+        let indexed = self.index.blob(sha).await?.and_then(|blob| blob.size);
+        let declared = reasons
+            .iter()
+            .filter_map(|reason| reason.declared_size)
+            .max();
+        let (estimate, size_source) = if let Some(bytes) = known {
+            (Some(bytes), "keeper_head")
+        } else if let Some(bytes) = indexed {
+            (Some(bytes), "verified_index")
+        } else if let Some(bytes) = declared {
+            (Some(bytes), "event_declared")
+        } else {
+            // Bound external discovery so a slow source cannot monopolize the
+            // sweep. Rate limits/timeouts defer admission rather than forcing
+            // destructive reclamation based on a larger fallback estimate.
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                self.admission_source_size(sha, &reasons),
+            )
+            .await
+            {
+                Ok(Some(size)) => (
+                    size,
+                    if size.is_some() {
+                        "source_head"
+                    } else {
+                        "class_cap_estimate"
+                    },
+                ),
+                _ => {
+                    tracing::info!(%sha, reason = "source_size_deferred", "Blossom budget admission deferred");
+                    return Ok(Vec::new());
+                }
+            }
+        };
+        let cap = self.cap_for(&reasons, known.or(indexed));
+        let bytes = estimate.unwrap_or(cap);
         if bytes > cap {
             tracing::info!(%sha, known_bytes = bytes, class_cap_bytes = cap,
                 reason = "class_size_cap", "Blossom budget admission refused before planning");
@@ -230,10 +265,36 @@ impl Retainer {
         let (result, effects) = self.index.admit_budget(sha, bytes, now).await?;
         super::metrics::record_budget(result);
         tracing::info!(%sha, ?result, admission_bytes = bytes, class_cap_bytes = cap,
-            size_source = if known.is_some() { "keeper_head" } else { "class_cap_estimate" },
+            size_source,
             "Blossom budget admission completed");
         Ok(effects)
     }
+    /// Outer None means retry later; inner None preserves the unknown-size
+    /// policy when reachable sources provide no usable length. Source lengths
+    /// are hints only: retain must reserve and verify the bounded body.
+    async fn admission_source_size(
+        &self,
+        sha: Sha256,
+        reasons: &[Reference],
+    ) -> Option<Option<u64>> {
+        for url in self.candidates(sha, reasons).into_iter().take(3) {
+            let Ok(source) = self.authorize(&url).await else {
+                continue;
+            };
+            let Ok(_permit) = self.limiter.source(&source.host) else {
+                return None;
+            };
+            match self.server.head_source(&source.url).await {
+                Ok(Some(bytes)) => return Some(Some(bytes)),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(%sha, %error, "Blossom admission source HEAD unavailable")
+                }
+            }
+        }
+        Some(None)
+    }
+
     pub fn new(
         server: Arc<dyn BlossomServer>,
         index: Index,
@@ -508,7 +569,17 @@ impl Retainer {
             .iter()
             .filter_map(|reason| reason.declared_size)
             .max();
-        let estimate = known.or(declared).unwrap_or(cap);
+        // A fair-budget admission may be based on a source HEAD rather than
+        // a keeper copy. Use that durable estimate for reservation too; the
+        // smaller reservation forces bounded, hash-verified re-upload below.
+        let admitted = self.index.policy().budget.as_ref().and_then(|_| {
+            reasons
+                .iter()
+                .filter_map(|reason| reason.budget.as_ref())
+                .map(|budget| budget.bytes)
+                .max()
+        });
+        let estimate = known.or(admitted).or(declared).unwrap_or(cap);
         if estimate > cap {
             return self.refuse(sha, RefusalReason::SizeCap, now).await;
         }

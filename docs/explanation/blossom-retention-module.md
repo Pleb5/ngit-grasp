@@ -123,7 +123,7 @@ pub trait BlossomServer: Send + Sync {
     fn base_url(&self) -> &Url;
     /// GET an event-sourced URL for the re-upload fallback, under the outbound policy.
     async fn fetch_source(&self, sha: Sha256, url: &Url, max_bytes: u64) -> Result<VerifiedBody, BlossomError>;
-    /// HEAD an event-sourced URL for its `Content-Length`; cautious mode only.
+    /// HEAD an event-sourced URL for its `Content-Length`; budget discovery and cautious mode.
     async fn head_source(&self, url: &Url) -> Result<Option<u64>, BlossomError>;
 }
 ```
@@ -621,6 +621,12 @@ Rules:
 
 - A blob is charged once, to one pool, for its keeper-server-reported size, from
   the moment ownership becomes `Owned` until it becomes `NotOwned`.
+- With fair budgets enabled, pending admission discovers size from keeper HEAD,
+  verified index state, the event declaration, then bounded source HEAD probes
+  (at most three candidates within five seconds). Rate-limited or timed-out
+  probes defer admission. Absent usable hints, the class-cap fallback remains.
+  The admitted estimate is used by reservation as well; a smaller-than-cap
+  reservation forces bounded, hash-verified re-upload rather than mirror.
 - Admission checks the keeper's `HEAD` size, otherwise the declaration, otherwise
   the class cap, and atomically reserves capacity against live charges plus
   other attempts. Absent blobs reserve up to the class cap or available pool

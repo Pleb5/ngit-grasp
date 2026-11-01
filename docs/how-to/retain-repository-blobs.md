@@ -31,7 +31,10 @@ authors. These are relay-wide admission budgets, not filesystem quotas. Allow
 additional disk space for temporary uploads, unclaimed blobs awaiting expiry,
 server indexes, and blobs owned by other users. A value of zero means unlimited.
 Unknown-size blobs reserve their class cap, so a nearly full pool can refuse a
-small blob until its size becomes known. Per-repository paid tiers and billing
+small blob until its size becomes known. With fair budgets enabled, admission
+first checks verified sizes and event declarations, then makes bounded source
+HEAD probes before falling back to the class cap. Transfers remain bounded by
+the admitted size and hash-verified. Per-repository paid tiers and billing
 are separate future work.
 
 Supply a dedicated nsec through a systemd credential named `blossom_keeper_nsec`,
@@ -179,7 +182,8 @@ Budget admission diagnostics are emitted at `info` level by
 `ngit_grasp::blossom::retain` and `ngit_grasp::blossom::index::budget`.
 Search the service journal for `Blossom budget admission` and correlate entries
 by `sha`. Each completed admission attempt reports its result, admission bytes,
-class cap, and whether size came from `keeper_head` or `class_cap_estimate`.
+class cap, and whether size came from `keeper_head`, `verified_index`,
+`event_declared`, `source_head`, or `class_cap_estimate`.
 The latter reserves the class maximum when the keeper has no copy; it is not
 the measured size of the source file.
 
@@ -190,7 +194,9 @@ run groups, and proposed eviction hashes. Refusal reasons distinguish
 ineligible space cannot be reclaimed), and `victim_limit_reached` (64 victims).
 The evaluation is a proposal, not confirmation that its evictions committed.
 Separate deferral entries identify rebuilding, missing eligible scopes,
-pending releases, changed snapshots, or failed keeper HEAD requests.
+pending releases, changed snapshots, failed keeper HEAD requests, or deferred
+source-size probes. External HEAD discovery tries at most three candidate URLs
+within five seconds per admission attempt.
 
 These logs describe each attempt and can repeat while work is retried. Likewise,
 `ngit_blossom_budget_admissions_total` counts decisions, not distinct blobs.
