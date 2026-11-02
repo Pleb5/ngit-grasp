@@ -99,6 +99,8 @@ struct ResourceSnapshot {
     memory_current: u64,
     clean_inactive_file: u64,
     memory_high: Option<u64>,
+    memory_stalled_usec: Option<u64>,
+    sampled_at: Option<Instant>,
 }
 
 /// Independent sampler using the same cgroup resource rules as Git throttling.
@@ -117,12 +119,42 @@ impl ResourcePressureMonitor {
 impl ResourceSnapshot {
     fn pressured_since(self, previous: Self) -> bool {
         self.throttled_usec > previous.throttled_usec
-            || self.memory_high_events > previous.memory_high_events
+            || self.memory_high_pressured_since(previous)
             || self.memory_high.is_some_and(|high| {
                 high > 0
                     && self.memory_current.saturating_sub(self.clean_inactive_file) >= high * 9 / 10
             })
     }
+
+    fn memory_high_pressured_since(self, previous: Self) -> bool {
+        if self.memory_high_events <= previous.memory_high_events {
+            return false;
+        }
+        // Reclaiming clean cache can cross memory.high hundreds of times with
+        // negligible stalls. Require at least 1% stalled time over the sample
+        // interval; unavailable or reset measurements retain the event signal.
+        let measurement = (|| {
+            let stalled = self
+                .memory_stalled_usec?
+                .checked_sub(previous.memory_stalled_usec?)?;
+            let elapsed = self
+                .sampled_at?
+                .checked_duration_since(previous.sampled_at?)?
+                .as_micros();
+            (elapsed > 0).then_some((stalled, elapsed))
+        })();
+        measurement.is_none_or(|(stalled, elapsed)| u128::from(stalled) * 100 >= elapsed)
+    }
+}
+
+fn memory_stalled_usec(pressure: &str) -> Option<u64> {
+    pressure.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "some" {
+            return None;
+        }
+        fields.find_map(|field| field.strip_prefix("total=")?.parse().ok())
+    })
 }
 
 /// Inactive file cache can remain charged after a scan without constraining
@@ -161,12 +193,17 @@ fn cgroup_resource_snapshot() -> Option<ResourceSnapshot> {
     let memory_high = std::fs::read_to_string(directory.join("memory.high"))
         .ok()
         .and_then(|value| value.trim().parse().ok());
+    let memory_stalled_usec = std::fs::read_to_string(directory.join("memory.pressure"))
+        .ok()
+        .and_then(|pressure| memory_stalled_usec(&pressure));
     Some(ResourceSnapshot {
         throttled_usec,
         memory_high_events,
         memory_current,
         clean_inactive_file,
         memory_high,
+        memory_stalled_usec,
+        sampled_at: Some(Instant::now()),
     })
 }
 
@@ -1259,6 +1296,7 @@ mod tests {
             memory_current: 50,
             clean_inactive_file: 0,
             memory_high: Some(100),
+            ..Default::default()
         };
         assert!(!previous.pressured_since(previous));
         assert!(ResourceSnapshot {
@@ -1341,6 +1379,115 @@ mod tests {
                 ..Default::default()
             };
             assert!(snapshot.pressured_since(snapshot), "{stat}");
+        }
+    }
+
+    #[test]
+    fn memory_high_events_require_stalls_proportional_to_the_observation_window() {
+        let start = Instant::now();
+        let before = ResourceSnapshot {
+            memory_high_events: 1,
+            memory_current: 99,
+            clean_inactive_file: 80,
+            memory_high: Some(100),
+            memory_stalled_usec: Some(100_000),
+            sampled_at: Some(start),
+            ..Default::default()
+        };
+        for seconds in [1, 30, 120] {
+            let after = ResourceSnapshot {
+                memory_high_events: 301,
+                memory_stalled_usec: Some(100_000 + seconds * 500),
+                sampled_at: Some(start + Duration::from_secs(seconds)),
+                ..before
+            };
+            // Hundreds of cache reclaim events costing 0.05% of the interval
+            // must not indefinitely reduce background concurrency.
+            assert!(!after.pressured_since(before));
+            assert!(ResourceSnapshot {
+                memory_stalled_usec: Some(100_000 + seconds * 10_000),
+                ..after
+            }
+            .pressured_since(before));
+            assert!(!ResourceSnapshot {
+                memory_stalled_usec: Some(100_000 + seconds * 10_000 - 1),
+                ..after
+            }
+            .pressured_since(before));
+            assert!(ResourceSnapshot {
+                clean_inactive_file: 0,
+                ..after
+            }
+            .pressured_since(before));
+            assert!(ResourceSnapshot {
+                throttled_usec: 1,
+                ..after
+            }
+            .pressured_since(before));
+        }
+    }
+
+    #[test]
+    fn unavailable_or_reset_stall_measurements_preserve_memory_high_signal() {
+        let start = Instant::now();
+        let before = ResourceSnapshot {
+            memory_stalled_usec: Some(100),
+            sampled_at: Some(start),
+            ..Default::default()
+        };
+        let after = ResourceSnapshot {
+            memory_high_events: 1,
+            sampled_at: Some(start + Duration::from_secs(1)),
+            ..before
+        };
+        assert!(!after.pressured_since(before));
+        for uncertain in [
+            ResourceSnapshot {
+                memory_stalled_usec: None,
+                ..after
+            },
+            ResourceSnapshot {
+                memory_stalled_usec: Some(99),
+                ..after
+            },
+            ResourceSnapshot {
+                sampled_at: None,
+                ..after
+            },
+            ResourceSnapshot {
+                sampled_at: Some(start),
+                ..after
+            },
+        ] {
+            assert!(uncertain.pressured_since(before));
+        }
+        assert!(after.pressured_since(ResourceSnapshot {
+            memory_stalled_usec: None,
+            ..before
+        }));
+        assert!(after.pressured_since(ResourceSnapshot {
+            sampled_at: Some(start + Duration::from_secs(2)),
+            ..before
+        }));
+    }
+
+    #[test]
+    fn memory_pressure_parser_uses_some_total_not_smoothed_averages_or_full() {
+        assert_eq!(
+            memory_stalled_usec(
+                "some avg10=0.00 avg60=0.00 total=63000\nfull avg10=0.00 total=7\n"
+            ),
+            Some(63_000)
+        );
+        assert_eq!(memory_stalled_usec("some total=0 avg10=99.00\n"), Some(0));
+        for invalid in [
+            "",
+            "full total=10\n",
+            "some avg10=0.00\n",
+            "some total=no\n",
+            "some total=18446744073709551616\n",
+        ] {
+            assert_eq!(memory_stalled_usec(invalid), None);
         }
     }
 
