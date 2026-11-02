@@ -179,7 +179,9 @@ fn generic_scan(
             scan::scan_token(value, &mut hits);
         }
     }
-    scan::scan_text(&event.content, &mut hits);
+    if rule.is_none_or(|rule| rule.scan_content) {
+        scan::scan_text(&event.content, &mut hits);
+    }
 
     for hit in hits {
         let candidate = candidates.entry(hit.sha256).or_default();
@@ -254,6 +256,55 @@ mod tests {
                 assert_eq!(class, "ci-artifact");
             }
         }
+    }
+
+    #[test]
+    fn ci_log_tails_do_not_create_blob_references_but_explicit_tags_still_do() {
+        let content = format!(
+            "copying from http://10.231.0.1:17845/repositories/{}; fetched https://cache.example/{}",
+            hex('e'), hex('f')
+        );
+        for kind in [9841, 39846] {
+            let refs = Extractor::default().extract(&event(
+                kind,
+                &content,
+                vec![
+                    tag(&["logs", &format!("https://cdn.example/{}.txt", hex('a'))]),
+                    tag(&[
+                        "artifacts",
+                        &format!("https://cdn.example/{}.json", hex('b')),
+                        &format!("https://cdn.example/{}.tar", hex('c')),
+                    ]),
+                    tag(&[
+                        "x",
+                        &hex('d'),
+                        &format!("https://cdn.example/{}.json", hex('d')),
+                    ]),
+                ],
+            ));
+            let hashes: Vec<_> = refs.iter().map(|r| r.sha256.to_hex()).collect();
+            assert_eq!(hashes, vec![hex('a'), hex('b'), hex('c'), hex('d')]);
+        }
+        // Conversation content still supplies attachment references.
+        assert_eq!(
+            Extractor::default()
+                .extract(&event(1621, &content, vec![]))
+                .len(),
+            2
+        );
+        // Custom rule tables retain their explicit content-scanning opt-in.
+        let mut rules = default_rules();
+        rules
+            .iter_mut()
+            .find(|r| r.id == "ngit-ci")
+            .unwrap()
+            .scan_content = true;
+        assert_eq!(
+            Extractor::new(rules)
+                .extract(&event(9841, &content, vec![]))
+                .len(),
+            2
+        );
     }
 
     #[test]

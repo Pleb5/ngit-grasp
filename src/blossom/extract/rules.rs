@@ -24,6 +24,9 @@ pub struct ReferenceRule {
     pub imeta: bool,
     #[serde(default = "default_true")]
     pub generic_scan: bool,
+    /// Include event content in generic scanning, in addition to unclaimed tags.
+    #[serde(default = "default_true")]
+    pub scan_content: bool,
 }
 
 fn default_true() -> bool {
@@ -49,6 +52,7 @@ pub fn default_rules() -> Vec<ReferenceRule> {
             size_tags: strings(&["size"]),
             imeta: false,
             generic_scan: true,
+            scan_content: true,
         },
         ReferenceRule {
             id: "nip82-release".into(),
@@ -59,6 +63,7 @@ pub fn default_rules() -> Vec<ReferenceRule> {
             size_tags: vec![],
             imeta: false,
             generic_scan: true,
+            scan_content: true,
         },
         ReferenceRule {
             id: "conversation".into(),
@@ -71,7 +76,9 @@ pub fn default_rules() -> Vec<ReferenceRule> {
             size_tags: vec![],
             imeta: true,
             generic_scan: true,
+            scan_content: true,
         },
+        // CI content is a log tail, not a declaration of retained artifacts.
         // ngit-ci Job Result and replaceable Job Progress events.
         // Leave `artifacts` to generic scanning: tag[1] is the manifest and
         // tag[2] may name a separate archive, and both must be retained.
@@ -84,6 +91,7 @@ pub fn default_rules() -> Vec<ReferenceRule> {
             size_tags: vec![],
             imeta: true,
             generic_scan: true,
+            scan_content: false,
         },
     ]
 }
@@ -132,6 +140,7 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].kinds, vec![9999]);
         assert!(rules[0].generic_scan);
+        assert!(rules[0].scan_content);
         assert!(!rules[0].imeta);
     }
 

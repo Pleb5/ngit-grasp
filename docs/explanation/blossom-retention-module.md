@@ -343,7 +343,9 @@ sequences.
 Rules live in the policy TOML file (section 11) under `[[reference_rule]]`;
 absent a file, the built-in defaults below apply. First match by kind wins for
 the kind-specific part; the generic scan runs for every event unless the
-matching rule sets `generic_scan = false`.
+matching rule sets `generic_scan = false`. A rule may keep tag scanning while
+excluding event content with `scan_content = false`; CI log tails use this so
+incidental build/cache URLs do not become retention requests.
 
 ```toml
 [[reference_rule]]
@@ -377,11 +379,12 @@ kinds = [9841, 39846]
 url_tags = ["artifact", "logs"]
 imeta = true
 generic_scan = true
+scan_content = false
 ```
 
 `ReferenceRule` fields: `id: String`, `kinds: Vec<u16>`, `hash_tags`,
 `url_tags`, `mime_tags`, `size_tags: Vec<String>`, `imeta: bool`,
-`generic_scan: bool` (default true). Adding or changing a kind is a table
+`generic_scan: bool` and `scan_content: bool` (both default true). Adding or changing a kind is a table
 change only. Unknown kinds get the generic scan alone.
 
 ### 4.2 Pairing

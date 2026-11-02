@@ -228,3 +228,14 @@ retained-blob metrics before restarting the relay: a successful upload can
 precede the durable ownership receipt. After restart, removing the event's
 retention reason should release all three keeper claims. Other uploaders' claims
 and the server's unkept grace can keep the bytes available after that release.
+
+### CI log tails and cache URLs
+
+The built-in CI rule retains blob references in event tags, including logs,
+artifact manifests and archives. It does not scan the log-tail text in result
+or progress events: URLs printed by build tools can identify private caches
+rather than published artifacts. Conversation attachments still use content
+scanning. Custom reference rules may set `scan_content = false` independently
+of `generic_scan`; omitted fields preserve content scanning for custom rules.
+Existing indexed references retain their original deadlines; this change does
+not retroactively delete ownership or reset capacity-eviction history.
