@@ -16,6 +16,17 @@ release uncertainty, replay, restart and concurrent admission. The [production r
   log and artifact caps. The two ordinary categories directly partition the
   non-CI allowance; no redundant `N` setting is needed. Exact-coordinate
   defaults and overrides are validated against the repository allowlist.
+- Admission first uses keeper HEAD, previously verified index size, or the
+  event's declared size. Otherwise it probes at most three authorized source
+  URLs for Content-Length, with a five-second total deadline and the normal
+  source rate limits. Timeout/rate contention defers the attempt. If no source
+  supplies a size, the existing class-cap fallback remains. Source/event sizes
+  are hints, not verified blob sizes: the durable admission estimate also bounds
+  the transfer reservation, and a reservation below the class cap forces a
+  bounded, hash-verified download before upload. A false small hint cannot
+  make the keeper download an unbounded mirror. This avoids reserving 64 MiB
+  for tiny logs or 1 GiB for tiny manifests merely because the local keeper
+  does not yet have them. It does not clear prior capacity-eviction records.
 - Planning runs on a read snapshot, outside the serialized writer. A generation
   check validates it before the writer commits admitted scopes or victim groups.
   Physical capacity is not credited until release confirmation. Pending releases

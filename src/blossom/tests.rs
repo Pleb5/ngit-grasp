@@ -1299,3 +1299,217 @@ async fn historical_ci_events_do_not_fetch_expired_blobs_live_or_in_backfill() {
         assert!(world.server.has(hash));
     }
 }
+
+#[tokio::test]
+async fn budget_source_lengths_keep_multiple_small_external_blobs_without_eviction() {
+    use super::policy::budget::{BudgetPolicy, Shares, Usage};
+    for (tag, class) in [("logs", "ci-log"), ("artifacts", "ci-artifact")] {
+        let cfg = BlossomConfig {
+            budget_policy: Some(BudgetPolicy {
+                total_bytes: 100,
+                member_bytes: 0,
+                non_member_bytes: 0,
+                log_bytes: 100,
+                artifact_bytes: 100,
+                default_share: Shares {
+                    logs: 100,
+                    artifacts: 100,
+                },
+                repositories: Default::default(),
+            }),
+            ..config()
+        };
+        let world = world_with(ServerCapabilities::ALL, cfg).await;
+        let author = Keys::generate();
+        let ctx = world.ctx(AuthorRole::Other);
+        let mut hashes = Vec::new();
+        for byte in [1, 2] {
+            let (hash, url) = world.source(&[byte; 40]);
+            let event = EventBuilder::new(Kind::from(9841), "")
+                .tags([Tag::custom(tag, [url.to_string()])])
+                .finalize(&author)
+                .unwrap();
+            world.retention.event_served(&event, &ctx).await.unwrap();
+            assert_eq!(world.refs(hash).await[0].class, class);
+            world
+                .retention
+                .index()
+                .set_budget_run(
+                    event.id,
+                    CiRun {
+                        id: event.id.to_hex(),
+                        created_at: world.now(),
+                        coordinator: author.public_key(),
+                        allocation: None,
+                        authorization: event.id,
+                    },
+                    world.now(),
+                )
+                .await
+                .unwrap();
+            for _ in 0..8 {
+                world.tick().await;
+                if world.blob(hash).await.unwrap().ownership.is_owned() {
+                    break;
+                }
+            }
+            assert!(world.blob(hash).await.unwrap().ownership.is_owned());
+            hashes.push(hash);
+        }
+        for hash in hashes {
+            assert!(world.blob(hash).await.unwrap().ownership.is_owned());
+        }
+        let usage = world
+            .retention
+            .index()
+            .read(|view| Ok(Usage::of(&view.budget_snapshot()?)))
+            .await
+            .unwrap();
+        assert_eq!(usage.physical, 80);
+        let calls = world.server.calls();
+        assert!(calls.iter().any(|call| call.op == Op::HeadSource));
+        assert!(calls.iter().any(|call| call.op == Op::FetchSource));
+        assert!(!calls
+            .iter()
+            .any(|call| matches!(call.op, Op::Mirror | Op::Release)));
+    }
+}
+
+#[tokio::test]
+async fn budget_source_hints_cannot_bypass_transfer_limits_or_outbound_policy() {
+    use super::policy::budget::{BudgetPolicy, Shares};
+    use super::server::fake::FakeSource;
+    // A lying size, missing Content-Length, and forbidden address must all
+    // fail closed under a pool far smaller than the unknown-size class cap.
+    for (advertised, allow_source) in [(Some(1), true), (None, true), (Some(40), false)] {
+        let cfg = BlossomConfig {
+            allow_non_global_targets: allow_source,
+            budget_policy: Some(BudgetPolicy {
+                total_bytes: 100,
+                member_bytes: 0,
+                non_member_bytes: 0,
+                log_bytes: 100,
+                artifact_bytes: 0,
+                default_share: Shares {
+                    logs: 100,
+                    artifacts: 0,
+                },
+                repositories: Default::default(),
+            }),
+            ..config()
+        };
+        let world = world_with(ServerCapabilities::ALL, cfg).await;
+        let author = Keys::generate();
+        let bytes = Bytes::from(vec![7; 40]);
+        let hash = Sha256::digest(&bytes);
+        let url = Url::parse(&format!("http://127.0.0.1/{hash}.txt")).unwrap();
+        world.server.add_source_with(
+            url.clone(),
+            FakeSource::Bytes {
+                bytes,
+                content_length: Some(advertised),
+            },
+        );
+        let event = EventBuilder::new(Kind::from(9841), "")
+            .tags([Tag::custom("logs", [url.to_string()])])
+            .finalize(&author)
+            .unwrap();
+        world
+            .retention
+            .event_served(&event, &world.ctx(AuthorRole::Other))
+            .await
+            .unwrap();
+        world
+            .retention
+            .index()
+            .set_budget_run(
+                event.id,
+                CiRun {
+                    id: event.id.to_hex(),
+                    created_at: world.now(),
+                    coordinator: author.public_key(),
+                    allocation: None,
+                    authorization: event.id,
+                },
+                world.now(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            world.tick().await;
+        }
+        assert!(!world.blob(hash).await.unwrap().ownership.is_owned());
+        let calls = world.server.calls();
+        assert!(!calls
+            .iter()
+            .any(|call| matches!(call.op, Op::Upload | Op::Mirror | Op::Release)));
+        if !allow_source {
+            assert!(!calls.iter().any(|call| call.op == Op::HeadSource));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_source_probe_timeout_defers_without_reserving_and_retries() {
+    use super::policy::budget::{BudgetPolicy, Shares, Usage};
+    let cfg = BlossomConfig {
+        budget_policy: Some(BudgetPolicy {
+            total_bytes: 100,
+            member_bytes: 0,
+            non_member_bytes: 0,
+            log_bytes: 100,
+            artifact_bytes: 0,
+            default_share: Shares {
+                logs: 100,
+                artifacts: 0,
+            },
+            repositories: Default::default(),
+        }),
+        ..config()
+    };
+    let world = world_with(ServerCapabilities::ALL, cfg).await;
+    let author = Keys::generate();
+    let (hash, url) = world.source(&[1; 40]);
+    let event = EventBuilder::new(Kind::from(9841), "")
+        .tags([Tag::custom("logs", [url.to_string()])])
+        .finalize(&author)
+        .unwrap();
+    world
+        .retention
+        .event_served(&event, &world.ctx(AuthorRole::Other))
+        .await
+        .unwrap();
+    world
+        .retention
+        .index()
+        .set_budget_run(
+            event.id,
+            CiRun {
+                id: event.id.to_hex(),
+                created_at: world.now(),
+                coordinator: author.public_key(),
+                allocation: None,
+                authorization: event.id,
+            },
+            world.now(),
+        )
+        .await
+        .unwrap();
+    world.server.inject(Fault::Hang { op: Op::HeadSource });
+    world.tick().await;
+    assert!(!world.blob(hash).await.unwrap().ownership.is_owned());
+    let usage = world
+        .retention
+        .index()
+        .read(|view| Ok(Usage::of(&view.budget_snapshot()?)))
+        .await
+        .unwrap();
+    assert_eq!(usage.physical, 0);
+    for _ in 0..8 {
+        world.tick().await;
+        if world.blob(hash).await.unwrap().ownership.is_owned() {
+            break;
+        }
+    }
+    assert!(world.blob(hash).await.unwrap().ownership.is_owned());
+}
