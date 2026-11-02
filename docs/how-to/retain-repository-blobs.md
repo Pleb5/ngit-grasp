@@ -8,14 +8,19 @@ dedicated signing key (called the keeper key in ngit-grasp). Its retention polic
 controls when to release those claims. The Blossom server stores and serves the
 bytes; ngit-grasp manages their repository lifecycle.
 
+ngit-grasp is designed to work with any Blossom implementation that provides the
+upload, download and ownership/deletion behavior needed for retention. Check the
+server's expiry policy and configure optional capabilities to match what it
+supports; the [compatibility guidance](#use-an-external-provider) applies to both
+self-hosted servers and external providers.
+
 Choose either deployment:
 
 1. **Run a Blossom service at your GRASP endpoint.** Run a separate backend
    alongside ngit-grasp, which forwards Blossom requests from the relay's public
    URL. Clients use the same endpoint for the relay and its blobs. Follow the
-   shared-endpoint setup below and the [Ditto configuration](#deploy-ditto-blossom).
-   Our proposed ditto-blossom additions include a NixOS module and ownership-based
-   retention settings; they are currently in an upstream PR, not an upstream release.
+   shared-endpoint setup below. The [Ditto configuration](#deploy-ditto-blossom)
+   provides one example; another compatible Blossom backend can serve this role.
 2. **Use an existing Blossom service.** Configure its public URL in ngit-grasp.
    Clients download blobs directly from that service. Depending on its policies,
    the operator may need to whitelist ngit-grasp's signing public key for uploads,
@@ -37,7 +42,7 @@ reverse proxy, the request path is:
 ```text
 Client --HTTPS--> TLS reverse proxy ------HTTP--> ngit-grasp
                                                    | relay, website, Git
-                                                   +--HTTP--> Ditto backend
+                                                   +--HTTP--> Blossom backend
 ```
 
 ngit-grasp listens on HTTP and does not terminate TLS. If your deployment already
@@ -161,9 +166,13 @@ Keep secrets out of Nix expressions and the Nix store.
 
 ## Deploy ditto-blossom
 
-The configuration below requires the additions in our pending ditto-blossom
-upstream PR. This repository's `flake.lock` pins an exact revision containing
-those changes, which NixOS deployments can build reproducibly. These additions
+We have proposed additions to ditto-blossom to make it work particularly well
+with ngit-grasp: NixOS integration, storage-pressure handling, configurable
+ownership-based expiry and upload rate-limit exemptions. Ditto is an example
+backend, not a requirement for this feature.
+
+The configuration below uses those additions from our pending upstream PR. This
+repository's `flake.lock` pins an exact revision containing those changes, which NixOS deployments can build reproducibly. These additions
 are not yet an upstream release, and a separately maintained fork has not been
 established as the supported distribution.
 
