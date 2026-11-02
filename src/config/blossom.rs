@@ -5,6 +5,16 @@ use crate::blossom::{server::descriptor::validate_server_url, RepoCoordinate};
 use std::collections::HashSet;
 
 impl Config {
+    /// Public identity is configured, never inferred from request/proxy headers.
+    pub fn blossom_public_origin(&self) -> Result<Url> {
+        validate_server_url(
+            self.blossom_public_url
+                .as_ref()
+                .map(Url::as_str)
+                .unwrap_or(&format!("https://{}/", self.domain)),
+        )
+    }
+
     pub fn blossom_budget_policy(
         &self,
     ) -> Result<Option<crate::blossom::policy::budget::BudgetPolicy>> {
@@ -63,6 +73,69 @@ impl Config {
     }
 
     pub(super) fn validate_blossom(&self) -> Result<()> {
+        if let Some(backend) = &self.blossom_proxy_url {
+            validate_server_url(backend.as_str())?;
+            anyhow::ensure!(
+                !self.private_mode,
+                "Blossom forwarding is public and cannot be enabled on a private relay"
+            );
+            anyhow::ensure!(
+                self.is_domain_root(),
+                "Blossom forwarding requires NGIT_BASE_PATH=/"
+            );
+            let public = self.blossom_public_origin()?;
+            let relay = validate_server_url(&format!("{}://{}/", public.scheme(), self.domain))?;
+            anyhow::ensure!(
+                public.host_str() == relay.host_str() && public.port() == relay.port(),
+                "Blossom public URL must use NGIT_DOMAIN (including its explicit port)"
+            );
+            anyhow::ensure!(
+                backend.origin() != public.origin(),
+                "Blossom backend must not point at its public endpoint"
+            );
+            // Catch direct loops at startup; DNS aliases still require correct operator configuration.
+            if let Ok(bind) = self.bind_address.parse::<std::net::SocketAddr>() {
+                let ip = backend
+                    .host_str()
+                    .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok());
+                let local = ip.is_some_and(|ip| {
+                    ip == bind.ip() || bind.ip().is_unspecified() && ip.is_loopback()
+                }) || backend.host_str() == Some("localhost")
+                    && (bind.ip().is_loopback() || bind.ip().is_unspecified());
+                anyhow::ensure!(
+                    !local || backend.port_or_known_default() != Some(bind.port()),
+                    "Blossom backend points at the ngit-grasp listener"
+                );
+            }
+            if let Some(server) = &self.blossom_server_url {
+                anyhow::ensure!(server == backend, "When forwarding, omit NGIT_BLOSSOM_SERVER_URL or set it to NGIT_BLOSSOM_PROXY_URL");
+            }
+            if let Some(auth) = &self.blossom_auth_server {
+                anyhow::ensure!(
+                    Some(auth.as_str()) == public.host_str(),
+                    "Blossom auth server must match the public hostname when forwarding"
+                );
+            }
+            anyhow::ensure!(
+                self.blossom_proxy_max_body_bytes > 0
+                    && self.blossom_proxy_max_body_bytes <= usize::MAX as u64,
+                "Blossom proxy body limit must fit a positive usize"
+            );
+            anyhow::ensure!(
+                self.blossom_proxy_concurrency > 0
+                    && self.blossom_proxy_concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
+                "Blossom proxy concurrency must fit a positive semaphore capacity"
+            );
+            anyhow::ensure!(
+                self.blossom_proxy_timeout_secs > 0 && self.blossom_proxy_timeout_secs <= 86400,
+                "Blossom proxy timeout must be between 1 and 86400 seconds"
+            );
+        } else {
+            anyhow::ensure!(
+                self.blossom_public_url.is_none(),
+                "NGIT_BLOSSOM_PUBLIC_URL requires NGIT_BLOSSOM_PROXY_URL"
+            );
+        }
         self.blossom_repository_coordinates()?;
         self.blossom_budget_policy()?;
         if let Some(url) = &self.blossom_server_url {
@@ -70,8 +143,8 @@ impl Config {
         }
         if self.blossom_enabled {
             anyhow::ensure!(
-                self.blossom_server_url.is_some(),
-                "NGIT_BLOSSOM_SERVER_URL is required when retention is enabled"
+                self.blossom_server_url.is_some() || self.blossom_proxy_url.is_some(),
+                "NGIT_BLOSSOM_SERVER_URL or NGIT_BLOSSOM_PROXY_URL is required when retention is enabled"
             );
         }
         for (name, value) in [
@@ -227,6 +300,58 @@ mod tests {
         fs::write(&path, "invalid").unwrap();
         assert!(load_or_create_keeper(&path).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
+    }
+
+    #[test]
+    fn forwarding_defaults_to_public_identity_and_rejects_ambiguous_configs() {
+        let mut cfg = Config::for_testing();
+        cfg.domain = "relay.example".into();
+        cfg.blossom_proxy_url = Some("http://127.0.0.1:8091/".parse().unwrap());
+        cfg.blossom_enabled = true;
+        cfg.validate_blossom().unwrap();
+        assert_eq!(
+            cfg.blossom_public_origin().unwrap().as_str(),
+            "https://relay.example/"
+        );
+        assert_eq!(
+            cfg.blossom_config().auth_server.as_deref(),
+            Some("relay.example")
+        );
+        assert_eq!(cfg.blossom_config().server_url, cfg.blossom_proxy_url);
+        for url in [
+            "ftp://localhost/",
+            "http://user:pass@localhost/",
+            "http://localhost/path",
+            "https://relay.example/",
+        ] {
+            let mut bad = cfg.clone();
+            bad.blossom_proxy_url = Some(url.parse().unwrap());
+            assert!(bad.validate_blossom().is_err(), "{url}");
+        }
+        let mut bad = cfg.clone();
+        bad.private_mode = true;
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.base_path = "/grasp".into();
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.blossom_public_url = Some("https://different.example/".parse().unwrap());
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.blossom_auth_server = Some("localhost".into());
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.blossom_server_url = Some("https://external.example/".parse().unwrap());
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.blossom_proxy_concurrency = 0;
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg.clone();
+        bad.blossom_proxy_max_body_bytes = 0;
+        assert!(bad.validate_blossom().is_err());
+        let mut bad = cfg;
+        bad.blossom_proxy_timeout_secs = 0;
+        assert!(bad.validate_blossom().is_err());
     }
 
     #[test]

@@ -323,6 +323,30 @@ impl std::fmt::Display for DatabaseBackend {
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Config {
+    /// Forward Blossom HTTP routes to this fixed backend; unset disables forwarding.
+    #[arg(long, env = "NGIT_BLOSSOM_PROXY_URL")]
+    pub blossom_proxy_url: Option<Url>,
+
+    /// Public Blossom origin when forwarding; defaults to https://NGIT_DOMAIN/.
+    #[arg(long, env = "NGIT_BLOSSOM_PUBLIC_URL")]
+    pub blossom_public_url: Option<Url>,
+
+    /// Maximum forwarded request body size in bytes.
+    #[arg(
+        long,
+        env = "NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES",
+        default_value_t = 2147483648
+    )]
+    pub blossom_proxy_max_body_bytes: u64,
+
+    /// Maximum simultaneous forwarded requests, including streaming responses.
+    #[arg(long, env = "NGIT_BLOSSOM_PROXY_CONCURRENCY", default_value_t = 32)]
+    pub blossom_proxy_concurrency: usize,
+
+    /// Total deadline for each forwarded request and response, in seconds.
+    #[arg(long, env = "NGIT_BLOSSOM_PROXY_TIMEOUT_SECS", default_value_t = 300)]
+    pub blossom_proxy_timeout_secs: u64,
+
     /// Enable repository-scoped Blossom retention (requires explicit repositories).
     #[arg(long, env = "NGIT_BLOSSOM_ENABLED", action = clap::ArgAction::Set, default_value_t = false)]
     pub blossom_enabled: bool,
@@ -911,9 +935,18 @@ impl Config {
     pub fn blossom_config(&self) -> crate::blossom::BlossomConfig {
         crate::blossom::BlossomConfig {
             enabled: self.blossom_enabled,
-            server_url: self.blossom_server_url.clone(),
+            server_url: self
+                .blossom_proxy_url
+                .clone()
+                .or_else(|| self.blossom_server_url.clone()),
             release_strays: self.blossom_release_strays,
-            auth_server: self.blossom_auth_server.clone(),
+            auth_server: self.blossom_auth_server.clone().or_else(|| {
+                self.blossom_proxy_url.as_ref()?;
+                self.blossom_public_origin()
+                    .ok()?
+                    .host_str()
+                    .map(str::to_owned)
+            }),
             server_hash_short_circuit: self.blossom_server_hash_short_circuit,
             server_mirror: self.blossom_server_mirror,
             server_list: self.blossom_server_list,
@@ -1574,6 +1607,11 @@ impl Config {
             .expect("Failed to generate test nsec");
 
         Self {
+            blossom_proxy_url: None,
+            blossom_public_url: None,
+            blossom_proxy_max_body_bytes: 2147483648,
+            blossom_proxy_concurrency: 32,
+            blossom_proxy_timeout_secs: 300,
             blossom_enabled: false,
             blossom_server_url: None,
             blossom_release_strays: true,

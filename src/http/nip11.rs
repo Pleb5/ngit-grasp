@@ -123,7 +123,13 @@ impl RelayInformationDocument {
         };
 
         Self {
-            blossom_servers: if config.blossom_enabled {
+            blossom_servers: if config.blossom_proxy_url.is_some() {
+                config
+                    .blossom_public_origin()
+                    .into_iter()
+                    .map(|url| url.to_string())
+                    .collect()
+            } else if config.blossom_enabled {
                 config
                     .blossom_server_url
                     .iter()

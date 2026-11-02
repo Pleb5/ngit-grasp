@@ -17,6 +17,15 @@ pub struct KeeperServer {
 
 impl KeeperServer {
     pub async fn start(keepers: &[Keys], grace: u64, features: bool) -> Option<Self> {
+        Self::start_with_public_url(keepers, grace, features, None).await
+    }
+
+    pub async fn start_with_public_url(
+        keepers: &[Keys],
+        grace: u64,
+        features: bool,
+        public: Option<&str>,
+    ) -> Option<Self> {
         let binary = match std::env::var_os("DITTO_BLOSSOM_BIN") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => {
@@ -33,10 +42,11 @@ impl KeeperServer {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let url: Url = format!("http://{address}/").parse().unwrap();
+        let public = public.unwrap_or(url.as_str());
         let keys: Vec<_> = keepers.iter().map(|k| k.public_key().to_hex()).collect();
         let config = directory.path().join("server.toml");
         std::fs::write(&config, format!(
-            "data = {:?}\npublic_url = \"{url}\"\ncompress_threads = 0\n[upload]\nper_minute = 10000\n[list]\nenabled = {features}\nrequire_auth = true\n[mirror]\nenabled = {features}\nallow_private = true\n[retention]\nenabled = true\nkeepers = {keys:?}\ngrace_seconds = {grace}\nsweep_seconds = 1\n",
+            "data = {:?}\npublic_url = \"{public}\"\ncompress_threads = 0\n[upload]\nper_minute = 10000\n[list]\nenabled = {features}\nrequire_auth = true\n[mirror]\nenabled = {features}\nallow_private = true\n[retention]\nenabled = true\nkeepers = {keys:?}\ngrace_seconds = {grace}\nsweep_seconds = 1\n",
             directory.path().join("data")
         )).unwrap();
         let fd = listener.as_raw_fd();

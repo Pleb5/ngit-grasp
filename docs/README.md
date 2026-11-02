@@ -37,6 +37,7 @@ WORKING       │  How-To        │    Reference     │
 **Style:** Practical recipes and solutions
 
 - **[Deploy ngit-grasp](how-to/deploy.md)** - Choose Docker, NixOS, Linux, Proxmox, or managed hosting
+- **[Retain repository attachments with Blossom](how-to/retain-repository-blobs.md)** - Shared relay endpoint or external server, repository opt-in and storage budgets
 - **[Deployment contract](reference/deployment-contract.md)** - Shared runtime and persistence requirements
 - **[Configure Nix Flakes](how-to/nix-flakes.md)** - Nix development environment
 - **[Run Compliance Tests](how-to/test-compliance.md)** - GRASP compliance testing

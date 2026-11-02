@@ -28,6 +28,36 @@ let
     options = {
       enable = mkEnableOption "this ngit-grasp instance";
 
+      blossomProxyUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Forward Blossom HTTP routes to this fixed backend; null disables forwarding.";
+      };
+
+      blossomPublicUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Public Blossom origin when forwarding; defaults to https://NGIT_DOMAIN/.";
+      };
+
+      blossomProxyMaxBodyBytes = mkOption {
+        type = types.ints.positive;
+        default = 2147483648;
+        description = "Maximum forwarded request body size in bytes.";
+      };
+
+      blossomProxyConcurrency = mkOption {
+        type = types.ints.positive;
+        default = 32;
+        description = "Maximum simultaneous forwarded requests, including streaming responses.";
+      };
+
+      blossomProxyTimeoutSecs = mkOption {
+        type = types.ints.positive;
+        default = 300;
+        description = "Total deadline for each forwarded request and response, in seconds (maximum 86400).";
+      };
+
       blossomEnabled = mkOption {
         type = types.bool;
         default = false;
@@ -799,6 +829,9 @@ let
     wantedBy = [ "multi-user.target" ];
 
     environment = {
+      NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES = toString cfg.blossomProxyMaxBodyBytes;
+      NGIT_BLOSSOM_PROXY_CONCURRENCY = toString cfg.blossomProxyConcurrency;
+      NGIT_BLOSSOM_PROXY_TIMEOUT_SECS = toString cfg.blossomProxyTimeoutSecs;
       NGIT_BLOSSOM_ENABLED = boolToString cfg.blossomEnabled;
       NGIT_BLOSSOM_RELEASE_STRAYS = boolToString cfg.blossomReleaseStrays;
       NGIT_BLOSSOM_SERVER_HASH_SHORT_CIRCUIT = boolToString cfg.blossomServerHashShortCircuit;
@@ -885,6 +918,10 @@ let
       NGIT_USER_INDEX_RELAYS = concatStringsSep "," cfg.userIndexRelays;
       NGIT_SYNC_PLUS_FALLBACK_RELAYS =
         concatStringsSep "," cfg.syncPlusFallbackRelays;
+    } // optionalAttrs (cfg.blossomProxyUrl != null) {
+      NGIT_BLOSSOM_PROXY_URL = cfg.blossomProxyUrl;
+    } // optionalAttrs (cfg.blossomPublicUrl != null) {
+      NGIT_BLOSSOM_PUBLIC_URL = cfg.blossomPublicUrl;
     } // optionalAttrs (cfg.blossomServerUrl != null) {
       NGIT_BLOSSOM_SERVER_URL = cfg.blossomServerUrl;
     } // optionalAttrs (cfg.blossomAuthServer != null) {
