@@ -5,36 +5,58 @@ use crate::blossom::{manifest, ReferenceBudget};
 use nostr_sdk::prelude::Url;
 const CURSOR: &str = "ci_manifest_cursor";
 
+impl View<'_> {
+    fn manifest_page(
+        &self,
+        now: Timestamp,
+        batch: usize,
+        require_fresh_authorization: bool,
+    ) -> anyhow::Result<(Option<Reference>, Vec<u8>)> {
+        let start: Vec<u8> = self.meta(CURSOR)?.unwrap_or_default();
+        let rows = self.range(Table::Refs, &start, None, batch.clamp(1, 256))?;
+        let mut next = Vec::new();
+        let mut selected = None;
+        for (key, value) in &rows {
+            next = codec::after_key(key);
+            let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
+            if manifest::candidate(&reference)
+                && (!require_fresh_authorization || manifest::eligible(&reference, now))
+                && self.policy.plans.is_reason(&reference, now)
+                && self
+                    .blob(reference.sha256)?
+                    .is_some_and(|b| b.ownership.is_owned())
+            {
+                selected = Some(reference);
+                break;
+            }
+        }
+        if selected.is_none() && rows.len() < batch.clamp(1, 256) {
+            next.clear();
+        }
+        Ok((selected, next))
+    }
+}
+
 impl Index {
+    /// Peek at the next owned, incomplete manifest without advancing its
+    /// cursor. The caller can refresh its event's authority before expansion;
+    /// selecting and recording a page still require a current lease.
+    pub async fn pending_manifest_event(
+        &self,
+        now: Timestamp,
+        batch: usize,
+    ) -> anyhow::Result<Option<EventId>> {
+        self.read(move |view| Ok(view.manifest_page(now, batch, false)?.0.map(|r| r.event_id)))
+            .await
+    }
+
     pub(crate) async fn next_manifest(
         &self,
         now: Timestamp,
         batch: usize,
     ) -> anyhow::Result<Option<Reference>> {
         self.write(move |tx| {
-            let start: Vec<u8> = tx.view().meta(CURSOR)?.unwrap_or_default();
-            let rows = tx
-                .view()
-                .range(Table::Refs, &start, None, batch.clamp(1, 256))?;
-            let mut next = Vec::new();
-            let mut selected = None;
-            for (key, value) in &rows {
-                next = codec::after_key(key);
-                let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
-                if manifest::eligible(&reference, now)
-                    && tx.policy.plans.is_reason(&reference, now)
-                    && tx
-                        .view()
-                        .blob(reference.sha256)?
-                        .is_some_and(|b| b.ownership.is_owned())
-                {
-                    selected = Some(reference);
-                    break;
-                }
-            }
-            if selected.is_none() && rows.len() < batch.clamp(1, 256) {
-                next.clear();
-            }
+            let (selected, next) = tx.view().manifest_page(now, batch, true)?;
             tx.put_meta(CURSOR, &next)?;
             Ok(selected)
         })
@@ -147,6 +169,43 @@ mod tests {
             .set_ownership(hash, Ownership::Owned { since: now }, Some(10), now)
             .await
             .unwrap();
+        // Discovery must find an expired lease without advancing the cursor,
+        // but neither selection nor child insertion may use that lease.
+        let run = parent.budget.as_ref().unwrap().run.clone().unwrap();
+        index
+            .set_budget_run(id, run.clone(), Timestamp::from(900))
+            .await
+            .unwrap();
+        let expired = index.refs(hash).await.unwrap().remove(0);
+        for _ in 0..2 {
+            assert_eq!(
+                index.pending_manifest_event(now, 100).await.unwrap(),
+                Some(id)
+            );
+        }
+        let rejected_child = Sha256([9; 32]);
+        index
+            .record_manifest_page(
+                expired,
+                vec![(
+                    rejected_child,
+                    format!("https://files.example/{rejected_child}")
+                        .parse()
+                        .unwrap(),
+                )],
+                1,
+                false,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(index.refs(rejected_child).await.unwrap().is_empty());
+        assert!(index.next_manifest(now, 100).await.unwrap().is_none());
+        index.set_budget_run(id, run, now).await.unwrap();
+        assert_eq!(
+            index.pending_manifest_event(now, 100).await.unwrap(),
+            Some(id)
+        );
         let parent = index.next_manifest(now, 100).await.unwrap().unwrap();
         let child = Sha256([3; 32]);
         let url: Url = format!("https://files.example/{child}").parse().unwrap();

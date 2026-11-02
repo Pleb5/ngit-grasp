@@ -114,15 +114,22 @@ pub(super) fn parse(bytes: &[u8], expected: Option<usize>) -> anyhow::Result<Vec
         .collect()
 }
 
-pub(super) fn eligible(reference: &Reference, now: Timestamp) -> bool {
+pub(super) fn candidate(reference: &Reference) -> bool {
     reference.rule_id == "ngit-ci"
         && reference.class == "ci-artifact"
         && reference.manifest.as_ref().is_some_and(|m| !m.complete)
-        && reference.budget.as_ref().is_some_and(|b| {
-            b.run.is_some()
-                && !b.admitted.is_empty()
-                && b.authorized_until.is_some_and(|until| until > now)
-        })
+        && reference
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.run.is_some() && !b.admitted.is_empty())
+}
+
+pub(super) fn eligible(reference: &Reference, now: Timestamp) -> bool {
+    candidate(reference)
+        && reference
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.authorized_until.is_some_and(|until| until > now))
 }
 
 impl Inner {

@@ -15,6 +15,12 @@ const REBUILD: &str = "budget_rebuild";
 const READY: &str = "budget_ready";
 const PENDING_CURSOR: &str = "budget_pending_cursor";
 
+struct PendingPage {
+    hashes: Vec<Sha256>,
+    events: Vec<EventId>,
+    next: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Rebuild {
     clearing: bool,
@@ -130,6 +136,15 @@ impl View<'_> {
         reference: &Reference,
         now: Timestamp,
     ) -> anyhow::Result<BTreeSet<String>> {
+        self.unadmitted_repositories(reference, now, true)
+    }
+
+    fn unadmitted_repositories(
+        &self,
+        reference: &Reference,
+        now: Timestamp,
+        require_fresh_authorization: bool,
+    ) -> anyhow::Result<BTreeSet<String>> {
         let Some(budget) = &reference.budget else {
             return Ok(BTreeSet::new());
         };
@@ -138,7 +153,8 @@ impl View<'_> {
         if !self.policy.plans.is_reason(&lifecycle, now)
             || (category(reference).is_ci()
                 && (budget.run.is_none()
-                    || budget.authorized_until.is_none_or(|until| until <= now)))
+                    || (require_fresh_authorization
+                        && budget.authorized_until.is_none_or(|until| until <= now))))
         {
             return Ok(BTreeSet::new());
         }
@@ -153,6 +169,40 @@ impl View<'_> {
             }
         }
         Ok(repositories)
+    }
+
+    // Discover stale candidates too. Authorization remains mandatory at
+    // admission, but a short lease must not hide work from its revalidator.
+    fn pending_budget_page(&self, now: Timestamp, limit: usize) -> anyhow::Result<PendingPage> {
+        let after: Vec<u8> = self.meta(PENDING_CURSOR)?.unwrap_or_default();
+        let rows = self.range(Table::Refs, &after, None, limit.max(1))?;
+        let mut hashes = BTreeSet::new();
+        let mut events = BTreeSet::new();
+        let mut scanned = 0;
+        for (_, value) in &rows {
+            scanned += 1;
+            let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
+            if !self
+                .unadmitted_repositories(&reference, now, false)?
+                .is_empty()
+            {
+                hashes.insert(reference.sha256);
+                events.insert(reference.event_id);
+            }
+            if hashes.len() == 8 {
+                break;
+            }
+        }
+        let next = if scanned == rows.len() && rows.len() < limit.max(1) {
+            Vec::new()
+        } else {
+            codec::after_key(&rows[scanned - 1].0)
+        };
+        Ok(PendingPage {
+            hashes: hashes.into_iter().collect(),
+            events: events.into_iter().collect(),
+            next,
+        })
     }
 
     fn derive_budget_charge(&self, hash: Sha256, now: Timestamp) -> anyhow::Result<Option<Charge>> {
@@ -362,6 +412,26 @@ impl Index {
         .await
     }
 
+    /// Peek at the next bounded admission page without moving its cursor.
+    /// The relay refreshes these events' authority immediately before tick;
+    /// stale authority never becomes admission permission by discovery alone.
+    pub async fn pending_budget_events(
+        &self,
+        now: Timestamp,
+        limit: usize,
+    ) -> anyhow::Result<Vec<EventId>> {
+        if self.policy.budget.is_none() {
+            return Ok(Vec::new());
+        }
+        self.read(move |view| {
+            if !view.budget_ready()? {
+                return Ok(Vec::new());
+            }
+            Ok(view.pending_budget_page(now, limit)?.events)
+        })
+        .await
+    }
+
     pub async fn pending_budget_hashes(
         &self,
         now: Timestamp,
@@ -374,27 +444,9 @@ impl Index {
             if !tx.view().budget_ready()? {
                 return Ok(Vec::new());
             }
-            let after: Vec<u8> = tx.view().meta(PENDING_CURSOR)?.unwrap_or_default();
-            let rows = tx.view().range(Table::Refs, &after, None, limit.max(1))?;
-            let mut hashes = BTreeSet::new();
-            let mut scanned = 0;
-            for (_, value) in &rows {
-                scanned += 1;
-                let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
-                if !tx.view().pending_repositories(&reference, now)?.is_empty() {
-                    hashes.insert(reference.sha256);
-                }
-                if hashes.len() == 8 {
-                    break;
-                }
-            }
-            let next = if scanned == rows.len() && rows.len() < limit.max(1) {
-                Vec::new()
-            } else {
-                codec::after_key(&rows[scanned - 1].0)
-            };
-            tx.put_meta(PENDING_CURSOR, &next)?;
-            Ok(hashes.into_iter().collect())
+            let page = tx.view().pending_budget_page(now, limit)?;
+            tx.put_meta(PENDING_CURSOR, &page.next)?;
+            Ok(page.hashes)
         })
         .await
     }
@@ -729,6 +781,99 @@ mod tests {
             .await
             .unwrap();
     }
+    async fn stale_admission_page(store: Arc<dyn BlobIndex>) {
+        let index = Index::new(store, policy());
+        ready(&index).await;
+        let mut references: Vec<_> = (1..=10).map(|n| reference("a", n, 1)).collect();
+        for reference in &mut references {
+            reference.budget.as_mut().unwrap().authorized_until = Some(Timestamp::from(99));
+        }
+        index
+            .record(references.clone(), now(), WorkOrigin::Live)
+            .await
+            .unwrap();
+
+        // A census in event-ID order need never overlap this hash-ordered
+        // page within the lease. Discover the stale work without admitting it.
+        let expected: Vec<_> = references[..8].iter().map(|r| r.event_id).collect();
+        assert_eq!(
+            index.pending_budget_events(now(), 100).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            index.pending_budget_events(now(), 100).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            index.pending_budget_events(now(), 2).await.unwrap(),
+            expected[..2]
+        );
+        assert!(index
+            .budget_candidates(hash(1), now())
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            index.admit_budget(hash(1), 1, now()).await.unwrap().0,
+            BudgetAdmission::Waiting
+        );
+
+        // Revalidate exactly the peeked page, then consume that same bounded
+        // page. Neither the short lease nor the eight-hash bound is weakened.
+        for reference in &references[..8] {
+            index
+                .set_budget_run(
+                    reference.event_id,
+                    reference.budget.as_ref().unwrap().run.clone().unwrap(),
+                    now(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            index.pending_budget_hashes(now(), 100).await.unwrap(),
+            (1..=8).map(hash).collect::<Vec<_>>()
+        );
+        for n in 1..=8 {
+            assert_eq!(
+                index.admit_budget(hash(n), 1, now()).await.unwrap().0,
+                BudgetAdmission::Admitted
+            );
+        }
+        assert_eq!(
+            index.pending_budget_events(now(), 100).await.unwrap(),
+            references[8..]
+                .iter()
+                .map(|r| r.event_id)
+                .collect::<Vec<_>>()
+        );
+        // A revoked proof must not acquire budget just because it appeared in
+        // the peeked page. An unrefreshed candidate remains denied too.
+        index
+            .invalidate_budget_run(references[8].event_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            index.admit_budget(hash(9), 1, now()).await.unwrap().0,
+            BudgetAdmission::Waiting
+        );
+        assert_eq!(
+            index.admit_budget(hash(10), 1, now()).await.unwrap().0,
+            BudgetAdmission::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_admission_page_memory() {
+        stale_admission_page(Arc::new(MemoryIndex::default())).await;
+    }
+
+    #[tokio::test]
+    async fn stale_admission_page_lmdb() {
+        let dir = tempfile::tempdir().unwrap();
+        stale_admission_page(Arc::new(LmdbIndex::open(dir.path()).unwrap())).await;
+    }
+
     async fn exercise(store: Arc<dyn BlobIndex>) {
         let index = Index::new(store, policy());
         ready(&index).await;
