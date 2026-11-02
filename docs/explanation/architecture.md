@@ -1182,3 +1182,23 @@ This avoids making a fresh CI result wait for a complete historical index pass.
 CI blob retention uses original signed event time, capped at local acceptance,
 so historical sync does not restart log/artifact lifetimes. See the
 [retention module design](blossom-retention-module.md) for legacy-row behavior.
+
+### Blossom HTTP forwarding
+
+An optional fixed backend (`NGIT_BLOSSOM_PROXY_URL`) serves Blossom routes through
+ngit-grasp's existing HTTP listener. This is independent of repository retention.
+NIP-11 advertises the configured public origin, defaulting to the relay's HTTPS
+origin. The backend must use that same public identity for signed authorization
+and descriptor URLs. Client signatures pass through unchanged; retention's own
+requests use the backend directly and sign for the public domain.
+
+Only reserved root Blossom paths enter the forwarder, before generic CORS and
+NIP-11 negotiation. Existing relay, website and Git handlers remain responsible
+for their routes. Request and response streams are bounded by backpressure,
+concurrency and deadlines. Connection-specific and untrusted forwarding headers
+are removed; backend redirects are never followed. Backend authorization and
+storage policy remain authoritative. TLS stays with the deployment's existing
+reverse proxy; no certificate management is added to ngit-grasp.
+
+A separate public Blossom service uses the existing retention server URL with
+forwarding disabled. See the [setup guide](../how-to/retain-repository-blobs.md).

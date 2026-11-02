@@ -96,6 +96,7 @@ struct RelayOptions {
     /// because the entire test infrastructure lives on loopback.
     enforce_outbound_target_policy: bool,
     blossom: Option<BlossomOptions>,
+    blossom_proxy_url: Option<String>,
 }
 
 /// Real keeper settings for relay lifecycle integration tests.
@@ -558,6 +559,20 @@ impl TestRelay {
         .await
     }
 
+    pub async fn start_with_blossom_proxy(
+        reservation: port::PortReservation,
+        backend: String,
+    ) -> Self {
+        Self::start_internal(
+            reservation,
+            RelayOptions {
+                blossom_proxy_url: Some(backend),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
     pub async fn start_with_blossom(options: BlossomOptions) -> Self {
         Self::start_internal(
             port::reserve_port(),
@@ -837,6 +852,10 @@ impl TestRelay {
         // none of the env-setting allocations happen while the listener
         // is held. We release immediately before `spawn`.
         let mut cmd = Command::new(&binary_path);
+        if let Some(backend) = &options.blossom_proxy_url {
+            cmd.env("NGIT_BLOSSOM_PROXY_URL", backend)
+                .env("NGIT_BLOSSOM_PUBLIC_URL", format!("http://{bind_address}/"));
+        }
         cmd.env("NGIT_BIND_ADDRESS", &bind_address)
             .env("NGIT_DOMAIN", &bind_address) // Set domain to match bind address
             .env("NGIT_GIT_DATA_PATH", &git_data_path)

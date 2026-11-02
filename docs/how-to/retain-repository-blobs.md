@@ -5,6 +5,95 @@ and CI logs and artifacts. The relay uses a dedicated keeper key to claim blobs 
 one Blossom server. Its policy decides when to release that ownership. Private
 relays cannot enable this feature because Blossom downloads are public.
 
+## Choose the public endpoint
+
+The simplest setup uses the relay's existing public URL for Blossom too:
+
+```text
+Client --HTTPS--> existing reverse proxy --HTTP--> ngit-grasp
+                                                   | relay, website, Git
+                                                   +--HTTP--> Ditto backend
+```
+
+The reverse proxy can be nginx, Caddy, Traefik, or your hosting platform's TLS
+terminator. Keep its existing route to ngit-grasp, including WebSocket support;
+no Blossom-specific routes or additional certificates are needed. ngit-grasp
+itself continues to listen on HTTP. Direct HTTP also works for local testing;
+public HTTPS still requires TLS termination in front.
+
+Run a separate Blossom server with durable storage. For a local Ditto backend,
+set its `listen` to `127.0.0.1:8091` and `public_url` to
+`https://relay.example.com`. Then add to the **ngit-grasp service environment**:
+
+```sh
+NGIT_DOMAIN=relay.example.com
+NGIT_BLOSSOM_PROXY_URL=http://127.0.0.1:8091/
+# Optional: defaults to https://NGIT_DOMAIN/ when forwarding is enabled.
+NGIT_BLOSSOM_PUBLIC_URL=https://relay.example.com/
+```
+
+Restart ngit-grasp after the backend is ready. This enables forwarding and
+advertises the public URL in NIP-11, but does not enable repository retention.
+Continue with the repository opt-in below, **omitting `NGIT_BLOSSOM_SERVER_URL`**:
+retention uses the configured backend directly and signs for the public hostname.
+
+Blossom authorization is domain-scoped. The backend must validate tokens for
+`relay.example.com` and return that public origin in upload descriptors, even
+though ngit-grasp connects over localhost. ngit-grasp preserves client signatures;
+it cannot translate them for an unrelated server. Configure the identity explicitly
+on both services rather than trusting `Host` or forwarded headers from clients.
+
+For containers, use a private container-network address such as
+`http://blossom:8091/` instead of localhost, which names the ngit-grasp container
+itself. The backend must listen on its container interface (e.g. `0.0.0.0:8091`),
+with no published host port. Its public URL remains `https://relay.example.com`.
+In a Compose override, pass the options explicitly under the relay's environment:
+
+```yaml
+services:
+  ngit-grasp:
+    environment:
+      NGIT_BLOSSOM_PROXY_URL: http://blossom:8091/
+      NGIT_BLOSSOM_PUBLIC_URL: https://relay.example.com/
+```
+
+Here `blossom` is your separately configured backend service on the same private
+network; this snippet does not create it. A Compose `.env` file alone does not
+pass new variables into the container. For systemd, put the same settings in the
+service's `EnvironmentFile`. Use a build containing these forwarding options;
+older releases will not recognize them.
+
+### Separate public Blossom service
+
+To use `https://blossom.example.com/` instead, leave `NGIT_BLOSSOM_PROXY_URL` and
+`NGIT_BLOSSOM_PUBLIC_URL` unset and set `NGIT_BLOSSOM_SERVER_URL` to that URL.
+Clients connect and sign directly for `blossom.example.com`; ngit-grasp does not
+forward their uploads. This also supports a remote service you do not operate,
+provided its ownership and deletion behavior meets the requirements below.
+
+### Forwarding limits and routing
+
+Forwarding reserves `/upload`, `/mirror`, `/media`, `/report`, `/list/<hex-pubkey>`
+and `/<sha256>[.<extension>]` at the domain root. The backend determines which
+operations it supports. Root HTML, NIP-11, WebSocket, NIP-05, Git and metrics routes
+stay with ngit-grasp. Forwarding is unavailable on private relays or path-mounted
+relays (`NGIT_BASE_PATH` must be `/`).
+
+Bodies stream with backpressure. The default request limit is 2 GiB, with 32
+concurrent requests and a 300-second total request/response deadline. Adjust
+`NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES`, `NGIT_BLOSSOM_PROXY_CONCURRENCY` and
+`NGIT_BLOSSOM_PROXY_TIMEOUT_SECS` if needed, and align the outer proxy and backend
+limits. Excess concurrency returns 503, oversized uploads return 413, and backend
+connection/deadline failures return 502/504. A failure after response headers
+terminates the response stream; a partially streamed oversized upload is aborted.
+The backend must discard incomplete uploads.
+
+Only the fixed configured backend is contacted; redirects are returned to the
+client without forwarding authorization to their destination. Forwarding headers
+are removed, so the backend sees ngit-grasp's network address. Use backend
+pubkey-based upload policies and outer-proxy IP limits where needed. No backend
+credentials, retention keys, or client tokens are added or replaced by forwarding.
+
 ## Start with one repository
 
 Keep retention disabled until the keeper server is ready. Select exact repository
@@ -16,7 +105,7 @@ NGIT_BLOSSOM_SERVER_URL=https://blossom.example.com/
 NGIT_BLOSSOM_REPOSITORIES=30617:<owner-hex>:<repository-identifier>
 NGIT_BLOSSOM_TOTAL_MEMBER_BYTES=1073741824
 NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES=268435456
-NGIT_BLOSSOM_KEEPER_KEY_FILE=/run/credentials/ngit-grasp/keeper.nsec
+NGIT_BLOSSOM_KEEPER_NSEC_FILE=/run/credentials/ngit-grasp/keeper.nsec
 ```
 
 The empty repository list retains nothing. An eligible repository must also list
@@ -83,8 +172,15 @@ services.ngit-grasp.my-relay = {
 };
 ```
 
-Configure a TLS reverse proxy for the Blossom hostname and a suitable upload
-body limit. The ditto module does not create DNS or proxy routes. The module
+This example uses a separate public Blossom hostname. For a shared relay
+endpoint, change Ditto's `public_url` to `https://relay.example.com`, replace
+`blossomServerUrl` with `blossomProxyUrl = "http://127.0.0.1:8090/"`, and ensure
+ngit-grasp's `domain = "relay.example.com"`. Optionally set
+`blossomPublicUrl = "https://relay.example.com/"`; it defaults from `domain`.
+The existing reverse proxy can continue sending all requests to ngit-grasp.
+
+For a separate hostname, configure a TLS reverse proxy for that Blossom hostname
+and a suitable upload body limit. The ditto module does not create DNS or proxy routes. The module
 loads the keeper key as a credential; the public hex key is safe in server
 settings. Restrict uploads to the keeper initially. Add approved CI uploader
 keys explicitly if using this server as their fast upload store.
@@ -239,3 +335,23 @@ scanning. Custom reference rules may set `scan_content = false` independently
 of `generic_scan`; omitted fields preserve content scanning for custom rules.
 Existing indexed references retain their original deadlines; this change does
 not retroactively delete ownership or reset capacity-eviction history.
+
+## Check the shared endpoint
+
+After enabling forwarding, verify the original relay routes as well as Blossom:
+
+```sh
+curl --fail https://relay.example.com/
+curl --fail -H 'Accept: application/nostr+json' https://relay.example.com/
+# Expect 401 from a backend requiring signed uploads, not a relay HTML page:
+curl -i -X PUT --data-binary 'unsigned test' https://relay.example.com/upload
+curl -i -X OPTIONS https://relay.example.com/upload
+```
+
+Confirm NIP-11 advertises `https://relay.example.com/`, then use a Blossom client
+to upload a small file with a signed authorization scoped to `relay.example.com`.
+Check the descriptor URL uses that origin, download the file and verify its hash.
+Exercise HEAD and Range requests, and reject a token signed for another domain.
+Also reconnect a Nostr client and clone a hosted repository. A successful upload
+proves only the uploader's claim: repository retention additionally needs an
+eligible event, explicit repository opt-in and available budget.

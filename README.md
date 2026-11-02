@@ -621,6 +621,9 @@ ngit-grasp
 ngit-grasp --domain localhost:3000 --bind-address 127.0.0.1:3000
 ```
 
+For optional repository attachments, release assets and CI blob storage, see
+[Retain repository attachments with Blossom](docs/how-to/retain-repository-blobs.md).
+
 ## Documentation
 
 We use the **[Diátaxis](https://diataxis.fr/)** framework for documentation:

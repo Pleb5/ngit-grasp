@@ -1886,12 +1886,17 @@ _Part of the [ngit-grasp reference documentation](./)_
 ## Blossom retention
 
 Retention is disabled by default. Enabling it also requires a keeper server URL
-and an explicit list of repository coordinates. An empty list retains nothing;
+(or a forwarding backend) and an explicit list of repository coordinates. An empty list retains nothing;
 there are no wildcard entries. Blob allowances are service-wide, split between
 maintainers/members and other authors.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
+| `NGIT_BLOSSOM_PROXY_URL` | unset | Fixed HTTP(S) backend for optional public Blossom forwarding. CLI: `--blossom-proxy-url`; NixOS: `blossomProxyUrl` (null). Independent of retention. |
+| `NGIT_BLOSSOM_PUBLIC_URL` | unset | With forwarding, defaults to `https://NGIT_DOMAIN/`; explicit HTTP(S) origin must match `NGIT_DOMAIN` including port. CLI: `--blossom-public-url`; NixOS: `blossomPublicUrl` (null). |
+| `NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES` | `2147483648` | Maximum streamed request body (2 GiB); positive and must fit usize. CLI: `--blossom-proxy-max-body-bytes`; NixOS: `blossomProxyMaxBodyBytes`. |
+| `NGIT_BLOSSOM_PROXY_CONCURRENCY` | `32` | Maximum simultaneous forwarded requests including response streams; positive. Excess returns 503. CLI: `--blossom-proxy-concurrency`; NixOS: `blossomProxyConcurrency`. |
+| `NGIT_BLOSSOM_PROXY_TIMEOUT_SECS` | `300` | Total request/response deadline, 1–86400 seconds. CLI: `--blossom-proxy-timeout-secs`; NixOS: `blossomProxyTimeoutSecs`. |
 | `NGIT_BLOSSOM_ENABLED` | `false` | Enable repository-scoped Blossom retention (requires explicit repositories). |
 | `NGIT_BLOSSOM_SERVER_URL` | `` | Keeper Blossom server base URL. |
 | `NGIT_BLOSSOM_RELEASE_STRAYS` | `true` | Release keeper-owned blobs missing from the retention index after the stray grace period. |
@@ -1930,6 +1935,16 @@ maintainers/members and other authors.
 
 `NGIT_BLOSSOM_KEEPER_NSEC` accepts a dedicated keeper nsec, never the relay owner
 key. Secret keys are not accepted on the command line. The systemd credential
+Forwarding requires a public, domain-root relay and a credential-free backend
+origin (no path, query or fragment). Configure the backend with the same public
+identity. With forwarding enabled, omit `NGIT_BLOSSOM_SERVER_URL` or set it to
+the backend; retention connects there and defaults its signed server tag to the
+public hostname. An explicit `NGIT_BLOSSOM_AUTH_SERVER` must match that hostname.
+`NGIT_BLOSSOM_PUBLIC_URL` is only valid with forwarding. External services remain
+supported through `NGIT_BLOSSOM_SERVER_URL` with forwarding disabled.
+See [the setup guide](../how-to/retain-repository-blobs.md) for TLS, container
+networking, reserved routes, streaming limits and authorization behavior.
+
 `blossom_keeper_nsec` takes precedence over the environment, followed by
 `NGIT_BLOSSOM_KEEPER_NSEC_FILE`, then a generated private key in the relay data
 directory. Preserve this key and the retention index across restarts. In NixOS,

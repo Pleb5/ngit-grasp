@@ -27,6 +27,13 @@ scripts/verify-deployment.sh https://ngit.example.com
 The Caddy path requires ports 80 and 443. If the host already has a reverse
 proxy, follow the loopback-only path in the Docker guide instead.
 
+## Optional repository blob storage
+
+Follow [Retain repository attachments with Blossom](retain-repository-blobs.md)
+to add a Blossom backend behind the existing relay endpoint, or use a separate
+public service. The guide covers Linux environment files, container networking
+and NixOS configuration.
+
 ## Unsupported layouts
 
 Do not deploy ngit-grasp to serverless functions, an ephemeral filesystem, or

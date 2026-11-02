@@ -1,6 +1,7 @@
 //! HTTP Server Module
 //!
 //! Provides hyper HTTP server with WebSocket upgrade support for the Nostr relay.
+mod blossom_proxy;
 mod client_ip;
 pub mod landing;
 pub mod nip05;
@@ -123,6 +124,7 @@ struct HttpService {
     repo_init_locks: RepoInitLocks,
     /// GRASP-08 access list. Present only when private mode is enabled.
     private_access: Option<PrivateAccess>,
+    blossom_proxy: Option<Arc<blossom_proxy::BlossomProxy>>,
 }
 
 impl HttpService {
@@ -139,6 +141,7 @@ impl HttpService {
         rejected_events_index: Arc<RejectedEventsIndex>,
         repo_init_locks: RepoInitLocks,
         private_access: Option<PrivateAccess>,
+        blossom_proxy: Option<Arc<blossom_proxy::BlossomProxy>>,
     ) -> Self {
         Self {
             relay,
@@ -152,6 +155,7 @@ impl HttpService {
             rejected_events_index,
             repo_init_locks,
             private_access,
+            blossom_proxy,
         }
     }
 }
@@ -190,6 +194,14 @@ impl Service<Request<Incoming>> for HttpService {
         let lifecycle = self.lifecycle.clone();
         let rejected_events_index = self.rejected_events_index.clone();
         let repo_init_locks = self.repo_init_locks.clone();
+
+        // Route only Blossom's reserved paths, before generic CORS/NIP-11.
+        if let Some(proxy) = &self.blossom_proxy {
+            if blossom_proxy::is_blossom_path(&path) {
+                let proxy = proxy.clone();
+                return Box::pin(async move { Ok(proxy.forward(req).await) });
+            }
+        }
 
         // Handle OPTIONS preflight requests (CORS)
         // GRASP-01 spec line 51: Respond to OPTIONS with 204 No Content
@@ -1082,6 +1094,8 @@ pub async fn run_server_on_listener(
         );
     }
 
+    let blossom_proxy = blossom_proxy::BlossomProxy::from_config(&config)?.map(Arc::new);
+
     loop {
         let (socket, addr) = listener.accept().await?;
         // WebSocket EVENT/EOSE and streaming Git responses flush small writes.
@@ -1104,6 +1118,7 @@ pub async fn run_server_on_listener(
             rejected_events_index.clone(),
             repo_init_locks.clone(),
             private_access.clone(),
+            blossom_proxy.clone(),
         );
 
         tokio::spawn(async move {
