@@ -10,19 +10,18 @@ bytes; ngit-grasp manages their repository lifecycle.
 
 Choose either deployment:
 
-1. **Use an existing Blossom service.** Configure its public URL in ngit-grasp.
+1. **Run a Blossom service at your GRASP endpoint.** Run a separate backend
+   alongside ngit-grasp, which forwards Blossom requests from the relay's public
+   URL. Clients use the same endpoint for the relay and its blobs. Follow the
+   shared-endpoint setup below and the [Ditto configuration](#deploy-ditto-blossom).
+   Our proposed ditto-blossom additions include a NixOS module and ownership-based
+   retention settings; they are currently in an upstream PR, not an upstream release.
+2. **Use an existing Blossom service.** Configure its public URL in ngit-grasp.
    Clients download blobs directly from that service. Depending on its policies,
    the operator may need to whitelist ngit-grasp's signing public key for uploads,
    protect its ownership claims from expiry, and exempt it from upload rate limits.
    These are separate permissions: an upload whitelist alone does not guarantee
    retention. See [external providers](#use-an-external-provider).
-2. **Run a dedicated Blossom service at your GRASP endpoint.** Run a separate
-   backend alongside ngit-grasp, which forwards Blossom requests from the relay's
-   public URL. The existing reverse proxy handles TLS. We maintain a
-   ditto-blossom fork, pinned in `flake.lock`, with a NixOS module and ownership-based
-   retention settings that let ngit-grasp control the lifetime of its blobs.
-   Follow the shared-endpoint setup below and the
-   [Ditto configuration](#deploy-ditto-blossom).
 
 Sync and retention are optional and currently require an explicit repository
 allowlist. Forwarding can be enabled independently. Downloads are public, so
@@ -32,19 +31,21 @@ endpoint while its retention claim remains active.
 
 ## Choose the public endpoint
 
-The simplest setup uses the relay's existing public URL for Blossom too:
+Use the relay's public URL for Blossom too. For an HTTPS deployment with a
+reverse proxy, the request path is:
 
 ```text
-Client --HTTPS--> existing reverse proxy --HTTP--> ngit-grasp
+Client --HTTPS--> TLS reverse proxy ------HTTP--> ngit-grasp
                                                    | relay, website, Git
                                                    +--HTTP--> Ditto backend
 ```
 
-The reverse proxy can be nginx, Caddy, Traefik, or your hosting platform's TLS
-terminator. Keep its existing route to ngit-grasp, including WebSocket support;
-no Blossom-specific routes or additional certificates are needed. ngit-grasp
-itself continues to listen on HTTP. Direct HTTP also works for local testing;
-public HTTPS still requires TLS termination in front.
+ngit-grasp listens on HTTP and does not terminate TLS. If your deployment already
+uses a reverse proxy or hosting platform for HTTPS, keep its route to ngit-grasp,
+including WebSocket support; no Blossom-specific proxy routes or additional
+certificates are needed. If you do not already have TLS termination, provide it
+to expose an HTTPS endpoint, for example with nginx, Caddy or Traefik. Direct
+HTTP deployments can forward to the backend too.
 
 Run a separate Blossom server with durable storage. For a local Ditto backend,
 set its `listen` to `127.0.0.1:8091` and `public_url` to
@@ -160,12 +161,21 @@ Keep secrets out of Nix expressions and the Nix store.
 
 ## Deploy ditto-blossom
 
-Use our maintained ditto-blossom fork at the revision pinned in this repository's
-`flake.lock` until the upstream feature PR lands. The settings below protect
-ngit-grasp's ownership claims from automatic expiry, then allow cleanup after
-ngit-grasp releases them. This connects the server's storage lifecycle to
-ngit-grasp's repository retention policy. Import its `nixosModules.default` and
-add a service alongside ngit-grasp:
+The configuration below requires the additions in our pending ditto-blossom
+upstream PR. This repository's `flake.lock` pins an exact revision containing
+those changes, which NixOS deployments can build reproducibly. These additions
+are not yet an upstream release, and a separately maintained fork has not been
+established as the supported distribution.
+
+For non-NixOS deployments, this currently means building that revision yourself;
+there is not yet a released installation path for these additions. If you need
+a released server instead, assess the [reference server](#use-the-reference-server)
+or an [external provider](#use-an-external-provider) against your retention needs.
+
+The settings below protect ngit-grasp's ownership claims from automatic expiry,
+then allow cleanup after ngit-grasp releases them. This connects the server's
+storage lifecycle to ngit-grasp's repository retention policy. Import the pinned
+revision's `nixosModules.default` and add a service alongside ngit-grasp:
 
 ```nix
 services.ditto-blossom.repository-keeper = {
