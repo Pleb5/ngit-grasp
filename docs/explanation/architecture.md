@@ -563,6 +563,11 @@ pub struct Purgatory {
      pass while already-running work drains naturally
    - Linux services read their cgroup v2 constraints and pressure counters;
      other environments fall back to processor count and healthy-window growth
+   - The 90% `memory.high` occupancy check discounts clean inactive file cache,
+     so completed scans do not keep background work throttled merely by warming
+     the cache. Dirty/writeback pages remain counted; new memory-high events and
+     CPU throttling still signal pressure. Missing cache counters grant no
+     discount. Blossom retention uses the same resource probe.
    - Existing per-domain limits remain responsible for being polite to each
      remote server
    - The probe and pressure gate prevent a cold sync spanning many domains from

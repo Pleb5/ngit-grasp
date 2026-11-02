@@ -97,6 +97,7 @@ struct ResourceSnapshot {
     throttled_usec: u64,
     memory_high_events: u64,
     memory_current: u64,
+    clean_inactive_file: u64,
     memory_high: Option<u64>,
 }
 
@@ -117,10 +118,25 @@ impl ResourceSnapshot {
     fn pressured_since(self, previous: Self) -> bool {
         self.throttled_usec > previous.throttled_usec
             || self.memory_high_events > previous.memory_high_events
-            || self
-                .memory_high
-                .is_some_and(|high| high > 0 && self.memory_current >= high * 9 / 10)
+            || self.memory_high.is_some_and(|high| {
+                high > 0
+                    && self.memory_current.saturating_sub(self.clean_inactive_file) >= high * 9 / 10
+            })
     }
+}
+
+/// Inactive file cache can remain charged after a scan without constraining
+/// new work. Keep dirty/writeback pages in the estimate: reclaiming them may
+/// require I/O. Missing counters conservatively grant no cache discount.
+fn clean_inactive_file(memory_stat: &str) -> u64 {
+    let (Some(inactive), Some(dirty), Some(writeback)) = (
+        named_stat(memory_stat, "inactive_file"),
+        named_stat(memory_stat, "file_dirty"),
+        named_stat(memory_stat, "file_writeback"),
+    ) else {
+        return 0;
+    };
+    inactive.saturating_sub(dirty.saturating_add(writeback))
 }
 
 #[cfg(target_os = "linux")]
@@ -139,6 +155,9 @@ fn cgroup_resource_snapshot() -> Option<ResourceSnapshot> {
     let memory_events = std::fs::read_to_string(directory.join("memory.events")).ok()?;
     let memory_high_events = named_stat(&memory_events, "high").unwrap_or(0);
     let memory_current = read_u64(directory.join("memory.current")).unwrap_or(0);
+    let clean_inactive_file = std::fs::read_to_string(directory.join("memory.stat"))
+        .map(|stat| clean_inactive_file(&stat))
+        .unwrap_or(0);
     let memory_high = std::fs::read_to_string(directory.join("memory.high"))
         .ok()
         .and_then(|value| value.trim().parse().ok());
@@ -146,6 +165,7 @@ fn cgroup_resource_snapshot() -> Option<ResourceSnapshot> {
         throttled_usec,
         memory_high_events,
         memory_current,
+        clean_inactive_file,
         memory_high,
     })
 }
@@ -1237,6 +1257,7 @@ mod tests {
             throttled_usec: 10,
             memory_high_events: 2,
             memory_current: 50,
+            clean_inactive_file: 0,
             memory_high: Some(100),
         };
         assert!(!previous.pressured_since(previous));
@@ -1250,6 +1271,77 @@ mod tests {
             ..previous
         }
         .pressured_since(previous));
+    }
+
+    #[test]
+    fn inactive_cache_does_not_pin_background_work_at_pressure_limit() {
+        let before_scan = ResourceSnapshot {
+            memory_current: 20,
+            memory_high: Some(100),
+            ..Default::default()
+        };
+        let after_scan = ResourceSnapshot {
+            memory_current: 99,
+            clean_inactive_file: 79,
+            ..before_scan
+        };
+        assert!(!after_scan.pressured_since(before_scan));
+        assert!(!after_scan.pressured_since(after_scan));
+        // Anonymous/active memory still triggers the occupancy threshold.
+        assert!(ResourceSnapshot {
+            memory_current: 169,
+            ..after_scan
+        }
+        .pressured_since(after_scan));
+        // Cache discounting must not hide actual kernel pressure events.
+        assert!(ResourceSnapshot {
+            memory_high_events: 1,
+            ..after_scan
+        }
+        .pressured_since(after_scan));
+        assert!(ResourceSnapshot {
+            throttled_usec: 1,
+            ..after_scan
+        }
+        .pressured_since(after_scan));
+    }
+
+    #[test]
+    fn dirty_and_writeback_cache_remain_in_memory_pressure_estimate() {
+        let stat = "inactive_file 80\nfile_dirty 60\nfile_writeback 15\n";
+        let snapshot = ResourceSnapshot {
+            memory_current: 99,
+            clean_inactive_file: clean_inactive_file(stat),
+            memory_high: Some(100),
+            ..Default::default()
+        };
+        assert!(snapshot.pressured_since(snapshot));
+        let clean = ResourceSnapshot {
+            clean_inactive_file: clean_inactive_file(
+                "file_writeback 0\ninactive_file 80\nfile_dirty 0\n",
+            ),
+            ..snapshot
+        };
+        assert!(!clean.pressured_since(clean));
+    }
+
+    #[test]
+    fn missing_or_invalid_cache_counters_keep_pressure_detection_conservative() {
+        for stat in [
+            "",
+            "inactive_file 80\n",
+            "inactive_file 80\nfile_dirty 0\n",
+            "inactive_file invalid\nfile_dirty 0\nfile_writeback 0\n",
+            "inactive_file 80\nfile_dirty 18446744073709551615\nfile_writeback 1\n",
+        ] {
+            let snapshot = ResourceSnapshot {
+                memory_current: 99,
+                clean_inactive_file: clean_inactive_file(stat),
+                memory_high: Some(100),
+                ..Default::default()
+            };
+            assert!(snapshot.pressured_since(snapshot), "{stat}");
+        }
     }
 
     #[test]

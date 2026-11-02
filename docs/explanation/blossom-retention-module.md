@@ -1095,6 +1095,13 @@ a ceiling, not a constant. It starts at `server_concurrency`, grows by
 503, or timeout from the keeper server or on a cgroup pressure signal, reusing the
 `ResourceSnapshot` probe from the purgatory throttle. Source hosts are not
 adaptive: a 429 from a source host parks that host for the window remainder.
+
+The shared resource probe discounts clean inactive file cache when comparing
+memory occupancy with 90% of `memory.high`. A warm cache alone must not keep
+keeper concurrency reduced indefinitely after a scan. Dirty/writeback pages
+remain counted. New memory-high events and CPU throttling still signal pressure;
+unavailable cache counters retain the conservative occupancy check. These distinctions use
+the kernel's [`memory.stat` counters](https://docs.kernel.org/admin-guide/cgroup-v2.html).
 Set `server_concurrency_max = server_concurrency` to disable adaptation.
 
 **Total source concurrency.** Per-host limits do not bound an attacker with
