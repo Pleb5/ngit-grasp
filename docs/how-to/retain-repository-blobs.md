@@ -1,9 +1,34 @@
-# Retain repository attachments with Blossom
+# Sync, retain and serve repository blobs with Blossom
 
-Enable this on a public relay to back up images attached to issues, release assets,
-and CI logs and artifacts. The relay uses a dedicated keeper key to claim blobs on
-one Blossom server. Its policy decides when to release that ownership. Private
-relays cannot enable this feature because Blossom downloads are public.
+ngit-grasp can sync, retain and serve Blossom blobs referenced by repository
+events, including release assets, CI logs and artifacts, and images and videos
+attached to issues and pull requests. It discovers eligible references, copies
+available blobs to a configured Blossom server, and claims ownership with a
+dedicated signing key (called the keeper key in ngit-grasp). Its retention policy
+controls when to release those claims. The Blossom server stores and serves the
+bytes; ngit-grasp manages their repository lifecycle.
+
+Choose either deployment:
+
+1. **Use an existing Blossom service.** Configure its public URL in ngit-grasp.
+   Clients download blobs directly from that service. Depending on its policies,
+   the operator may need to whitelist ngit-grasp's signing public key for uploads,
+   protect its ownership claims from expiry, and exempt it from upload rate limits.
+   These are separate permissions: an upload whitelist alone does not guarantee
+   retention. See [external providers](#use-an-external-provider).
+2. **Run a dedicated Blossom service at your GRASP endpoint.** Run a separate
+   backend alongside ngit-grasp, which forwards Blossom requests from the relay's
+   public URL. The existing reverse proxy handles TLS. We maintain a
+   ditto-blossom fork, pinned in `flake.lock`, with a NixOS module and ownership-based
+   retention settings that let ngit-grasp control the lifetime of its blobs.
+   Follow the shared-endpoint setup below and the
+   [Ditto configuration](#deploy-ditto-blossom).
+
+Sync and retention are optional and currently require an explicit repository
+allowlist. Forwarding can be enabled independently. Downloads are public, so
+private relays cannot enable these features. Retaining a blob does not rewrite
+its original event URL; clients can fetch its hash from the configured Blossom
+endpoint while its retention claim remains active.
 
 ## Choose the public endpoint
 
@@ -135,9 +160,12 @@ Keep secrets out of Nix expressions and the Nix store.
 
 ## Deploy ditto-blossom
 
-Use the pinned keeper-retention revision from this repository's `flake.lock`
-until the upstream feature PR lands. Import its `nixosModules.default` and add a
-service alongside ngit-grasp:
+Use our maintained ditto-blossom fork at the revision pinned in this repository's
+`flake.lock` until the upstream feature PR lands. The settings below protect
+ngit-grasp's ownership claims from automatic expiry, then allow cleanup after
+ngit-grasp releases them. This connects the server's storage lifecycle to
+ngit-grasp's repository retention policy. Import its `nixosModules.default` and
+add a service alongside ngit-grasp:
 
 ```nix
 services.ditto-blossom.repository-keeper = {
@@ -236,7 +264,10 @@ HEAD. Without listing it cannot discover unknown keeper-owned strays.
 
 The startup probe checks configured capabilities; monitor mismatch metrics and
 logs rather than assuming that an HTTP endpoint implements the ownership model.
-Choose request rates and byte budgets compatible with the provider plan.
+Choose request rates and byte budgets compatible with the provider plan. Ask the
+provider whether the keeper public key needs upload permission, a retention
+exception, or rate-limit exemption; configure each separately as needed. Signing
+an upload establishes ownership but does not by itself promise indefinite storage.
 
 ## Verify the rollout
 
