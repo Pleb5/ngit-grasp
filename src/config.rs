@@ -541,16 +541,12 @@ pub struct Config {
     pub blossom_backfill_bytes_per_hour: u64,
 
     /// Retain blobs for all hosted repositories; explicit opt-in, disabled by default.
-    #[arg(long, env = "NGIT_BLOSSOM_ALL", default_value_t = false)]
-    pub blossom_all: bool,
+    #[arg(long, env = "NGIT_BLOSSOM_SYNC_ALL", default_value_t = false)]
+    pub blossom_sync_all: bool,
 
     /// Repository selection: comma-separated npub or npub/identifier entries.
-    #[arg(long, env = "NGIT_BLOSSOM_WHITELIST", value_delimiter = ',')]
-    pub blossom_whitelist: Vec<String>,
-
-    /// Additional exact repository coordinates: 30617:<hex-pubkey>:<identifier>, comma-separated.
-    #[arg(long, env = "NGIT_BLOSSOM_REPOSITORIES", value_delimiter = ',')]
-    pub blossom_repositories: Vec<String>,
+    #[arg(long, env = "NGIT_BLOSSOM_SYNC_WHITELIST", value_delimiter = ',')]
+    pub blossom_sync_whitelist: Vec<String>,
 
     /// Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key.
     #[arg(long, env = "NGIT_BLOSSOM_KEEPER_NSEC_FILE")]
@@ -1653,9 +1649,8 @@ impl Config {
             blossom_backfill_events_per_tick: 500,
             blossom_backfill_retains_per_minute: 20,
             blossom_backfill_bytes_per_hour: 2147483648,
-            blossom_repositories: Vec::new(),
-            blossom_all: false,
-            blossom_whitelist: Vec::new(),
+            blossom_sync_all: false,
+            blossom_sync_whitelist: Vec::new(),
             blossom_keeper_nsec_file: None,
             domain: "localhost:7334".to_string(),
             base_path: "/".to_string(),

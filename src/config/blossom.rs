@@ -34,14 +34,18 @@ impl Config {
             .collect();
         let owners = self.blossom_owner_pubkeys()?;
         for address in policy.repositories.keys() {
-            let mut exact = self.clone();
-            exact.blossom_whitelist.clear();
-            exact.blossom_repositories = vec![address.clone()];
-            let parsed = exact.blossom_repository_coordinates()?;
-            let repo = parsed
-                .first()
-                .context("empty repository budget coordinate")?;
-            if self.blossom_all || owners.contains(&repo.owner) {
+            let mut parts = address.splitn(3, ':');
+            anyhow::ensure!(
+                parts.next() == Some("30617"),
+                "budget coordinate must have kind 30617"
+            );
+            let owner =
+                PublicKey::from_hex(parts.next().context("budget coordinate needs owner")?)?;
+            anyhow::ensure!(
+                parts.next().is_some_and(|id| !id.is_empty()),
+                "budget coordinate needs identifier"
+            );
+            if self.blossom_sync_all || owners.contains(&owner) {
                 repositories.insert(address.clone());
             }
         }
@@ -59,8 +63,8 @@ impl Config {
         policy.validate(&repositories)?;
         Ok(Some(policy))
     }
-    fn blossom_whitelist_entries(&self) -> Result<Vec<WhitelistEntry>> {
-        self.blossom_whitelist
+    fn blossom_sync_whitelist_entries(&self) -> Result<Vec<WhitelistEntry>> {
+        self.blossom_sync_whitelist
             .iter()
             .filter(|s| !s.trim().is_empty())
             .map(|s| {
@@ -79,7 +83,7 @@ impl Config {
     }
 
     pub fn blossom_owner_pubkeys(&self) -> Result<Vec<PublicKey>> {
-        self.blossom_whitelist_entries()?
+        self.blossom_sync_whitelist_entries()?
             .into_iter()
             .filter_map(|entry| match entry {
                 WhitelistEntry::Pubkey(npub) => {
@@ -94,47 +98,21 @@ impl Config {
     /// author's repository with the same name.
     pub fn blossom_repository_coordinates(&self) -> Result<Vec<RepoCoordinate>> {
         let mut seen = HashSet::new();
-        let mut entries = self.blossom_repositories.clone();
-        for entry in self.blossom_whitelist_entries()? {
+        let mut scopes = Vec::new();
+        for entry in self.blossom_sync_whitelist_entries()? {
             if let WhitelistEntry::Repository { npub, identifier } = entry {
                 let owner = PublicKey::from_bech32(&npub)?;
-                let address = format!("30617:{owner}:{identifier}");
-                if !entries.contains(&address) {
-                    entries.push(address);
+                if seen.insert((owner, identifier.clone())) {
+                    scopes.push(RepoCoordinate {
+                        kind: 30617,
+                        owner,
+                        identifier,
+                        hosted: false,
+                    });
                 }
             }
         }
-        entries
-            .iter()
-            .filter(|entry| !entry.trim().is_empty())
-            .map(|entry| {
-                let mut parts = entry.trim().splitn(3, ':');
-                let kind = parts.next();
-                let owner = parts
-                    .next()
-                    .context("Blossom repository needs 30617:<hex-pubkey>:<identifier>")?;
-                let identifier = parts
-                    .next()
-                    .filter(|id| !id.is_empty())
-                    .context("Blossom repository needs a nonempty identifier")?;
-                anyhow::ensure!(
-                    kind == Some("30617"),
-                    "Blossom repository coordinate must have kind 30617"
-                );
-                let owner = PublicKey::from_hex(owner)
-                    .context("Blossom repository requires a hex public key")?;
-                anyhow::ensure!(
-                    seen.insert((owner, identifier.to_owned())),
-                    "Duplicate Blossom repository coordinate"
-                );
-                Ok(RepoCoordinate {
-                    kind: 30617,
-                    owner,
-                    identifier: identifier.to_owned(),
-                    hosted: false,
-                })
-            })
-            .collect()
+        Ok(scopes)
     }
 
     pub(super) fn validate_blossom(&self) -> Result<()> {
@@ -328,10 +306,11 @@ mod tests {
         let mut cfg = Config::for_testing();
         assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
         // NixOS emits an empty environment value for the default empty list.
-        cfg.blossom_repositories = vec![String::new(), " ".into()];
+        cfg.blossom_sync_whitelist = vec![String::new(), " ".into()];
         assert!(cfg.blossom_repository_coordinates().unwrap().is_empty());
         let pk = Keys::generate().public_key();
-        cfg.blossom_repositories = vec![format!("30617:{pk}:project:subproject")];
+        cfg.blossom_sync_whitelist =
+            vec![format!("{}/project:subproject", pk.to_bech32().unwrap())];
         let scopes = cfg.blossom_repository_coordinates().unwrap();
         assert_eq!(scopes[0].owner, pk);
         assert_eq!(scopes[0].identifier, "project:subproject");
@@ -340,7 +319,7 @@ mod tests {
             format!("30618:{pk}:project"),
             format!("30617:{pk}:"),
         ] {
-            cfg.blossom_repositories = vec![invalid];
+            cfg.blossom_sync_whitelist = vec![invalid];
             assert!(cfg.validate_blossom().is_err());
         }
     }
@@ -432,17 +411,18 @@ mod tests {
     #[test]
     fn whitelist_accepts_owners_and_repositories_but_rejects_bare_names() {
         let mut cfg = Config::for_testing();
-        assert!(!cfg.blossom_all);
+        assert!(!cfg.blossom_sync_all);
         assert!(cfg.blossom_owner_pubkeys().unwrap().is_empty());
         let key = Keys::generate().public_key();
         let npub = key.to_bech32().unwrap();
-        cfg.blossom_whitelist = vec![npub.clone(), format!("{npub}/project:subproject")];
+        cfg.blossom_sync_whitelist = vec![npub.clone(), format!("{npub}/project:subproject")];
         assert_eq!(cfg.blossom_owner_pubkeys().unwrap(), vec![key]);
         let repos = cfg.blossom_repository_coordinates().unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].identifier, "project:subproject");
         assert_eq!(repos[0].owner, key);
-        cfg.blossom_repositories = vec![repos[0].address()];
+        cfg.blossom_sync_whitelist
+            .push(format!("{npub}/project:subproject"));
         assert_eq!(cfg.blossom_repository_coordinates().unwrap().len(), 1);
         for invalid in [
             "project".to_string(),
@@ -450,7 +430,7 @@ mod tests {
             format!("{npub}/"),
             format!("{npub}/a/b"),
         ] {
-            cfg.blossom_whitelist = vec![invalid];
+            cfg.blossom_sync_whitelist = vec![invalid];
             assert!(cfg.blossom_repository_coordinates().is_err());
         }
     }
@@ -462,12 +442,12 @@ mod tests {
             "ngit-grasp",
             "--domain",
             "relay.example",
-            "--blossom-all",
-            "--blossom-whitelist",
+            "--blossom-sync-all",
+            "--blossom-sync-whitelist",
             &owner,
         ])
         .unwrap();
-        assert!(cfg.blossom_all);
+        assert!(cfg.blossom_sync_all);
         assert_eq!(cfg.blossom_owner_pubkeys().unwrap().len(), 1);
     }
 
@@ -481,11 +461,11 @@ mod tests {
         let policy = format!("total_bytes=100\nmember_bytes=0\nnon_member_bytes=0\nlog_bytes=80\nartifact_bytes=20\n[default_share]\nlogs=40\nartifacts=10\n[repositories.\"30617:{key}:new\"]\nlogs=40\nartifacts=10\n");
         fs::write(&path, &policy).unwrap();
         assert!(cfg.blossom_budget_policy().is_err());
-        cfg.blossom_whitelist = vec![key.to_bech32().unwrap()];
+        cfg.blossom_sync_whitelist = vec![key.to_bech32().unwrap()];
         assert!(cfg.blossom_budget_policy().is_ok());
-        cfg.blossom_whitelist = vec![Keys::generate().public_key().to_bech32().unwrap()];
+        cfg.blossom_sync_whitelist = vec![Keys::generate().public_key().to_bech32().unwrap()];
         assert!(cfg.blossom_budget_policy().is_err());
-        cfg.blossom_all = true;
+        cfg.blossom_sync_all = true;
         assert!(cfg.blossom_budget_policy().is_ok());
         fs::write(&path, policy.replace("logs=40", "logs=81")).unwrap();
         assert!(cfg.blossom_budget_policy().is_err());
@@ -499,7 +479,10 @@ mod tests {
         assert!(cfg.blossom_budget_policy().unwrap().is_none());
         cfg.blossom_budget_file = Some(path.clone());
         let key = Keys::generate().public_key();
-        cfg.blossom_repositories = vec![format!("30617:{key}:a"), format!("30617:{key}:b")];
+        cfg.blossom_sync_whitelist = vec![
+            format!("{}/a", key.to_bech32().unwrap()),
+            format!("{}/b", key.to_bech32().unwrap()),
+        ];
         let valid = "total_bytes=100\nmember_bytes=0\nnon_member_bytes=0\nlog_bytes=80\nartifact_bytes=20\n[default_share]\nlogs=40\nartifacts=10\n";
         fs::write(&path, valid).unwrap();
         assert!(cfg.blossom_budget_policy().unwrap().is_some());

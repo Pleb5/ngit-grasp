@@ -573,10 +573,9 @@ Blossom server. The keeper-only retention above does not depend on any of this.
 Each is independently reviewable and should land with its tests and
 documentation.
 
-Repository selection is an additional deployment control. The original
-`NGIT_BLOSSOM_REPOSITORIES` exact-coordinate list remains supported. Since
-2026-11-02, `NGIT_BLOSSOM_WHITELIST` also accepts `npub` and `npub/identifier`,
-and `NGIT_BLOSSOM_ALL=true` explicitly selects all hosted repositories, including
+Repository selection is an additional deployment control.
+`NGIT_BLOSSOM_SYNC_WHITELIST` accepts `npub` and `npub/identifier`,
+and `NGIT_BLOSSOM_SYNC_ALL=true` explicitly selects all hosted repositories, including
 future ones. All mode defaults to false; empty lists otherwise retain nothing.
 Every mode retains hosting and confirmed-maintainer checks. Removing selection
 or ending hosting ends that repository's retention reasons; another eligible

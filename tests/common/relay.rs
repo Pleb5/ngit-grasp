@@ -105,7 +105,7 @@ pub struct BlossomOptions {
     pub data_path: PathBuf,
     pub server_url: String,
     pub keeper_keys: Keys,
-    pub repositories: Vec<String>,
+    pub sync_whitelist: Vec<String>,
     pub budget_file: Option<PathBuf>,
 }
 
@@ -937,7 +937,10 @@ impl TestRelay {
                     "NGIT_BLOSSOM_KEEPER_NSEC",
                     blossom.keeper_keys.secret_key().to_bech32().unwrap(),
                 )
-                .env("NGIT_BLOSSOM_REPOSITORIES", blossom.repositories.join(","))
+                .env(
+                    "NGIT_BLOSSOM_SYNC_WHITELIST",
+                    blossom.sync_whitelist.join(","),
+                )
                 .env("NGIT_BLOSSOM_TICK_INTERVAL_SECS", "1")
                 .env("NGIT_BLOSSOM_SERVER_PER_MINUTE", "10000");
         }

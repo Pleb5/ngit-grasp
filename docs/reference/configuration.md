@@ -1930,9 +1930,8 @@ maintainers/members and other authors.
 | `NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK` | `500` | Historical events scanned per tick; zero is unlimited. |
 | `NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE` | `20` | Backfill retain operations per minute; zero is unlimited. |
 | `NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR` | `2147483648` | Backfill bytes admitted per hour; zero is unlimited. |
-| `NGIT_BLOSSOM_ALL` | `false` | Select all hosted repositories for Blossom retention. |
-| `NGIT_BLOSSOM_WHITELIST` | `` | Comma-separated `npub` (all repositories by that owner) or `npub/identifier` entries. Bare identifiers are rejected. |
-| `NGIT_BLOSSOM_REPOSITORIES` | `` | Additional exact repository coordinates: `30617:<hex-pubkey>:<identifier>`, comma-separated. |
+| `NGIT_BLOSSOM_SYNC_ALL` | `false` | Select all hosted repositories for Blossom retention. |
+| `NGIT_BLOSSOM_SYNC_WHITELIST` | `` | Comma-separated `npub` (all repositories by that owner) or `npub/identifier` entries. Bare identifiers are rejected. |
 | `NGIT_BLOSSOM_KEEPER_NSEC_FILE` | `` | Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key. |
 
 `NGIT_BLOSSOM_KEEPER_NSEC` accepts a dedicated keeper nsec, never the relay owner
@@ -1954,21 +1953,20 @@ set `blossomKeeperNsecFile` to load it through systemd credentials.
 
 ### Repository selection
 
-`NGIT_BLOSSOM_WHITELIST` accepts owners (`npub`) and exact repositories
-(`npub/identifier`). It combines with the existing coordinate-based
-`NGIT_BLOSSOM_REPOSITORIES` list. `NGIT_BLOSSOM_ALL=true` selects every hosted
+`NGIT_BLOSSOM_SYNC_WHITELIST` accepts owners (`npub`) and exact repositories
+(`npub/identifier`). `NGIT_BLOSSOM_SYNC_ALL=true` selects every hosted
 repository, including future ones; it defaults to false. Empty lists with all
 mode disabled select nothing. Every mode still requires the repository to list
 this relay in its clone and relay URLs. This selects repository owners, not event
-authors. The NixOS options are `blossomWhitelist`, `blossomRepositories` and
-`blossomAll`. Changing selections on restart resets historical scanning; removal
+authors. The NixOS options are `blossomSyncWhitelist` and
+`blossomSyncAll`. Changing selections on restart resets historical scanning; removal
 of eligibility releases otherwise unneeded claims during lifecycle processing.
 
 ### Fair CI budgets
 
 Set `NGIT_BLOSSOM_BUDGET_FILE` (NixOS `blossomBudgetFile`) to a TOML file to
 replace the legacy shared member/non-member pools with four finite categories.
-For example, with two repositories in `NGIT_BLOSSOM_REPOSITORIES`:
+For example, with two repositories in `NGIT_BLOSSOM_SYNC_WHITELIST`:
 
 ```toml
 total_bytes = 1073741824

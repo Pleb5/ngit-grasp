@@ -256,22 +256,16 @@ let
         description = "Backfill bytes admitted per hour; zero is unlimited.";
       };
 
-      blossomAll = mkOption {
+      blossomSyncAll = mkOption {
         type = types.bool;
         default = false;
         description = "Retain blobs for all hosted repositories; explicit opt-in, disabled by default.";
       };
 
-      blossomWhitelist = mkOption {
+      blossomSyncWhitelist = mkOption {
         type = types.listOf types.str;
         default = [ ];
         description = "Repository selection: npub or npub/identifier entries.";
-      };
-
-      blossomRepositories = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = "Additional exact repository coordinates: 30617:<hex-pubkey>:<identifier>.";
       };
 
       blossomKeeperNsecFile = mkOption {
@@ -873,9 +867,8 @@ let
       NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK = toString cfg.blossomBackfillEventsPerTick;
       NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE = toString cfg.blossomBackfillRetainsPerMinute;
       NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR = toString cfg.blossomBackfillBytesPerHour;
-      NGIT_BLOSSOM_ALL = boolToString cfg.blossomAll;
-      NGIT_BLOSSOM_WHITELIST = concatStringsSep "," cfg.blossomWhitelist;
-      NGIT_BLOSSOM_REPOSITORIES = concatStringsSep "," cfg.blossomRepositories;
+      NGIT_BLOSSOM_SYNC_ALL = boolToString cfg.blossomSyncAll;
+      NGIT_BLOSSOM_SYNC_WHITELIST = concatStringsSep "," cfg.blossomSyncWhitelist;
       NGIT_DOMAIN = cfg.domain;
       NGIT_BASE_PATH = cfg.basePath;
       NGIT_BIND_ADDRESS = "${cfg.bindAddress}:${toString cfg.port}";

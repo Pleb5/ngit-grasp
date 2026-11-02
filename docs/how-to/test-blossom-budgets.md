@@ -1,7 +1,7 @@
 # Test fair Blossom budgets on a production canary
 
 Use two disposable repositories owned by a test signer and explicitly listed in
-`NGIT_BLOSSOM_REPOSITORIES`. Enable the budget policy only on the canary relay.
+`NGIT_BLOSSOM_SYNC_WHITELIST`. Enable the budget policy only on the canary relay.
 Keep the dedicated keeper key and retention index across deployment and restart.
 
 First run the local relay/ditto integration regression from the development shell:

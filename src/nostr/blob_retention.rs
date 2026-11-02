@@ -99,7 +99,7 @@ impl RelayBlobRetention {
             &retention,
             &scopes,
             &owners,
-            config.blossom_all,
+            config.blossom_sync_all,
             Timestamp::now(),
         )
         .await?;
@@ -160,7 +160,7 @@ impl RelayBlobRetention {
     }
 
     fn scope_selected(&self, scope: &RepoCoordinate) -> bool {
-        self.config.blossom_all
+        self.config.blossom_sync_all
             || self.owners.contains(&scope.owner)
             || self
                 .scopes
@@ -175,7 +175,7 @@ impl RelayBlobRetention {
         coordinates: &HashSet<String>,
     ) -> anyhow::Result<Vec<RepoCoordinate>> {
         let mut scopes = self.scopes.clone();
-        if self.config.blossom_all || !self.owners.is_empty() {
+        if self.config.blossom_sync_all || !self.owners.is_empty() {
             let identifiers: HashSet<_> = coordinates
                 .iter()
                 .filter_map(|value| {
@@ -212,7 +212,7 @@ impl RelayBlobRetention {
     /// Resolve repository relationships from accepted/provisional events only.
     /// An arbitrary unaccepted event cannot lend an opted-in repository's scope.
     async fn context(&self, event: &Event) -> anyhow::Result<EventContext> {
-        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_all {
+        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_sync_all {
             return Ok(EventContext {
                 author_role: AuthorRole::Other,
                 repositories: Vec::new(),
@@ -543,7 +543,7 @@ impl RelayBlobRetention {
         let Some(cursor) = self.retention.backfill_cursor().await? else {
             return Ok(());
         };
-        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_all {
+        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_sync_all {
             self.retention.backfill_apply(Vec::new(), None).await?;
             return Ok(());
         }
@@ -780,8 +780,8 @@ mod tests {
         let mut config = Config::for_testing();
         config.blossom_enabled = true;
         config.blossom_backfill_events_per_tick = 2;
-        config.blossom_repositories = if enabled {
-            vec![format!("30617:{owner}:repo")]
+        config.blossom_sync_whitelist = if enabled {
+            vec![format!("{}/repo", owner.to_bech32().unwrap())]
         } else {
             Vec::new()
         };
@@ -906,7 +906,7 @@ mod tests {
             let owner = Keys::generate();
             let other = Keys::generate();
             let mut adapter = fixture(owner.public_key(), false).await;
-            adapter.config.blossom_all = all;
+            adapter.config.blossom_sync_all = all;
             if !all {
                 adapter.owners = vec![owner.public_key()];
             }
@@ -958,7 +958,7 @@ mod tests {
             adapter.database.save_event(&ann).await.unwrap();
             adapter.refresh(event.id).await.unwrap();
             assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
-            adapter.config.blossom_all = false;
+            adapter.config.blossom_sync_all = false;
             adapter.owners.clear();
             adapter.refresh(event.id).await.unwrap();
             assert!(adapter
@@ -1003,7 +1003,7 @@ mod tests {
         for all in [false, true] {
             let owner = Keys::generate();
             let mut adapter = fixture(owner.public_key(), false).await;
-            adapter.config.blossom_all = all;
+            adapter.config.blossom_sync_all = all;
             adapter.owners = if all {
                 vec![]
             } else {
@@ -1022,7 +1022,7 @@ mod tests {
                 .unwrap();
             assert!(!adapter.has_existing_hosted_scope(event.id).await.unwrap());
             adapter.database.save_event(&ann).await.unwrap();
-            adapter.config.blossom_all = false;
+            adapter.config.blossom_sync_all = false;
             adapter.owners.clear();
             assert!(!adapter.has_existing_hosted_scope(event.id).await.unwrap());
         }

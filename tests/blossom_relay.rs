@@ -26,7 +26,7 @@ async fn opted_in_issue_survives_restart_and_releases_its_deleted_attachment() {
         server_url: server.url.to_string(),
         keeper_keys: keeper.clone(),
         budget_file: None,
-        repositories: vec![format!("30617:{}:repo", owner.public_key())],
+        sync_whitelist: vec![format!("{}/repo", owner.public_key().to_bech32().unwrap())],
     })
     .await;
     let (_announcement, _repository) =
@@ -136,7 +136,7 @@ async fn hosted_repository_with_empty_opt_in_list_does_not_claim_attachments() {
         server_url: server.url.to_string(),
         keeper_keys: keeper.clone(),
         budget_file: None,
-        repositories: Vec::new(),
+        sync_whitelist: Vec::new(),
     })
     .await;
     let (_announcement, _repository) =
@@ -188,7 +188,10 @@ async fn fair_ci_budgets_verify_provenance_evict_old_borrowing_and_survive_resta
         data_path: data.path().to_path_buf(),
         server_url: server.url.to_string(),
         keeper_keys: keeper.clone(),
-        repositories: vec![address("a"), address("b")],
+        sync_whitelist: ["a", "b"]
+            .iter()
+            .map(|repo| format!("{}/{repo}", owner.public_key().to_bech32().unwrap()))
+            .collect(),
         budget_file: Some(budget),
     })
     .await;
@@ -368,7 +371,7 @@ async fn ci_individual_manifest_copies_external_files_and_releases_after_restart
         data_path: data.path().to_path_buf(),
         server_url: server.url.to_string(),
         keeper_keys: keeper.clone(),
-        repositories: vec![address.clone()],
+        sync_whitelist: vec![format!("{}/site", owner.public_key().to_bech32().unwrap())],
         budget_file: Some(budget),
     })
     .await;

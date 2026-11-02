@@ -127,13 +127,13 @@ credentials, retention keys, or client tokens are added or replaced by forwardin
 
 ## Start with one repository
 
-Keep retention disabled until the keeper server is ready. Select exact repository
-coordinates, including the owner's **hex** public key:
+Keep retention disabled until the keeper server is ready. Select repositories
+using the owner's **npub** and repository identifier:
 
 ```sh
 NGIT_BLOSSOM_ENABLED=true
 NGIT_BLOSSOM_SERVER_URL=https://blossom.example.com/
-NGIT_BLOSSOM_REPOSITORIES=30617:<owner-hex>:<repository-identifier>
+NGIT_BLOSSOM_SYNC_WHITELIST=npub1<owner>/<repository-identifier>
 NGIT_BLOSSOM_TOTAL_MEMBER_BYTES=1073741824
 NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES=268435456
 NGIT_BLOSSOM_KEEPER_NSEC_FILE=/run/credentials/ngit-grasp/keeper.nsec
@@ -143,14 +143,13 @@ You can instead select all repositories by an owner, or one repository using the
 same `npub/identifier` notation as the relay's repository whitelist:
 
 ```sh
-NGIT_BLOSSOM_WHITELIST=npub1<owner>,npub1<another-owner>/project
+NGIT_BLOSSOM_SYNC_WHITELIST=npub1<owner>,npub1<another-owner>/project
 ```
 
-To explicitly opt in every hosted repository, use `NGIT_BLOSSOM_ALL=true`.
-It defaults to `false`. NixOS exposes `blossomWhitelist = [ "npub1<owner>" ];`
-and `blossomAll = true;` respectively. The existing `blossomRepositories` /
-`NGIT_BLOSSOM_REPOSITORIES` coordinate list remains supported and combines with
-the whitelist. Empty lists with `blossomAll = false` retain nothing. Bare
+To explicitly opt in every hosted repository, use `NGIT_BLOSSOM_SYNC_ALL=true`.
+It defaults to `false`. NixOS exposes `blossomSyncWhitelist = [ "npub1<owner>" ];`
+and `blossomSyncAll = true;` respectively. An empty whitelist with
+`blossomSyncAll = false` retains nothing. Bare
 identifiers are rejected; owner selection refers to the repository owner, not
 the author of each attachment or CI event.
 
@@ -229,7 +228,7 @@ services.ditto-blossom.repository-keeper = {
 services.ngit-grasp.my-relay = {
   blossomEnabled = true;
   blossomServerUrl = "https://blossom.example.com/";
-  blossomRepositories = [ "30617:${repositoryOwnerHex}:my-repo" ];
+  blossomSyncWhitelist = [ "${repositoryOwnerNpub}/my-repo" ];
   blossomKeeperNsecFile = "/persistent/secrets/blossom-keeper.nsec";
   blossomServerHashShortCircuit = true;
   blossomServerList = true;
@@ -333,7 +332,7 @@ and the [retention design](../explanation/blossom-retention-design.md).
 
 ## Drain retained blobs before disabling
 
-Set `NGIT_BLOSSOM_ALL=false` and clear both repository selection lists while
+Set `NGIT_BLOSSOM_SYNC_ALL=false` and clear the sync whitelist while
 leaving retention enabled. Wait for the
 census and release queue to drain, then disable the module if desired. Disabling
 retention immediately stops lifecycle processing; it does not release keeper
