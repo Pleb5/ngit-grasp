@@ -230,6 +230,7 @@ impl View<'_> {
         // had a turn. Successfully admitted entries disappear on the next peek.
         let mut recent = waiting;
         recent.append(&mut attempted);
+        recent.sort_by_key(|item| !item.live);
         Ok(PendingPage {
             recent,
             hashes: hashes.into_iter().collect(),

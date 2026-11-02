@@ -1171,7 +1171,9 @@ also enter bounded durable scheduling queues. Up to four of the eight budget
 admissions per tick come from this queue; the full-index cursor receives the
 remaining slots. Ready recent manifests receive up to three consecutive turns,
 with every fourth turn reserved for the historical cursor. Failed attempts
-rotate behind other recent work. The queues are scheduling hints, capped at
+rotate behind other work in their queue. Live references and children of recent
+live manifests stay ahead of children discovered by historical expansion;
+historical children cannot displace live hints when a queue is full. The queues are scheduling hints, capped at
 1024 references each; overflow and legacy rows remain recoverable through the
 full-index scans. Authorization refresh peeks at the same candidates before the
 sweep, and all normal lifecycle, authorization, and budget checks still apply.

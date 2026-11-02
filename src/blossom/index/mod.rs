@@ -850,7 +850,7 @@ impl<'a> Tx<'a> {
             self.put_blob(&blob)?;
             self.write_reference(old.as_ref(), &new)?;
             if origin == WorkOrigin::Live {
-                self.prioritize_reference(&new)?;
+                self.prioritize_reference(&new, true)?;
             }
             match touched.iter_mut().find(|(touched, _)| *touched == sha) {
                 Some(entry) => entry.1 |= restored,

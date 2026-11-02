@@ -1510,7 +1510,9 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
    for the historical cursor. A separate 1024-reference queue tracks recent
    incomplete manifests through admission and transfer. It receives three of
    every four expansion turns; the historical cursor receives the fourth and
-   any unused turns. Queues rotate failed attempts, survive restart, and fall
+   any unused turns. Live parents and their children take precedence over
+   historical manifest children, including during retry rotation and overflow.
+   Queues rotate failed attempts, survive restart, and fall
    back to full-index scanning on overflow. These hints do not grant retention:
    the adapter still refreshes the selected event's authority, and expansion
    and admission still require current lifecycle and authorization checks.

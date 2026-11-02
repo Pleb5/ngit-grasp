@@ -76,12 +76,13 @@ impl View<'_> {
         let mut recent = entries[examined..].to_vec();
         // Failed fetches and invalid manifests must not monopolize this lane.
         if let Some(parent) = &selected {
-            let selected = recent::RecentReference {
-                hash: parent.sha256,
-                event: parent.event_id,
-            };
-            retained.retain(|item| *item != selected);
-            retained.push(selected);
+            if let Some(position) = retained
+                .iter()
+                .position(|item| item.hash == parent.sha256 && item.event == parent.event_id)
+            {
+                let item = retained.remove(position);
+                retained.push(item);
+            }
         }
         recent.extend(retained);
         // One in four ticks is reserved for historical manifests, even under
@@ -173,8 +174,11 @@ impl Index {
                 children.push(child);
             }
             tx.record(&children, now, WorkOrigin::Backfill)?;
+            let live_parent = tx.view().recent(recent::MANIFEST)?.iter().any(|item| {
+                item.hash == parent.sha256 && item.event == parent.event_id && item.live
+            });
             for child in &children {
-                tx.prioritize_reference(child)?;
+                tx.prioritize_reference(child, live_parent)?;
             }
             let mut new = parent.clone();
             let expansion = new.manifest.as_mut().expect("selected manifest");

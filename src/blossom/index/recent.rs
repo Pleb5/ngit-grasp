@@ -10,6 +10,8 @@ const CAPACITY: usize = 1024;
 pub(super) struct RecentReference {
     pub hash: Sha256,
     pub event: EventId,
+    #[serde(default)]
+    pub live: bool,
 }
 
 impl View<'_> {
@@ -19,28 +21,59 @@ impl View<'_> {
 }
 
 impl Tx<'_> {
-    fn enqueue_recent(&mut self, queue: &str, reference: &Reference) -> anyhow::Result<()> {
+    fn enqueue_recent(
+        &mut self,
+        queue: &str,
+        reference: &Reference,
+        live: bool,
+    ) -> anyhow::Result<()> {
         let item = RecentReference {
             hash: reference.sha256,
             event: reference.event_id,
+            live,
         };
         let mut entries = self.view().recent(queue)?;
-        if entries.contains(&item) {
-            return Ok(());
+        if let Some(position) = entries
+            .iter()
+            .position(|old| old.hash == item.hash && old.event == item.event)
+        {
+            if entries[position].live || !live {
+                return Ok(());
+            }
+            entries.remove(position);
         }
         if entries.len() >= CAPACITY {
-            entries.remove(0);
+            if let Some(position) = entries.iter().position(|old| !old.live) {
+                entries.remove(position);
+            } else if live {
+                entries.remove(0);
+            } else {
+                // Historical expansion cannot evict a live scheduling hint.
+                return Ok(());
+            }
         }
-        entries.push(item);
+        let position = if live {
+            entries
+                .iter()
+                .position(|old| !old.live)
+                .unwrap_or(entries.len())
+        } else {
+            entries.len()
+        };
+        entries.insert(position, item);
         self.put_meta(queue, &entries)
     }
 
-    pub(super) fn prioritize_reference(&mut self, reference: &Reference) -> anyhow::Result<()> {
+    pub(super) fn prioritize_reference(
+        &mut self,
+        reference: &Reference,
+        live: bool,
+    ) -> anyhow::Result<()> {
         if self.policy.budget.is_some() {
-            self.enqueue_recent(BUDGET, reference)?;
+            self.enqueue_recent(BUDGET, reference, live)?;
         }
         if reference.manifest.as_ref().is_some_and(|m| !m.complete) {
-            self.enqueue_recent(MANIFEST, reference)?;
+            self.enqueue_recent(MANIFEST, reference, live)?;
         }
         Ok(())
     }
@@ -132,6 +165,22 @@ mod tests {
             })
             .await
             .unwrap();
+        // Historical manifests can generate a large child-admission queue.
+        // Fresh parents and their children must bypass that queue as well.
+        let historical_children: Vec<_> = (0..128).map(|n| reference(192, n)).collect();
+        index
+            .record(historical_children.clone(), now, WorkOrigin::Backfill)
+            .await
+            .unwrap();
+        index
+            .write(move |tx| {
+                for child in &historical_children {
+                    tx.prioritize_reference(child, false)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         let mut parent = reference(1, 0);
         parent.manifest = Some(manifest::Expansion {
             count: Some(1),
@@ -147,10 +196,11 @@ mod tests {
         drop(index);
         let index = Index::new(store, policy());
         for _ in 0..2 {
-            assert_eq!(
-                index.pending_budget_events(now, 16).await.unwrap(),
-                vec![parent.event_id]
-            );
+            assert!(index
+                .pending_budget_events(now, 16)
+                .await
+                .unwrap()
+                .contains(&parent.event_id));
         }
         assert!(index
             .budget_candidates(parent.sha256, now)
@@ -165,10 +215,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            index.pending_budget_hashes(now, 16).await.unwrap(),
-            vec![parent.sha256]
-        );
+        assert!(index
+            .pending_budget_hashes(now, 16)
+            .await
+            .unwrap()
+            .contains(&parent.sha256));
         assert_eq!(
             index.admit_budget(parent.sha256, 1, now).await.unwrap().0,
             budget::BudgetAdmission::Admitted
@@ -197,10 +248,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            index.pending_budget_hashes(now, 16).await.unwrap(),
-            vec![child]
-        );
+        assert!(index
+            .pending_budget_hashes(now, 16)
+            .await
+            .unwrap()
+            .contains(&child));
         assert_eq!(
             index.admit_budget(child, 1, now).await.unwrap().0,
             budget::BudgetAdmission::Admitted
@@ -328,6 +380,37 @@ mod tests {
     async fn recent_work_bypasses_history_lmdb() {
         let dir = tempfile::tempdir().unwrap();
         exercise(Arc::new(lmdb::LmdbIndex::open_lmdb(dir.path()).unwrap())).await;
+    }
+
+    #[tokio::test]
+    async fn historical_children_cannot_displace_live_hints() {
+        let index = Index::new(Arc::new(memory::MemoryIndex::new()), policy());
+        index
+            .write(|tx| {
+                tx.prioritize_reference(&reference(1, 0), true)?;
+                for n in 0..1100 {
+                    tx.prioritize_reference(&reference(2, n), false)?;
+                }
+                let entries = tx.view().recent(BUDGET)?;
+                assert_eq!(entries.len(), CAPACITY);
+                assert_eq!(entries[0].hash, reference(1, 0).sha256);
+                // A new live observation promotes a previously historical hint.
+                tx.prioritize_reference(&reference(2, 1000), true)?;
+                let entries = tx.view().recent(BUDGET)?;
+                assert_eq!(entries.len(), CAPACITY);
+                assert_eq!(entries[1].hash, reference(2, 1000).sha256);
+                assert!(entries[1].live);
+                assert_eq!(
+                    entries
+                        .iter()
+                        .filter(|item| item.hash == reference(2, 1000).sha256)
+                        .count(),
+                    1
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
