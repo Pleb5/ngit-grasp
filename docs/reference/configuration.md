@@ -1897,7 +1897,7 @@ maintainers/members and other authors.
 | `NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES` | `2147483648` | Maximum streamed request body (2 GiB); positive and must fit usize. CLI: `--blossom-proxy-max-body-bytes`; NixOS: `blossomProxyMaxBodyBytes`. |
 | `NGIT_BLOSSOM_PROXY_CONCURRENCY` | `32` | Maximum simultaneous forwarded requests including response streams; positive. Excess returns 503. CLI: `--blossom-proxy-concurrency`; NixOS: `blossomProxyConcurrency`. |
 | `NGIT_BLOSSOM_PROXY_TIMEOUT_SECS` | `300` | Total request/response deadline, 1–86400 seconds. CLI: `--blossom-proxy-timeout-secs`; NixOS: `blossomProxyTimeoutSecs`. |
-| `NGIT_BLOSSOM_ENABLED` | `false` | Enable repository-scoped Blossom retention (requires explicit repositories). |
+| `NGIT_BLOSSOM_ENABLED` | `false` | Enable repository-scoped Blossom retention (requires a repository selection). |
 | `NGIT_BLOSSOM_SERVER_URL` | `` | Keeper Blossom server base URL. |
 | `NGIT_BLOSSOM_RELEASE_STRAYS` | `true` | Release keeper-owned blobs missing from the retention index after the stray grace period. |
 | `NGIT_BLOSSOM_AUTH_SERVER` | `` | Override the hostname in Blossom authorization server tags. |
@@ -1930,7 +1930,9 @@ maintainers/members and other authors.
 | `NGIT_BLOSSOM_BACKFILL_EVENTS_PER_TICK` | `500` | Historical events scanned per tick; zero is unlimited. |
 | `NGIT_BLOSSOM_BACKFILL_RETAINS_PER_MINUTE` | `20` | Backfill retain operations per minute; zero is unlimited. |
 | `NGIT_BLOSSOM_BACKFILL_BYTES_PER_HOUR` | `2147483648` | Backfill bytes admitted per hour; zero is unlimited. |
-| `NGIT_BLOSSOM_REPOSITORIES` | `` | Exact repository coordinates to retain: 30617:<hex-pubkey>:<identifier>, comma-separated; empty retains nothing. |
+| `NGIT_BLOSSOM_ALL` | `false` | Select all hosted repositories for Blossom retention. |
+| `NGIT_BLOSSOM_WHITELIST` | `` | Comma-separated `npub` (all repositories by that owner) or `npub/identifier` entries. Bare identifiers are rejected. |
+| `NGIT_BLOSSOM_REPOSITORIES` | `` | Additional exact repository coordinates: `30617:<hex-pubkey>:<identifier>`, comma-separated. |
 | `NGIT_BLOSSOM_KEEPER_NSEC_FILE` | `` | Dedicated keeper secret key file; otherwise use a systemd credential, environment or persistent generated key. |
 
 `NGIT_BLOSSOM_KEEPER_NSEC` accepts a dedicated keeper nsec, never the relay owner
@@ -1949,6 +1951,18 @@ networking, reserved routes, streaming limits and authorization behavior.
 `NGIT_BLOSSOM_KEEPER_NSEC_FILE`, then a generated private key in the relay data
 directory. Preserve this key and the retention index across restarts. In NixOS,
 set `blossomKeeperNsecFile` to load it through systemd credentials.
+
+### Repository selection
+
+`NGIT_BLOSSOM_WHITELIST` accepts owners (`npub`) and exact repositories
+(`npub/identifier`). It combines with the existing coordinate-based
+`NGIT_BLOSSOM_REPOSITORIES` list. `NGIT_BLOSSOM_ALL=true` selects every hosted
+repository, including future ones; it defaults to false. Empty lists with all
+mode disabled select nothing. Every mode still requires the repository to list
+this relay in its clone and relay URLs. This selects repository owners, not event
+authors. The NixOS options are `blossomWhitelist`, `blossomRepositories` and
+`blossomAll`. Changing selections on restart resets historical scanning; removal
+of eligibility releases otherwise unneeded claims during lifecycle processing.
 
 ### Fair CI budgets
 
@@ -1974,7 +1988,13 @@ artifacts = 134217728
 ```
 
 All values are bytes. Category caps must sum to no more than `total_bytes`,
-and opted-in repositories' protected shares must fit each CI category. Zero
+and explicitly listed repositories' protected shares must fit each CI category.
+Owner/all selections have an open-ended repository count: default shares apply
+to newly eligible repositories, with each default share bounded by its category
+cap. Overrides must match the selection and their shares are validated at startup.
+Shares do not reserve disk space. If dynamically discovered repositories fill
+the category while each is below its protected share, new admission can be
+refused; global caps and eviction protections remain enforced. Zero
 category capacity disables new admission; zero repository share allows borrowing
 without protected capacity. Changes take effect on restart. The file must be
 readable by the service and no larger than 1 MiB; it contains no secrets.

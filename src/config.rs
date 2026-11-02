@@ -347,7 +347,7 @@ pub struct Config {
     #[arg(long, env = "NGIT_BLOSSOM_PROXY_TIMEOUT_SECS", default_value_t = 300)]
     pub blossom_proxy_timeout_secs: u64,
 
-    /// Enable repository-scoped Blossom retention (requires explicit repositories).
+    /// Enable repository-scoped Blossom retention (requires a repository selection).
     #[arg(long, env = "NGIT_BLOSSOM_ENABLED", action = clap::ArgAction::Set, default_value_t = false)]
     pub blossom_enabled: bool,
 
@@ -540,7 +540,15 @@ pub struct Config {
     )]
     pub blossom_backfill_bytes_per_hour: u64,
 
-    /// Exact repository coordinates to retain: 30617:<hex-pubkey>:<identifier>, comma-separated; empty retains nothing.
+    /// Retain blobs for all hosted repositories; explicit opt-in, disabled by default.
+    #[arg(long, env = "NGIT_BLOSSOM_ALL", default_value_t = false)]
+    pub blossom_all: bool,
+
+    /// Repository selection: comma-separated npub or npub/identifier entries.
+    #[arg(long, env = "NGIT_BLOSSOM_WHITELIST", value_delimiter = ',')]
+    pub blossom_whitelist: Vec<String>,
+
+    /// Additional exact repository coordinates: 30617:<hex-pubkey>:<identifier>, comma-separated.
     #[arg(long, env = "NGIT_BLOSSOM_REPOSITORIES", value_delimiter = ',')]
     pub blossom_repositories: Vec<String>,
 
@@ -1646,6 +1654,8 @@ impl Config {
             blossom_backfill_retains_per_minute: 20,
             blossom_backfill_bytes_per_hour: 2147483648,
             blossom_repositories: Vec::new(),
+            blossom_all: false,
+            blossom_whitelist: Vec::new(),
             blossom_keeper_nsec_file: None,
             domain: "localhost:7334".to_string(),
             base_path: "/".to_string(),

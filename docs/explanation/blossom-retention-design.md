@@ -1,7 +1,7 @@
 # Blossom Blob Retention: Design
 
 Status: the retention module is integrated through `src/nostr/blob_retention.rs`,
-with exact repository opt-ins, lifecycle repair, keeper scheduling, and operator
+with repository/owner/all-hosted opt-ins, lifecycle repair, keeper scheduling, and operator
 configuration. See [deployment instructions](../how-to/retain-repository-blobs.md). This document is the
 hand-off brief for
 the agents and people who flesh out and build the feature. It fixes the
@@ -573,13 +573,15 @@ Blossom server. The keeper-only retention above does not depend on any of this.
 Each is independently reviewable and should land with its tests and
 documentation.
 
-Repository opt-in is an additional deployment control: `NGIT_BLOSSOM_REPOSITORIES`
-lists exact `30617:<hex-pubkey>:<identifier>` coordinates. Empty means retain
-nothing, even when retention is enabled. Hosting alone must not opt a repository
-in. Removing an opt-in or ending hosting ends that repository's retention
-reasons; a blob still referenced by another opted-in repository remains kept.
-This limits the initial production rollout without introducing per-repository
-billing or quotas (work package 7).
+Repository selection is an additional deployment control. The original
+`NGIT_BLOSSOM_REPOSITORIES` exact-coordinate list remains supported. Since
+2026-11-02, `NGIT_BLOSSOM_WHITELIST` also accepts `npub` and `npub/identifier`,
+and `NGIT_BLOSSOM_ALL=true` explicitly selects all hosted repositories, including
+future ones. All mode defaults to false; empty lists otherwise retain nothing.
+Every mode retains hosting and confirmed-maintainer checks. Removing selection
+or ending hosting ends that repository's retention reasons; another eligible
+reference continues protecting a shared blob. Selection changes restart historical
+scanning. This controls rollout without introducing per-repository billing.
 
 1. **Retention module.** `BlossomServer` trait and an owned keeper server client
    implementing the operations table above and the fallbacks, with the

@@ -27,19 +27,84 @@ impl Config {
         );
         let policy: crate::blossom::policy::budget::BudgetPolicy =
             toml::from_str(&fs::read_to_string(path)?).context("Invalid Blossom budget TOML")?;
-        let repositories = self
+        let mut repositories: std::collections::BTreeSet<_> = self
             .blossom_repository_coordinates()?
             .iter()
             .map(RepoCoordinate::address)
             .collect();
+        let owners = self.blossom_owner_pubkeys()?;
+        for address in policy.repositories.keys() {
+            let mut exact = self.clone();
+            exact.blossom_whitelist.clear();
+            exact.blossom_repositories = vec![address.clone()];
+            let parsed = exact.blossom_repository_coordinates()?;
+            let repo = parsed
+                .first()
+                .context("empty repository budget coordinate")?;
+            if self.blossom_all || owners.contains(&repo.owner) {
+                repositories.insert(address.clone());
+            }
+        }
+        // Dynamic scopes have no fixed repository count. Shares remain soft
+        // targets; physical and category caps still bound every admission.
+        for category in [
+            crate::blossom::policy::budget::Category::CiLog,
+            crate::blossom::policy::budget::Category::CiArtifact,
+        ] {
+            anyhow::ensure!(
+                policy.default_share.get(category) <= policy.cap(category),
+                "default repository share exceeds category budget"
+            );
+        }
         policy.validate(&repositories)?;
         Ok(Some(policy))
     }
+    fn blossom_whitelist_entries(&self) -> Result<Vec<WhitelistEntry>> {
+        self.blossom_whitelist
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                let entry = WhitelistEntry::parse(s)?;
+                anyhow::ensure!(
+                    match &entry {
+                        WhitelistEntry::Pubkey(_) => true,
+                        WhitelistEntry::Repository { identifier, .. } => !identifier.is_empty(),
+                        WhitelistEntry::Identifier(_) => false,
+                    },
+                    "Blossom whitelist requires npub or npub/identifier"
+                );
+                Ok(entry)
+            })
+            .collect()
+    }
+
+    pub fn blossom_owner_pubkeys(&self) -> Result<Vec<PublicKey>> {
+        self.blossom_whitelist_entries()?
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WhitelistEntry::Pubkey(npub) => {
+                    Some(PublicKey::from_bech32(&npub).map_err(Into::into))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Exact opt-ins only: an identifier alone must never opt in another
     /// author's repository with the same name.
     pub fn blossom_repository_coordinates(&self) -> Result<Vec<RepoCoordinate>> {
         let mut seen = HashSet::new();
-        self.blossom_repositories
+        let mut entries = self.blossom_repositories.clone();
+        for entry in self.blossom_whitelist_entries()? {
+            if let WhitelistEntry::Repository { npub, identifier } = entry {
+                let owner = PublicKey::from_bech32(&npub)?;
+                let address = format!("30617:{owner}:{identifier}");
+                if !entries.contains(&address) {
+                    entries.push(address);
+                }
+            }
+        }
+        entries
             .iter()
             .filter(|entry| !entry.trim().is_empty())
             .map(|entry| {
@@ -364,6 +429,68 @@ mod tests {
         cfg.blossom_source_concurrency_total = 0;
         assert!(cfg.validate_blossom().is_err());
     }
+    #[test]
+    fn whitelist_accepts_owners_and_repositories_but_rejects_bare_names() {
+        let mut cfg = Config::for_testing();
+        assert!(!cfg.blossom_all);
+        assert!(cfg.blossom_owner_pubkeys().unwrap().is_empty());
+        let key = Keys::generate().public_key();
+        let npub = key.to_bech32().unwrap();
+        cfg.blossom_whitelist = vec![npub.clone(), format!("{npub}/project:subproject")];
+        assert_eq!(cfg.blossom_owner_pubkeys().unwrap(), vec![key]);
+        let repos = cfg.blossom_repository_coordinates().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].identifier, "project:subproject");
+        assert_eq!(repos[0].owner, key);
+        cfg.blossom_repositories = vec![repos[0].address()];
+        assert_eq!(cfg.blossom_repository_coordinates().unwrap().len(), 1);
+        for invalid in [
+            "project".to_string(),
+            "npub1invalid".into(),
+            format!("{npub}/"),
+            format!("{npub}/a/b"),
+        ] {
+            cfg.blossom_whitelist = vec![invalid];
+            assert!(cfg.blossom_repository_coordinates().is_err());
+        }
+    }
+
+    #[test]
+    fn cli_accepts_explicit_all_and_owner_selection() {
+        let owner = Keys::generate().public_key().to_bech32().unwrap();
+        let cfg = Config::try_parse_from([
+            "ngit-grasp",
+            "--domain",
+            "relay.example",
+            "--blossom-all",
+            "--blossom-whitelist",
+            &owner,
+        ])
+        .unwrap();
+        assert!(cfg.blossom_all);
+        assert_eq!(cfg.blossom_owner_pubkeys().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dynamic_budget_overrides_must_match_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.toml");
+        let key = Keys::generate().public_key();
+        let mut cfg = Config::for_testing();
+        cfg.blossom_budget_file = Some(path.clone());
+        let policy = format!("total_bytes=100\nmember_bytes=0\nnon_member_bytes=0\nlog_bytes=80\nartifact_bytes=20\n[default_share]\nlogs=40\nartifacts=10\n[repositories.\"30617:{key}:new\"]\nlogs=40\nartifacts=10\n");
+        fs::write(&path, &policy).unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
+        cfg.blossom_whitelist = vec![key.to_bech32().unwrap()];
+        assert!(cfg.blossom_budget_policy().is_ok());
+        cfg.blossom_whitelist = vec![Keys::generate().public_key().to_bech32().unwrap()];
+        assert!(cfg.blossom_budget_policy().is_err());
+        cfg.blossom_all = true;
+        assert!(cfg.blossom_budget_policy().is_ok());
+        fs::write(&path, policy.replace("logs=40", "logs=81")).unwrap();
+        assert!(cfg.blossom_budget_policy().is_err());
+    }
+
     #[test]
     fn budget_file_validates_caps_shares_and_exact_opt_ins() {
         let dir = tempfile::tempdir().unwrap();

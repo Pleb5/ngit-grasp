@@ -1126,16 +1126,22 @@ ngit-grasp uses inline authorization at the HTTP handler level, giving full cont
 
 ## Repository blob retention
 
-The optional Blossom keeper backs up hash-addressed blobs referenced by accepted
-repository events. Exact repository opt-ins and relay-wide byte pools bound the
-rollout. `nostr::blob_retention` resolves hosted repository membership, observes
+The optional Blossom keeper syncs hash-addressed blobs referenced by accepted
+repository events to a Blossom server for retention and serving. Repository
+coordinates, owner/owner-plus-identifier whitelist entries, or an explicit
+all-hosted-repositories opt-in select scope; relay-wide byte pools bound storage. `nostr::blob_retention` resolves hosted repository membership, observes
 served/purgatory/holding/history lifecycle changes, and drives the standalone
 `blossom` module. The keeper uses its own durable key and LMDB index. Startup
 backfill and a bounded census repair missed hooks; keeper HTTP work runs in a
 background task, outside event acceptance. Source-store read errors never mean
 that a retention reason has disappeared.
 
-At startup the adapter compares the canonical repository whitelist with its
+Dynamic owner/all selections resolve against current repository announcements
+and preserve the same hosting and confirmed-maintainer checks as exact scopes.
+New announcements trigger rescanning; graph-limit fallback preserves only
+recorded claims whose scope is still selected and hosted.
+
+At startup the adapter compares canonical exact scopes, owners and all mode with its
 persisted scan scope. A changed whitelist restarts a complete bounded historical
 scan, even when the previous scan was unfinished. Scope and cursor are saved
 atomically. An unchanged whitelist resumes an unfinished scan; ordering and

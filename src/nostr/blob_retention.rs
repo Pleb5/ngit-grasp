@@ -65,6 +65,7 @@ pub struct RelayBlobRetention {
     history: super::lifecycle::ReplaceableHistoryStore,
     purgatory: Arc<Purgatory>,
     scopes: Vec<RepoCoordinate>,
+    owners: Vec<PublicKey>,
     operations: AsyncMutex<()>,
     progress: AsyncMutex<Progress>,
     dirty: Mutex<BTreeSet<EventId>>,
@@ -93,7 +94,15 @@ impl RelayBlobRetention {
         // background, so an unavailable keeper cannot delay event acceptance.
         retention.set_immediate_attempts(false);
         let scopes = config.blossom_repository_coordinates()?;
-        Self::begin_scoped_backfill(&retention, &scopes, Timestamp::now()).await?;
+        let owners = config.blossom_owner_pubkeys()?;
+        Self::begin_scoped_backfill(
+            &retention,
+            &scopes,
+            &owners,
+            config.blossom_all,
+            Timestamp::now(),
+        )
+        .await?;
         let this = Arc::new(Self {
             retention,
             config: config.clone(),
@@ -102,6 +111,7 @@ impl RelayBlobRetention {
             history: stores.history.clone(),
             purgatory,
             scopes,
+            owners,
             operations: AsyncMutex::new(()),
             progress: AsyncMutex::new(Progress::default()),
             dirty: Mutex::new(BTreeSet::new()),
@@ -149,10 +159,60 @@ impl RelayBlobRetention {
         Ok(None)
     }
 
+    fn scope_selected(&self, scope: &RepoCoordinate) -> bool {
+        self.config.blossom_all
+            || self.owners.contains(&scope.owner)
+            || self
+                .scopes
+                .iter()
+                .any(|s| s.owner == scope.owner && s.identifier == scope.identifier)
+    }
+
+    // Resolve dynamic selections from announcements, including confirmed
+    // maintainer aliases. A pubkey in an event tag alone confers no hosting.
+    async fn candidate_scopes(
+        &self,
+        coordinates: &HashSet<String>,
+    ) -> anyhow::Result<Vec<RepoCoordinate>> {
+        let mut scopes = self.scopes.clone();
+        if self.config.blossom_all || !self.owners.is_empty() {
+            let identifiers: HashSet<_> = coordinates
+                .iter()
+                .filter_map(|value| {
+                    let mut parts = value.splitn(3, ':');
+                    let kind = parts.next()?;
+                    PublicKey::from_hex(parts.next()?).ok()?;
+                    let identifier = parts.next()?;
+                    matches!(kind, "30617" | "30618").then_some(identifier)
+                })
+                .collect();
+            for identifier in identifiers {
+                let data = crate::git::authorization::fetch_repository_data_with_purgatory(
+                    &self.database,
+                    &self.purgatory,
+                    identifier,
+                )
+                .await?;
+                for announcement in data.announcements {
+                    let scope = RepoCoordinate {
+                        kind: 30617,
+                        owner: announcement.event.pubkey,
+                        identifier: identifier.into(),
+                        hosted: false,
+                    };
+                    if self.scope_selected(&scope) && !scopes.contains(&scope) {
+                        scopes.push(scope);
+                    }
+                }
+            }
+        }
+        Ok(scopes)
+    }
+
     /// Resolve repository relationships from accepted/provisional events only.
     /// An arbitrary unaccepted event cannot lend an opted-in repository's scope.
     async fn context(&self, event: &Event) -> anyhow::Result<EventContext> {
-        if self.scopes.is_empty() {
+        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_all {
             return Ok(EventContext {
                 author_role: AuthorRole::Other,
                 repositories: Vec::new(),
@@ -236,7 +296,7 @@ impl RelayBlobRetention {
         }
         let mut repositories = Vec::new();
         let mut author_role = AuthorRole::Other;
-        for scope in &self.scopes {
+        for scope in &self.candidate_scopes(&coordinates).await? {
             let related: Vec<_> = coordinates
                 .iter()
                 .filter_map(|value| {
@@ -354,13 +414,8 @@ impl RelayBlobRetention {
                 Ok(scopes)
             })
             .await?;
-        for scope in &self.scopes {
-            if !recorded.iter().any(|old| {
-                old.hosted
-                    && old.kind == scope.kind
-                    && old.owner == scope.owner
-                    && old.identifier == scope.identifier
-            }) {
+        for scope in &recorded {
+            if !scope.hosted || !self.scope_selected(scope) {
                 continue;
             }
             let data = crate::git::authorization::fetch_repository_data_with_purgatory(
@@ -454,9 +509,15 @@ impl RelayBlobRetention {
     async fn begin_scoped_backfill(
         retention: &BlossomRetention,
         scopes: &[RepoCoordinate],
+        owners: &[PublicKey],
+        all: bool,
         now: Timestamp,
     ) -> anyhow::Result<()> {
         let mut addresses: Vec<_> = scopes.iter().map(RepoCoordinate::address).collect();
+        addresses.extend(owners.iter().map(|owner| format!("owner:{owner}")));
+        if all {
+            addresses.push("all".into());
+        }
         addresses.sort();
         addresses.dedup();
         retention
@@ -482,7 +543,7 @@ impl RelayBlobRetention {
         let Some(cursor) = self.retention.backfill_cursor().await? else {
             return Ok(());
         };
-        if self.scopes.is_empty() {
+        if self.scopes.is_empty() && self.owners.is_empty() && !self.config.blossom_all {
             self.retention.backfill_apply(Vec::new(), None).await?;
             return Ok(());
         }
@@ -739,6 +800,7 @@ mod tests {
         RelayBlobRetention {
             retention,
             scopes: config.blossom_repository_coordinates().unwrap(),
+            owners: config.blossom_owner_pubkeys().unwrap(),
             config,
             database: Arc::new(nostr_memory::MemoryDatabase::unbounded()),
             holding: HoldingStore::in_memory(),
@@ -764,6 +826,8 @@ mod tests {
                 RelayBlobRetention::begin_scoped_backfill(
                     &retention,
                     &scopes,
+                    &[],
+                    false,
                     Timestamp::from_secs(now),
                 )
                 .await
@@ -834,6 +898,203 @@ mod tests {
                 .started_at,
             Timestamp::from_secs(700)
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_scopes_require_hosting_and_release_on_narrowing() {
+        for all in [false, true] {
+            let owner = Keys::generate();
+            let other = Keys::generate();
+            let mut adapter = fixture(owner.public_key(), false).await;
+            adapter.config.blossom_all = all;
+            if !all {
+                adapter.owners = vec![owner.public_key()];
+            }
+            let (event, hash) = attachment(&owner, owner.public_key(), "dynamic", 100);
+            adapter.database.save_event(&event).await.unwrap();
+            adapter.event_saved(&event).await.unwrap();
+            assert!(adapter
+                .retention
+                .index()
+                .refs(hash)
+                .await
+                .unwrap()
+                .is_empty());
+            // A newly hosted repo is selected without rebuilding the adapter.
+            let ann = announcement(&owner, &adapter.config.service_address(), &[]);
+            adapter.database.save_event(&ann).await.unwrap();
+            adapter.event_saved(&ann).await.unwrap();
+            assert!(adapter.rescan.load(Ordering::Acquire));
+            adapter.refresh(event.id).await.unwrap();
+            assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+            let ann2 = announcement(&other, &adapter.config.service_address(), &[]);
+            adapter.database.save_event(&ann2).await.unwrap();
+            let (other_event, other_hash) = attachment(&other, other.public_key(), "other", 100);
+            adapter.database.save_event(&other_event).await.unwrap();
+            adapter.event_saved(&other_event).await.unwrap();
+            assert_eq!(
+                !adapter
+                    .retention
+                    .index()
+                    .refs(other_hash)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                all
+            );
+            adapter
+                .database
+                .delete(Filter::new().id(ann.id))
+                .await
+                .unwrap();
+            adapter.refresh(event.id).await.unwrap();
+            assert!(adapter
+                .retention
+                .index()
+                .refs(hash)
+                .await
+                .unwrap()
+                .is_empty());
+            adapter.database.save_event(&ann).await.unwrap();
+            adapter.refresh(event.id).await.unwrap();
+            assert_eq!(adapter.retention.index().refs(hash).await.unwrap().len(), 1);
+            adapter.config.blossom_all = false;
+            adapter.owners.clear();
+            adapter.refresh(event.id).await.unwrap();
+            assert!(adapter
+                .retention
+                .index()
+                .refs(hash)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_selection_resolves_confirmed_aliases_and_deduplicates_exact_selection() {
+        let owner = Keys::generate();
+        let alias = Keys::generate();
+        let mut adapter = fixture(owner.public_key(), true).await;
+        adapter.owners = vec![owner.public_key()];
+        for (key, peers) in [
+            (&owner, vec![alias.public_key()]),
+            (&alias, vec![owner.public_key()]),
+        ] {
+            adapter
+                .database
+                .save_event(&announcement(
+                    key,
+                    &adapter.config.service_address(),
+                    &peers,
+                ))
+                .await
+                .unwrap();
+        }
+        let (event, _) = attachment(&alias, alias.public_key(), "alias", 100);
+        let context = adapter.context(&event).await.unwrap();
+        assert_eq!(context.repositories.len(), 1);
+        assert_eq!(context.repositories[0].owner, owner.public_key());
+        assert_eq!(context.author_role, AuthorRole::Maintainer);
+    }
+
+    #[tokio::test]
+    async fn graph_limit_fallback_obeys_dynamic_scope_removal_and_hosting_loss() {
+        for all in [false, true] {
+            let owner = Keys::generate();
+            let mut adapter = fixture(owner.public_key(), false).await;
+            adapter.config.blossom_all = all;
+            adapter.owners = if all {
+                vec![]
+            } else {
+                vec![owner.public_key()]
+            };
+            let ann = announcement(&owner, &adapter.config.service_address(), &[]);
+            adapter.database.save_event(&ann).await.unwrap();
+            let (event, _) = attachment(&owner, owner.public_key(), "fallback", 100);
+            adapter.database.save_event(&event).await.unwrap();
+            adapter.refresh(event.id).await.unwrap();
+            assert!(adapter.has_existing_hosted_scope(event.id).await.unwrap());
+            adapter
+                .database
+                .delete(Filter::new().id(ann.id))
+                .await
+                .unwrap();
+            assert!(!adapter.has_existing_hosted_scope(event.id).await.unwrap());
+            adapter.database.save_event(&ann).await.unwrap();
+            adapter.config.blossom_all = false;
+            adapter.owners.clear();
+            assert!(!adapter.has_existing_hosted_scope(event.id).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_scope_changes_restart_backfill_and_reordering_resumes() {
+        let owner = Keys::generate().public_key();
+        let other = Keys::generate().public_key();
+        let adapter = fixture(owner, false).await;
+        let progressed = BackfillCursor {
+            started_at: Timestamp::from_secs(1),
+            last: Some((Timestamp::from_secs(1), EventId::from_byte_array([1; 32]))),
+        };
+        for (owners, all, now) in [
+            (vec![owner], false, 10),
+            (vec![owner, other], false, 20),
+            (vec![], true, 30),
+            (vec![], false, 40),
+        ] {
+            adapter
+                .retention
+                .index()
+                .put_meta(meta::BACKFILL, progressed)
+                .await
+                .unwrap();
+            RelayBlobRetention::begin_scoped_backfill(
+                &adapter.retention,
+                &[],
+                &owners,
+                all,
+                Timestamp::from_secs(now),
+            )
+            .await
+            .unwrap();
+            assert!(adapter
+                .retention
+                .backfill_cursor()
+                .await
+                .unwrap()
+                .unwrap()
+                .last
+                .is_none());
+            adapter
+                .retention
+                .index()
+                .put_meta(meta::BACKFILL, progressed)
+                .await
+                .unwrap();
+            let mut reordered = owners.clone();
+            reordered.reverse();
+            reordered.extend(owners);
+            RelayBlobRetention::begin_scoped_backfill(
+                &adapter.retention,
+                &[],
+                &reordered,
+                all,
+                Timestamp::from_secs(now + 1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                adapter
+                    .retention
+                    .backfill_cursor()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last,
+                progressed.last
+            );
+        }
     }
 
     #[tokio::test]

@@ -28,8 +28,8 @@ Choose either deployment:
    These are separate permissions: an upload whitelist alone does not guarantee
    retention. See [external providers](#use-an-external-provider).
 
-Sync and retention are optional and currently require an explicit repository
-allowlist. Forwarding can be enabled independently. Downloads are public, so
+Sync and retention are optional. Select individual repositories, repository owners,
+or explicitly opt in all hosted repositories. Forwarding can be enabled independently. Downloads are public, so
 private relays cannot enable these features. Retaining a blob does not rewrite
 its original event URL; clients can fetch its hash from the configured Blossom
 endpoint while its retention claim remains active.
@@ -139,12 +139,31 @@ NGIT_BLOSSOM_TOTAL_NON_MEMBER_BYTES=268435456
 NGIT_BLOSSOM_KEEPER_NSEC_FILE=/run/credentials/ngit-grasp/keeper.nsec
 ```
 
-The empty repository list retains nothing. An eligible repository must also list
+You can instead select all repositories by an owner, or one repository using the
+same `npub/identifier` notation as the relay's repository whitelist:
+
+```sh
+NGIT_BLOSSOM_WHITELIST=npub1<owner>,npub1<another-owner>/project
+```
+
+To explicitly opt in every hosted repository, use `NGIT_BLOSSOM_ALL=true`.
+It defaults to `false`. NixOS exposes `blossomWhitelist = [ "npub1<owner>" ];`
+and `blossomAll = true;` respectively. The existing `blossomRepositories` /
+`NGIT_BLOSSOM_REPOSITORIES` coordinate list remains supported and combines with
+the whitelist. Empty lists with `blossomAll = false` retain nothing. Bare
+identifiers are rejected; owner selection refers to the repository owner, not
+the author of each attachment or CI event.
+
+An eligible repository must also list
 this service in both its clone URLs and relay URLs. Confirmed maintainer aliases
 of the same repository resolve to its opted-in coordinate; an unrelated owner's
 repository with the same name does not qualify. Removing an opt-in or ending
 hosting ends its retention reasons during the background census. Other eligible
-references to the same blob continue protecting it.
+references to the same blob continue protecting it. Newly hosted repositories
+matching an owner or all-repositories selection become eligible automatically.
+Scope changes on restart trigger a complete historical scan; accepted repository
+announcements also trigger scanning to pick up hosting and membership changes.
+Existing age limits and budgets apply during these scans.
 
 The example limits retained bytes to 1 GiB for members and 256 MiB for other
 authors. These are relay-wide admission budgets, not filesystem quotas. Allow
@@ -314,7 +333,8 @@ and the [retention design](../explanation/blossom-retention-design.md).
 
 ## Drain retained blobs before disabling
 
-Remove the repository opt-ins while leaving retention enabled. Wait for the
+Set `NGIT_BLOSSOM_ALL=false` and clear both repository selection lists while
+leaving retention enabled. Wait for the
 census and release queue to drain, then disable the module if desired. Disabling
 retention immediately stops lifecycle processing; it does not release keeper
 ownership already stored on the server. Preserve the keeper key and index during
@@ -404,4 +424,4 @@ Check the descriptor URL uses that origin, download the file and verify its hash
 Exercise HEAD and Range requests, and reject a token signed for another domain.
 Also reconnect a Nostr client and clone a hosted repository. A successful upload
 proves only the uploader's claim: repository retention additionally needs an
-eligible event, explicit repository opt-in and available budget.
+eligible event, a matching repository selection and available budget.
