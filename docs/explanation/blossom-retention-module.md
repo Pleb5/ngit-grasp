@@ -1504,7 +1504,16 @@ hooks, scheduling, checkpoint registration, and `TestRelay` integration.
    contents. The durable cursor resumes after restart, and hold/delete races
    cannot insert children from a stale parent. Restoring a held event replays
    its pages to restore child references. These are retention bounds, narrower
-   than the CI protocol's manifest transport limits.
+   than the CI protocol's manifest transport limits. Fresh live references and
+   manifest children have bounded durable admission hints (1024 references),
+   giving them up to four of each tick's eight admission slots without waiting
+   for the historical cursor. A separate 1024-reference queue tracks recent
+   incomplete manifests through admission and transfer. It receives three of
+   every four expansion turns; the historical cursor receives the fourth and
+   any unused turns. Queues rotate failed attempts, survive restart, and fall
+   back to full-index scanning on overflow. These hints do not grant retention:
+   the adapter still refreshes the selected event's authority, and expansion
+   and admission still require current lifecycle and authorization checks.
 
 ## 15. Concerns about the parent design
 

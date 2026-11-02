@@ -17,6 +17,7 @@ pub mod invariants;
 pub mod lmdb;
 mod manifests;
 pub mod memory;
+mod recent;
 
 use std::any::Any;
 use std::collections::BTreeSet;
@@ -848,6 +849,9 @@ impl<'a> Tx<'a> {
             new.outcome = blob.outcome.clone();
             self.put_blob(&blob)?;
             self.write_reference(old.as_ref(), &new)?;
+            if origin == WorkOrigin::Live {
+                self.prioritize_reference(&new)?;
+            }
             match touched.iter_mut().find(|(touched, _)| *touched == sha) {
                 Some(entry) => entry.1 |= restored,
                 None => touched.push((sha, restored)),
