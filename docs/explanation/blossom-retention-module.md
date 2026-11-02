@@ -1122,6 +1122,11 @@ window, so a dripping source cannot hold a slot for the 30 minute total
 timeout. Two such cut-offs from one host within an hour park that host for
 the rest of the hour.
 
+Completing a minute with enough bytes starts a fresh rate window, even if
+the next chunk has not arrived yet. The window timer is not a transfer
+deadline: a healthy large download can span many windows. Bytes from an
+earlier window cannot excuse a later window with insufficient progress.
+
 **Work queue priority.** `work` items carry an `origin: Live | Backfill |
 Reconcile` byte in their value. `dequeue_due` serves `Live` items first and
 admits `Backfill` and `Reconcile` items only from their own budgets (section
