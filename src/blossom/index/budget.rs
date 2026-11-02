@@ -19,6 +19,7 @@ struct PendingPage {
     hashes: Vec<Sha256>,
     events: Vec<EventId>,
     next: Vec<u8>,
+    recent: Vec<super::recent::RecentReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +179,29 @@ impl View<'_> {
         let rows = self.range(Table::Refs, &after, None, limit.max(1))?;
         let mut hashes = BTreeSet::new();
         let mut events = BTreeSet::new();
+        let recent = self.recent(super::recent::BUDGET)?;
+        let mut discarded = BTreeSet::new();
+        // Reserve at least half of the eight admissions for the recovery scan.
+        // Peek and consume use the same hints, including stale CI leases, so
+        // the adapter refreshes the selected events before attempting admission.
+        for item in recent.iter().take(limit.clamp(1, 64)) {
+            let Some(reference) = self.reference(item.hash, &item.event)? else {
+                discarded.insert((item.hash, item.event));
+                continue;
+            };
+            if self
+                .unadmitted_repositories(&reference, now, false)?
+                .is_empty()
+            {
+                discarded.insert((item.hash, item.event));
+                continue;
+            }
+            hashes.insert(reference.sha256);
+            events.insert(reference.event_id);
+            if hashes.len() == 4 {
+                break;
+            }
+        }
         let mut scanned = 0;
         for (_, value) in &rows {
             scanned += 1;
@@ -198,7 +222,17 @@ impl View<'_> {
         } else {
             codec::after_key(&rows[scanned - 1].0)
         };
+        let (mut attempted, waiting): (Vec<_>, Vec<_>) = recent
+            .into_iter()
+            .filter(|item| !discarded.contains(&(item.hash, item.event)))
+            .partition(|item| hashes.contains(&item.hash));
+        // Failed estimates/admissions keep their hint, behind work that has not
+        // had a turn. Successfully admitted entries disappear on the next peek.
+        let mut recent = waiting;
+        recent.append(&mut attempted);
+        recent.sort_by_key(|item| !item.live);
         Ok(PendingPage {
+            recent,
             hashes: hashes.into_iter().collect(),
             events: events.into_iter().collect(),
             next,
@@ -446,6 +480,7 @@ impl Index {
             }
             let page = tx.view().pending_budget_page(now, limit)?;
             tx.put_meta(PENDING_CURSOR, &page.next)?;
+            tx.put_meta(super::recent::BUDGET, &page.recent)?;
             Ok(page.hashes)
         })
         .await

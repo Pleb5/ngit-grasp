@@ -3,14 +3,22 @@
 use super::*;
 use crate::blossom::{manifest, ReferenceBudget};
 use nostr_sdk::prelude::Url;
+const TURN: &str = "ci_manifest_recent_turn";
+
+struct ManifestPage {
+    selected: Option<Reference>,
+    next: Vec<u8>,
+    recent: Vec<recent::RecentReference>,
+    turn: u8,
+}
+
 const CURSOR: &str = "ci_manifest_cursor";
 
 impl View<'_> {
-    fn manifest_page(
+    fn background_manifest_page(
         &self,
         now: Timestamp,
         batch: usize,
-        require_fresh_authorization: bool,
     ) -> anyhow::Result<(Option<Reference>, Vec<u8>)> {
         let start: Vec<u8> = self.meta(CURSOR)?.unwrap_or_default();
         let rows = self.range(Table::Refs, &start, None, batch.clamp(1, 256))?;
@@ -20,7 +28,6 @@ impl View<'_> {
             next = codec::after_key(key);
             let reference: Reference = codec::decode(value).map_err(anyhow::Error::msg)?;
             if manifest::candidate(&reference)
-                && (!require_fresh_authorization || manifest::eligible(&reference, now))
                 && self.policy.plans.is_reason(&reference, now)
                 && self
                     .blob(reference.sha256)?
@@ -35,6 +42,67 @@ impl View<'_> {
         }
         Ok((selected, next))
     }
+
+    fn manifest_page(&self, now: Timestamp, batch: usize) -> anyhow::Result<ManifestPage> {
+        let entries = self.recent(recent::MANIFEST)?;
+        let turn: u8 = self.meta(TURN)?.unwrap_or_default();
+        let mut retained = Vec::new();
+        let mut selected = None;
+        let examined = entries.len().min(batch.clamp(1, 64));
+        for item in &entries[..examined] {
+            let Some(reference) = self.reference(item.hash, &item.event)? else {
+                continue;
+            };
+            let mut lifecycle = reference.clone();
+            lifecycle.budget = None;
+            if reference.manifest.as_ref().is_none_or(|m| m.complete)
+                || !self.policy.plans.is_reason(&lifecycle, now)
+            {
+                continue;
+            }
+            // Unadmitted/unowned parents must survive until their transfer
+            // finishes. Rotate them so they cannot block other ready parents.
+            if selected.is_none()
+                && manifest::candidate(&reference)
+                && self.policy.plans.is_reason(&reference, now)
+                && self
+                    .blob(item.hash)?
+                    .is_some_and(|b| b.ownership.is_owned())
+            {
+                selected = Some(reference);
+            }
+            retained.push(item.clone());
+        }
+        let mut recent = entries[examined..].to_vec();
+        // Failed fetches and invalid manifests must not monopolize this lane.
+        if let Some(parent) = &selected {
+            if let Some(position) = retained
+                .iter()
+                .position(|item| item.hash == parent.sha256 && item.event == parent.event_id)
+            {
+                let item = retained.remove(position);
+                retained.push(item);
+            }
+        }
+        recent.extend(retained);
+        // One in four ticks is reserved for historical manifests, even under
+        // continuous live traffic. Idle priority ticks also advance recovery.
+        let next = if turn == 3 || selected.is_none() {
+            let (background, next) = self.background_manifest_page(now, batch)?;
+            if background.is_some() || selected.is_none() {
+                selected = background;
+            }
+            next
+        } else {
+            self.meta(CURSOR)?.unwrap_or_default()
+        };
+        Ok(ManifestPage {
+            selected,
+            next,
+            recent,
+            turn: (turn + 1) % 4,
+        })
+    }
 }
 
 impl Index {
@@ -46,7 +114,7 @@ impl Index {
         now: Timestamp,
         batch: usize,
     ) -> anyhow::Result<Option<EventId>> {
-        self.read(move |view| Ok(view.manifest_page(now, batch, false)?.0.map(|r| r.event_id)))
+        self.read(move |view| Ok(view.manifest_page(now, batch)?.selected.map(|r| r.event_id)))
             .await
     }
 
@@ -56,9 +124,13 @@ impl Index {
         batch: usize,
     ) -> anyhow::Result<Option<Reference>> {
         self.write(move |tx| {
-            let (selected, next) = tx.view().manifest_page(now, batch, true)?;
-            tx.put_meta(CURSOR, &next)?;
-            Ok(selected)
+            let page = tx.view().manifest_page(now, batch)?;
+            tx.put_meta(CURSOR, &page.next)?;
+            tx.put_meta(recent::MANIFEST, &page.recent)?;
+            tx.put_meta(TURN, &page.turn)?;
+            // Do not substitute another, unrefreshed event if authorization
+            // disappeared between the adapter's peek and this transaction.
+            Ok(page.selected.filter(|r| manifest::eligible(r, now)))
         })
         .await
     }
@@ -102,12 +174,26 @@ impl Index {
                 children.push(child);
             }
             tx.record(&children, now, WorkOrigin::Backfill)?;
+            let live_parent = tx.view().recent(recent::MANIFEST)?.iter().any(|item| {
+                item.hash == parent.sha256 && item.event == parent.event_id && item.live
+            });
+            for child in &children {
+                tx.prioritize_reference(child, live_parent)?;
+            }
             let mut new = parent.clone();
             let expansion = new.manifest.as_mut().expect("selected manifest");
             expansion.next = end;
             expansion.complete = complete;
             tx.write_reference(Some(&parent), &new)?;
-            if !complete {
+            if !complete
+                && !tx
+                    .view()
+                    .recent(recent::MANIFEST)?
+                    .iter()
+                    .any(|item| item.hash == parent.sha256 && item.event == parent.event_id)
+            {
+                // Recent parents resume through their own queue. Rewinding
+                // recovery for them would starve the historical scan.
                 tx.put_meta(CURSOR, &codec::ref_key(parent.sha256, &parent.event_id))?;
             }
             Ok(tx.take_effects())

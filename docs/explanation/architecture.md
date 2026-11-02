@@ -1166,6 +1166,19 @@ durable cursor and bounded pages, rechecks the parent transactionally, and never
 recurses into child files. See the [module design](blossom-retention-module.md)
 for the local manifest limits.
 
+Freshly inserted or changed live references and newly expanded manifest children
+also enter bounded durable scheduling queues. Up to four of the eight budget
+admissions per tick come from this queue; the full-index cursor receives the
+remaining slots. Ready recent manifests receive up to three consecutive turns,
+with every fourth turn reserved for the historical cursor. Failed attempts
+rotate behind other work in their queue. Live references and children of recent
+live manifests stay ahead of children discovered by historical expansion;
+historical children cannot displace live hints when a queue is full. The queues are scheduling hints, capped at
+1024 references each; overflow and legacy rows remain recoverable through the
+full-index scans. Authorization refresh peeks at the same candidates before the
+sweep, and all normal lifecycle, authorization, and budget checks still apply.
+This avoids making a fresh CI result wait for a complete historical index pass.
+
 CI blob retention uses original signed event time, capped at local acceptance,
 so historical sync does not restart log/artifact lifetimes. See the
 [retention module design](blossom-retention-module.md) for legacy-row behavior.
