@@ -172,6 +172,13 @@ where
             let window_end = window_start + WINDOW;
             match tokio::time::timeout_at(window_end, stream.next()).await {
                 Ok(next) => next,
+                Err(_) if window_bytes >= min_bytes_per_minute => {
+                    // A completed rate window is not a transfer deadline.
+                    // Keep waiting, but require progress in the next window too.
+                    window_start = Instant::now();
+                    window_bytes = 0;
+                    continue;
+                }
                 Err(_) => {
                     return Err(BlossomError::retryable(
                         Retryable::Timeout,
@@ -493,6 +500,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_permanent(Permanent::HashMismatch));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_verified_keeps_healthy_transfers_across_rate_windows() {
+        let stream = Box::pin(futures_util::stream::unfold(0u8, |index| async move {
+            if index == 3 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+            Some((
+                Ok::<_, String>(bytes::Bytes::from(vec![b'a' + index])),
+                index + 1,
+            ))
+        }));
+        let body = copy_verified(stream, Sha256::digest(b"abc"), 3, 1, None, None)
+            .await
+            .unwrap();
+        assert_eq!(body.read_all().unwrap(), b"abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_verified_rejects_a_stall_after_a_healthy_window() {
+        let stream = chunks(vec![b"abc"])
+            .chain(futures_util::stream::pending::<Result<bytes::Bytes, String>>());
+        let started = Instant::now();
+        let error = copy_verified(stream, Sha256::digest(b"abc"), 3, 1, None, None)
+            .await
+            .unwrap_err();
+        assert!(error.is_retryable_kind(Retryable::Timeout));
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(120));
+        assert!(error.to_string().contains("delivered 0 bytes"));
     }
 
     #[tokio::test(start_paused = true)]
