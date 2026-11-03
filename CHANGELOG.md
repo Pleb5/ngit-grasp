@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-11-03
+
+### Added: Blossom syncing, retention and serving
+
+ngit-grasp can now sync, retain and serve blobs referenced by repository events
+via a loosely coupled Blossom service. These include release assets, CI logs and
+artifacts, and images and videos attached to issues and pull requests. This is an
+opt-in feature, disabled by default.
+
+Run a compatible Blossom service alongside ngit-grasp at the relay endpoint,
+using built-in request forwarding, or connect an existing external Blossom service.
+Select individual repositories, whitelist repository owners (automatically including
+newly hosted repositories), or explicitly enable syncing for all hosted repositories.
+
+Retention follows the repository lifecycle. Storage budgets limit overall usage,
+blob categories and per-repository CI shares. Repositories can borrow spare capacity;
+when space is needed, older CI blobs from repositories above their shares are evicted
+first. Historical scanning respects original expiry dates, expands verified CI
+artifact manifests, and gives new references priority over backfill.
+
+The feature includes persistent ownership tracking, restart recovery, reconciliation,
+metrics and refusal diagnostics. Supporting memory-pressure improvements avoid
+mistaking inactive file cache for pressure and measure memory stalls before slowing
+background work.
+
+See [Sync, retain and serve repository blobs with Blossom](docs/how-to/retain-repository-blobs.md)
+for setup, signing keys, backend retention requirements, budgets and rollback.
+Blossom support is still maturing: start with a limited scope and monitor storage.
+
 ## [3.0.10] - 2026-10-28
 
 ### Security
