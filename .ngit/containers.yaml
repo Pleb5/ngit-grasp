@@ -1,6 +1,7 @@
 schema: 1
 publication:
   blossom_servers:
+    - https://relay.ngit.dev
     - https://blossom.primal.net
     - https://blossom.ditto.pub
     - https://haven.danconwaydev.com

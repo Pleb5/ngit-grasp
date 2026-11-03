@@ -40,8 +40,9 @@ NIP-82 publisher jobs request it, and pass its private
 `$NGIT_CI_SECRETS_DIR/NGIT_PUBLISHER_NBUNKSEC` file directly to ngit. No secret
 value enters a Nix derivation, output artifact, or command argument. The
 existing `.ngit/release.yaml` and `.ngit/containers.yaml` retain the publication
-metadata, relays and Blossom servers. Archive contents are reproducible with
-a fixed tar timestamp; the NIP-82 release date comes from the actual Git tag.
+metadata and relays. Both manifests list `https://relay.ngit.dev` first as the
+primary Blossom server, followed by the existing replication servers. Archive
+contents are reproducible with a fixed tar timestamp; the NIP-82 release date comes from the actual Git tag.
 
 Every release command requires an explicit tag context and fetches that tag from
 the Nostr repository. Ordinary tag pushes check the Cargo version and both
