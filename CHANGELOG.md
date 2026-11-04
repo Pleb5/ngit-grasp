@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-11-04
+
+### Security
+
+- Validate repository identifiers before they are used in filesystem paths in
+  the deletion, recovery, and `/prs/` endpoints. Crafted identifiers in pull
+  requests could previously traverse outside the intended repository directory.
+- Gate git object identifiers to their expected hex format and separate them
+  from options on `git fetch` and related commands. Maliciously formed
+  identifiers could previously be interpreted as command options.
+- Prevent git child processes from inheriting the relay's sensitive environment
+  variables, including the operator's signing key.
+- Cap git push request bodies at a configurable size (default 512 MiB) and
+  reject oversized pushes before they are buffered into memory. Compressed
+  bodies are measured after decompression to stop amplification attacks.
+- Escape repository names and other user-controlled text on the landing and
+  error pages, so a repository named after HTML or JavaScript cannot inject
+  code into relay pages.
+- Move relay-owner key material generated at startup into files readable only
+  by the service account, and continue refusing to load a key from an
+  insecurely-permissioned file.
+
 ## [3.1.0] - 2026-11-03
 
 ### Added: Blossom syncing, retention and serving
