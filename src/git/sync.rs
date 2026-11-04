@@ -337,6 +337,7 @@ pub(crate) fn copy_single_commit_between_repos(
     fetch
         .args([
             "fetch",
+            "--",
             source_repo.to_str().ok_or("Invalid source path")?,
             commit_hash,
         ])
@@ -554,6 +555,7 @@ pub fn copy_missing_oids_between_repos(
         fetch
             .args([
                 "fetch",
+                "--",
                 source_repo.to_str().ok_or("Invalid source path")?,
                 commit,
             ])

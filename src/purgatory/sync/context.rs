@@ -1097,9 +1097,26 @@ impl SyncContext for RealSyncContext {
             return Ok(vec![]);
         }
 
+        // Clone/state/PR events place attacker-controlled strings in the oid
+        // position (`branch.commit`, `tag.commit`, `c` tags). The values reach
+        // `git fetch <url> <oid>` below with the oid in an option-parsable
+        // refspec slot, so reject anything that is not a hex object id here —
+        // a `fetch`-option smuggled through as an "oid" (e.g.
+        // `--upload-pack=<cmd>`) would otherwise be executed. Non-hex values
+        // are not real object ids, so they are simply dropped before they can
+        // influence argv.
+        let oids: Vec<&String> = oids
+            .iter()
+            .filter(|oid| crate::git::is_hex_oid(oid))
+            .collect();
+        if oids.is_empty() {
+            return Ok(vec![]);
+        }
+
         // Filter to only OIDs that don't already exist locally
         let missing: Vec<&String> = oids
             .iter()
+            .copied()
             .filter(|oid| !self.oid_exists(repo_path, oid))
             .collect();
 
@@ -1108,7 +1125,7 @@ impl SyncContext for RealSyncContext {
                 url = %url,
                 "All requested OIDs already exist locally"
             );
-            return Ok(oids.to_vec());
+            return Ok(oids.iter().map(|oid| (*oid).clone()).collect());
         }
 
         debug!(
@@ -1281,6 +1298,7 @@ impl SyncContext for RealSyncContext {
                 "--no-write-fetch-head".to_string(),
                 "--no-auto-maintenance".to_string(),
                 "--progress".to_string(),
+                "--".to_string(),
                 url.clone(),
             ];
             args.extend(advertised_tips.iter().cloned());
@@ -1354,6 +1372,7 @@ impl SyncContext for RealSyncContext {
                 "--no-write-fetch-head".to_string(),
                 "--no-auto-maintenance".to_string(),
                 "--progress".to_string(),
+                "--".to_string(),
                 url.clone(),
                 oid.clone(),
             ];

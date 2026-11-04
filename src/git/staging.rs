@@ -464,6 +464,7 @@ fn promote_resolved(view: &View, tips: &[Tip]) -> Result<()> {
             "--no-write-fetch-head",
             "--no-auto-maintenance",
             "--no-recurse-submodules",
+            "--",
             source,
         ];
         args.extend_from_slice(&oids);

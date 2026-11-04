@@ -81,6 +81,19 @@ pub fn resolve_repo_path(git_data_path: &str, npub: &str, identifier: &str) -> O
     candidate.starts_with(&root).then_some(candidate)
 }
 
+/// Returns `true` when `oid` has the exact shape of a git object id: 40
+/// (SHA-1) or 64 (SHA-256) ASCII hex characters, nothing else.
+///
+/// Event-derived oids (repository-state `branch`/`tag` commit tags, PR `c`
+/// tags) are attacker-controlled free-form strings. Anything passed to a git
+/// subprocess in an option-parsable argv position (object name, refspec) MUST
+/// be gated by this first: a value outside the hex shape can otherwise begin
+/// with `-` and be parsed as a git option (e.g. `--upload-pack=<cmd>`, which
+/// executes `<cmd>`), turning an event field into local command execution.
+pub(crate) fn is_hex_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Check if a commit exists in the repository
 ///
 /// # Arguments
@@ -93,8 +106,7 @@ pub fn commit_exists(repo_path: &Path, commit_hash: &str) -> bool {
     // The commit hash may originate from an event's `c` tag — reject
     // anything that is not a plain hex OID so it cannot be interpreted as
     // a command-line flag or revision expression.
-    if !matches!(commit_hash.len(), 40 | 64) || !commit_hash.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !is_hex_oid(commit_hash) {
         return false;
     }
     let output = Command::new("git")
@@ -125,8 +137,23 @@ pub fn commit_exists(repo_path: &Path, commit_hash: &str) -> bool {
 /// # Returns
 /// True if the commit exists in the repository, false otherwise
 pub fn oid_exists(repo_path: &Path, oid: &str) -> bool {
+    // The oid may originate from an event tag (e.g. a repository-state
+    // branch/tag commit or a PR `c` tag) — reject anything that is not a
+    // plain hex OID so it cannot be interpreted as a command-line flag or
+    // revision expression. Git object ids are always 40 (SHA-1) or 64
+    // (SHA-256) lowercase-or-uppercase hex characters.
+    //
+    // This check is also the explicit gate that makes "existence-checked
+    // before fetch" safe downstream: callers such as
+    // `sync::copy_*_between_repos` pass an oid straight into a `git fetch`
+    // refspec position, which is option-parsable. Validating the hex shape
+    // here means a value like `-upload-pack=...` is refused before it can
+    // ever reach an argv element that git would parse as an option.
+    if !is_hex_oid(oid) {
+        return false;
+    }
     let output = Command::new("git")
-        .args(["cat-file", "-e", oid])
+        .args(["cat-file", "-e", "--", oid])
         .current_dir(repo_path)
         .output();
 
@@ -286,8 +313,7 @@ pub fn update_ref(repo_path: &Path, ref_name: &str, commit_hash: &str) -> Result
     // The commit hash may originate from an event's `c` tag — reject
     // anything that is not a plain hex OID so it cannot be interpreted as
     // a command-line flag.
-    if !matches!(commit_hash.len(), 40 | 64) || !commit_hash.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !is_hex_oid(commit_hash) {
         return Err(format!(
             "Invalid commit hash for update_ref: {commit_hash:?}"
         ));
@@ -914,5 +940,63 @@ mod tests {
         // Verify HEAD was set
         let head = get_repository_head(&repo_path);
         assert_eq!(head, Some("refs/heads/main".to_string()));
+    }
+
+    #[test]
+    fn test_is_hex_oid_accepts_only_object_id_shapes() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        assert!(is_hex_oid(&sha1));
+        assert!(is_hex_oid(&sha256));
+        // Object ids may use either hex case; the shape check is what matters.
+        assert!(is_hex_oid(&"A1".repeat(20)));
+    }
+
+    #[test]
+    fn test_is_hex_oid_rejects_option_injection_and_malformed() {
+        // A leading-dash value smuggled into an option-parsable argv position
+        // (e.g. a `git fetch <url> <oid>` refspec) would be executed by git;
+        // the shape gate must refuse it before it is ever passed on.
+        for bad in [
+            "--upload-pack=touch /tmp/pwned",
+            "--upload-pack=/tmp/evil.sh",
+            "-e",
+            "--exec=id",
+            "",
+            &"a".repeat(39), // one short
+            &"a".repeat(41), // one over
+            &"a".repeat(63),
+            &"a".repeat(65),
+            "refs/heads/main",               // a ref, not an object id
+            "deadbeef-not-hex",              // non-hex tail
+            &format!("{}g", "a".repeat(39)), // trailing non-hex byte
+            "HEAD",
+        ] {
+            assert!(!is_hex_oid(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_oid_exists_rejects_option_shaped_input_without_executing() {
+        let (_temp_dir, repo_path) = create_test_repo();
+        // The injection string is not a hex oid: oid_exists must report false
+        // via the shape gate, never handing it to `git cat-file -e <oid>`
+        // (where a leading `-` would be option-parsed).
+        assert!(!oid_exists(&repo_path, "--upload-pack=touch /tmp/pwned"));
+        assert!(!oid_exists(&repo_path, "-e"));
+        assert!(!oid_exists(&repo_path, "deadbeef-not-hex"));
+    }
+
+    #[test]
+    fn test_update_ref_rejects_option_shaped_commit_hash() {
+        let (_temp_dir, repo_path, commit_hash) = create_test_repo_with_commit();
+        let result = update_ref(
+            &repo_path,
+            "refs/heads/attacker",
+            "--upload-pack=touch /tmp/pwned",
+        );
+        assert!(result.is_err(), "non-hex commit hash must be rejected");
+        // A hex hash still succeeds (guard does not over-reject).
+        assert!(update_ref(&repo_path, "refs/heads/ok", &commit_hash).is_ok());
     }
 }
