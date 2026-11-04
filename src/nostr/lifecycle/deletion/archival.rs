@@ -564,6 +564,11 @@ impl DeletionPolicy {
         owner_path_component: &str,
         identifier: &str,
     ) -> PathBuf {
+        // Defense in depth: refuse to construct an escaping path
+        // from an identifier that is unsafe as a filesystem component.
+        if !crate::git::validate_repository_identifier(identifier) {
+            return self.ctx.git_data_path.join(".invalid");
+        }
         self.ctx
             .git_data_path
             .join(owner_path_component)

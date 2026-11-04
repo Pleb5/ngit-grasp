@@ -36,6 +36,13 @@ impl DeletionService {
         owner_path_component: &str,
         identifier: &str,
     ) -> PathBuf {
+        // Defense in depth: this helper joins caller-provided,
+        // potentially event-derived components into a filesystem path.
+        // Refuse to construct an escaping path even if a caller forgets to
+        // validate. Safe components are joined verbatim.
+        if !crate::git::validate_repository_identifier(identifier) {
+            return self.ctx.git_data_path.join(".invalid");
+        }
         self.ctx
             .git_data_path
             .join(owner_path_component)
@@ -54,6 +61,13 @@ impl DeletionService {
         owner_path_component: &str,
         identifier: &str,
     ) -> anyhow::Result<bool> {
+        // Validate the identifier BEFORE any filesystem use. A traversal
+        // identifier here would create the staging directory and unpack the
+        // archive outside the owner directory even though the restore later
+        // fails at `FamilyKey::new`.
+        if !crate::git::validate_repository_identifier(identifier) {
+            anyhow::bail!("refusing to restore archive for unsafe identifier {identifier:?}");
+        }
         let target_repo = self.repo_path_for_owner_and_identifier(owner_path_component, identifier);
 
         let owner_dir = target_repo
@@ -262,6 +276,11 @@ impl DeletionService {
                 }
 
                 let owner = PublicKey::from_hex(coord[1]).ok()?;
+                // Event-authored identifiers are untrusted input: never
+                // let one select a filesystem path it was not validated for.
+                if !crate::git::validate_repository_identifier(coord[2]) {
+                    return None;
+                }
                 Some((owner, coord[2].to_string()))
             })
             .collect()
@@ -297,6 +316,12 @@ impl DeletionService {
             event,
             &self.ctx.config.service_address(),
         ) {
+            // Percent-decoded clone-tag identifiers are untrusted; a
+            // decoded traversal must never reach `prs_repo_path` (see
+            // `collect_grasp06_repo_paths_for_pr_event`).
+            if !crate::git::validate_repository_identifier(&identifier) {
+                continue;
+            }
             paths.insert(crate::grasp06::paths::prs_repo_path(
                 &self.ctx.git_data_path,
                 &event.pubkey.to_hex(),

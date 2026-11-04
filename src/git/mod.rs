@@ -90,8 +90,15 @@ pub fn resolve_repo_path(git_data_path: &str, npub: &str, identifier: &str) -> O
 /// # Returns
 /// True if the commit exists in the repository, false otherwise
 pub fn commit_exists(repo_path: &Path, commit_hash: &str) -> bool {
+    // The commit hash may originate from an event's `c` tag — reject
+    // anything that is not a plain hex OID so it cannot be interpreted as
+    // a command-line flag or revision expression.
+    if !matches!(commit_hash.len(), 40 | 64) || !commit_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
     let output = Command::new("git")
-        .args(["cat-file", "-t", commit_hash])
+        .args(["cat-file", "-t", "--", commit_hash])
         .current_dir(repo_path)
         .output();
 
@@ -244,7 +251,7 @@ pub fn delete_ref(repo_path: &Path, ref_name: &str) -> Result<(), String> {
     debug!("Deleting ref {} from {}", ref_name, repo_path.display());
 
     let output = Command::new("git")
-        .args(["update-ref", "-d", ref_name])
+        .args(["update-ref", "-d", "--", ref_name])
         .current_dir(repo_path)
         .output()
         .map_err(|e| format!("Failed to execute git update-ref: {}", e))?;
@@ -275,6 +282,16 @@ pub fn update_ref(repo_path: &Path, ref_name: &str, commit_hash: &str) -> Result
         commit_hash,
         repo_path.display()
     );
+
+    // The commit hash may originate from an event's `c` tag — reject
+    // anything that is not a plain hex OID so it cannot be interpreted as
+    // a command-line flag.
+    if !matches!(commit_hash.len(), 40 | 64) || !commit_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "Invalid commit hash for update_ref: {commit_hash:?}"
+        ));
+    }
 
     let output = Command::new("git")
         .args(["update-ref", ref_name, commit_hash])

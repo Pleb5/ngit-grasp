@@ -53,6 +53,13 @@ impl DeletionPolicy {
                 continue;
             }
 
+            // Event-authored identifiers are untrusted input: an admitted
+            // PR event may carry arbitrary extra `a` tags. Never join an
+            // identifier that is unsafe as a filesystem component.
+            if !git::validate_repository_identifier(&identifier) {
+                continue;
+            }
+
             paths.insert(self.repo_path_for_owner_and_identifier(
                 &owner_directory_component(&owner),
                 &identifier,
@@ -83,6 +90,12 @@ impl DeletionPolicy {
             &self.ctx.config.service_address(),
         )
         .into_iter()
+        // Clone-tag identifiers are percent-decoded event content: a
+        // segment such as `..%2F..%2Fvictim.git` survives URL-segment
+        // counting and decodes to a traversal string. The lexical
+        // `is_prs_repo_path` prefix check does not resolve `..`, so only a
+        // validated identifier may be joined into a path here.
+        .filter(|identifier| git::validate_repository_identifier(identifier))
         .map(|identifier| {
             crate::grasp06::paths::prs_repo_path(
                 &self.ctx.git_data_path,
