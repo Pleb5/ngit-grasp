@@ -213,25 +213,36 @@ async fn event_directed_loopback_git_url_is_rejected_without_fetch() {
     relay.stop().await;
 }
 
-/// Scenario 3: private, link-local, CGNAT, unspecified, and multicast literal
-/// IP addresses are all rejected for event-directed relay targets.
-/// `100.125.184.46` reproduces the address observed in production logs.
+/// Scenario 3: private, link-local, CGNAT, unspecified, IPv6-mapped, and
+/// multicast literal IP addresses are all rejected for event-directed relay
+/// targets. `100.125.184.46` reproduces the address observed in production
+/// logs; `169.254.169.254` is the canonical cloud metadata endpoint; the
+/// IPv6-mapped form proves IPv4-in-IPv6 literals are not a policy bypass.
 #[tokio::test]
 async fn event_directed_non_global_ip_relays_are_rejected() {
     let relay = TestRelay::start_with_sync_enforced_outbound_policy(None).await;
 
-    let forbidden_relays = [
-        "ws://10.11.12.13:4444".to_string(),
-        "ws://169.254.9.9:4444".to_string(),
-        "ws://100.125.184.46:7334".to_string(),
-        "ws://0.0.0.0:4444".to_string(),
-        "ws://224.0.0.1:4444".to_string(),
+    // Each entry is (announcement URL, substring the relay's rejection log
+    // must contain for it). The relay logs the *parsed* target, so the two
+    // forms differ where the URL parser normalizes: a scheme-default port is
+    // dropped (`:80` on ws) and an IPv6-mapped IPv4 literal prints in its
+    // mapped form (`[::ffff:127.0.0.1]` → `::ffff:7f00:1`).
+    let forbidden_relays: [(String, &str); 7] = [
+        ("ws://10.11.12.13:4444".to_string(), "10.11.12.13"),
+        ("ws://169.254.9.9:4444".to_string(), "169.254.9.9"),
+        // Cloud instance metadata (AWS/GCP/Azure) — must never be dialed.
+        ("ws://169.254.169.254:80".to_string(), "169.254.169.254"),
+        ("ws://100.125.184.46:7334".to_string(), "100.125.184.46"),
+        ("ws://0.0.0.0:4444".to_string(), "0.0.0.0"),
+        // IPv6-mapped IPv4 loopback must un-map and be rejected.
+        ("ws://[::ffff:127.0.0.1]:4444".to_string(), "::ffff:7f00:1"),
+        ("ws://224.0.0.1:4444".to_string(), "224.0.0.1"),
     ];
 
     let keys = Keys::generate();
     let identifier = "non-global-ip-targets";
     let mut relay_urls = vec![format!("ws://{}", relay.domain())];
-    relay_urls.extend(forbidden_relays.iter().cloned());
+    relay_urls.extend(forbidden_relays.iter().map(|(url, _)| url.clone()));
     let announcement = announcement_with_urls(
         &keys,
         identifier,
@@ -247,12 +258,15 @@ async fn event_directed_non_global_ip_relays_are_rejected() {
         .await
         .expect("announcement listing the service must be admitted");
 
-    for target in &forbidden_relays {
+    for (target_url, needle) in &forbidden_relays {
         let rejected = wait_for_log_line(&relay.log_path(), LOG_DEADLINE, |line| {
-            line.contains("Rejecting event-directed sync relay target") && line.contains(target)
+            line.contains("Rejecting event-directed sync relay target") && line.contains(needle)
         })
         .await;
-        assert!(rejected, "{target} must be rejected as a sync relay target");
+        assert!(
+            rejected,
+            "{target_url} must be rejected as a sync relay target"
+        );
     }
 
     client.disconnect().await;
