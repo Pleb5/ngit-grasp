@@ -94,6 +94,49 @@ pub(crate) fn is_hex_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Scrub the environment a spawned `git` child will inherit so that ambient
+/// operator configuration and host secrets cannot influence it.
+///
+/// The relay loads its signing key from the environment
+/// (`NGIT_RELAY_OWNER_NSEC`) and the parent's whole environment is otherwise
+/// inherited verbatim by every child — including under `/proc/<child>/environ`.
+/// Git also honours configuration injected through the environment
+/// (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`,
+/// `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`) and discovery variables
+/// (`GIT_DIR`, `GIT_WORK_TREE`, ...) that must come from the intended repo,
+/// not from a parent that happens to be inside a hook or rebase.
+///
+/// This mirrors the hermetic `grasp_audit::git_command()` test fixture. It is
+/// applied to the network-facing git spawn chokepoints (client receive-pack /
+/// upload-pack and the outbound fetch helper). It deliberately does NOT call
+/// `env_clear`: `PATH` (to find `git`), locale, and the explicitly-set
+/// `GIT_OBJECT_DIRECTORY`/`GIT_PROTOCOL` must survive.
+///
+/// Operates on a [`std::process::Command`] so callers can inspect the result
+/// and wrap it with [`tokio::process::Command::from`] when async is needed.
+pub(crate) fn scrub_git_child_env(command: &mut std::process::Command) {
+    // Host secrets never belong in a subprocess environment.
+    command.env_remove(crate::config::RELAY_OWNER_NSEC_ENV);
+    // Neutralise environment-injected git config.
+    command.env_remove("GIT_CONFIG_COUNT");
+    command.env_remove("GIT_CONFIG_PARAMETERS");
+    // Point config resolution at nothing rather than operator dotfiles.
+    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command.env("GIT_CONFIG_SYSTEM", "/dev/null");
+    // Repository discovery must come from the explicit cwd / --git-dir.
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+    ] {
+        command.env_remove(var);
+    }
+    // Never block on a credential/passphrase prompt inside a child.
+    command.env("GIT_TERMINAL_PROMPT", "0");
+}
+
 /// Check if a commit exists in the repository
 ///
 /// # Arguments
@@ -998,5 +1041,42 @@ mod tests {
         assert!(result.is_err(), "non-hex commit hash must be rejected");
         // A hex hash still succeeds (guard does not over-reject).
         assert!(update_ref(&repo_path, "refs/heads/ok", &commit_hash).is_ok());
+    }
+
+    #[test]
+    fn test_scrub_git_child_env_removes_secrets_and_ambient_config() {
+        let mut command = std::process::Command::new("git");
+        // Seed the child with the values the scrub must neutralise.
+        command.env(crate::config::RELAY_OWNER_NSEC_ENV, "nsec1secret");
+        command.env("GIT_CONFIG_COUNT", "1");
+        command.env("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/evil'");
+        command.env("GIT_DIR", "/not/the/repo");
+        command.env("GIT_WORK_TREE", "/not/the/tree");
+        command.env("GIT_CONFIG_GLOBAL", "/home/operator/.gitconfig");
+
+        super::scrub_git_child_env(&mut command);
+
+        let env = command
+            .get_envs()
+            .map(|(name, value)| (name.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect::<std::collections::HashMap<_, _>>();
+        use std::ffi::OsStr;
+        let removed = |k: &str| env.get(OsStr::new(k)) == Some(&None);
+        let set_to = |k: &str, want: &str| {
+            env.get(OsStr::new(k)) == Some(&Some(std::ffi::OsString::from(want)))
+        };
+
+        // The relay owner signing key must never reach a subprocess.
+        assert!(removed("NGIT_RELAY_OWNER_NSEC"));
+        // Environment-injected git config is neutralised.
+        assert!(removed("GIT_CONFIG_COUNT"));
+        assert!(removed("GIT_CONFIG_PARAMETERS"));
+        assert!(set_to("GIT_CONFIG_GLOBAL", "/dev/null"));
+        assert!(set_to("GIT_CONFIG_SYSTEM", "/dev/null"));
+        // Discovery variables must come from cwd / --git-dir, not the parent.
+        assert!(removed("GIT_DIR"));
+        assert!(removed("GIT_WORK_TREE"));
+        // No interactive credential prompt inside a child.
+        assert!(set_to("GIT_TERMINAL_PROMPT", "0"));
     }
 }

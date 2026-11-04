@@ -543,29 +543,31 @@ fn hardened_git_command(
     negotiation_algorithm: Option<&str>,
     args: &[String],
 ) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-c")
+    // Build on a std Command so the child environment can be scrubbed and
+    // inspected (tokio's Command exposes no env getter), then convert.
+    let mut base = std::process::Command::new("git");
+    // Inherit nothing sensitive or mutable from the operator environment
+    // (relay owner nsec, GIT_CONFIG_* injection, discovery vars). This is
+    // independent of the proxy/credential scrubbing applied below.
+    crate::git::scrub_git_child_env(&mut base);
+    base.arg("-c")
         .arg("http.followRedirects=false")
         .arg("-c")
         .arg("http.proxy=")
         .arg("-c")
         .arg("credential.helper=");
     if let Some(algorithm) = negotiation_algorithm {
-        command
-            .arg("-c")
+        base.arg("-c")
             .arg(format!("fetch.negotiationAlgorithm={algorithm}"));
     }
     if let Some(pin) = resolve_pin {
-        command.arg("-c").arg(format!("http.curloptResolve={pin}"));
+        base.arg("-c").arg(format!("http.curloptResolve={pin}"));
     }
     if let Some(header) = auth_header {
-        command
-            .arg("-c")
+        base.arg("-c")
             .arg(format!("http.extraHeader=Authorization: {header}"));
     }
-    command
-        .args(args)
+    base.args(args)
         .env("GIT_ALLOW_PROTOCOL", "http:https")
         .env_remove("http_proxy")
         .env_remove("HTTP_PROXY")
@@ -577,11 +579,13 @@ fn hardened_git_command(
         .env("LC_ALL", "C")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         .current_dir(repo_path);
     if let Some(object_directory) = object_directory {
-        command.env("GIT_OBJECT_DIRECTORY", object_directory);
+        base.env("GIT_OBJECT_DIRECTORY", object_directory);
     }
+
+    let mut command = Command::from(base);
+    command.kill_on_drop(true);
     command
 }
 

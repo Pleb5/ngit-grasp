@@ -53,7 +53,13 @@ impl GitSubprocess {
     ) -> std::io::Result<Self> {
         let repo_path = repo_path.as_ref();
 
-        let mut cmd = Command::new("git");
+        // Build on a std Command so the environment can be scrubbed and the
+        // result inspected (tokio's Command exposes no env getter). Convert to
+        // tokio after the env is final.
+        let mut cmd = std::process::Command::new("git");
+        // Keep ambient operator config and host secrets (e.g. the relay owner
+        // nsec) out of the client-reachable upload-pack / receive-pack child.
+        super::scrub_git_child_env(&mut cmd);
 
         // GRASP-01 requirement: MUST include `allow-reachable-sha1-in-want`,
         // `allow-tip-sha1-in-want`, and `uploadpack.allowFilter` in advertisement
@@ -75,11 +81,6 @@ impl GitSubprocess {
         cmd.arg("--stateless-rpc");
         cmd.arg(repo_path);
 
-        cmd.kill_on_drop(true);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
         // Set GIT_PROTOCOL environment variable if provided
         // This enables Git protocol v2 support for modern git clients
         if let Some(protocol) = git_protocol {
@@ -88,6 +89,12 @@ impl GitSubprocess {
         if let Some(object_directory) = object_directory {
             cmd.env("GIT_OBJECT_DIRECTORY", object_directory.as_ref());
         }
+
+        let mut cmd = Command::from(cmd);
+        cmd.kill_on_drop(true);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
 
         let child = cmd.spawn()?;
 
