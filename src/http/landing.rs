@@ -557,11 +557,11 @@ pub fn get_html(config: &Config) -> String {
     format!(
         include_str!("../../templates/landing.html"),
         base_css = get_base_css(),
-        relay_name = config.relay_name(),
-        relay_description = config.relay_description,
+        relay_name = escape_html(&config.relay_name()),
+        relay_description = escape_html(&config.relay_description),
         version = get_version(),
         nip11_version = escape_html(&nip11.version),
-        curation = curation,
+        curation = escape_html(&curation),
         repo_acceptance_criteria = escape_html(&nip11.repo_acceptance_criteria),
         theme_toggle = get_theme_toggle_html(),
         theme_script = get_theme_script(),
@@ -640,7 +640,7 @@ pub fn get_generic_404_html(config: &Config, path: &str) -> String {
 </body>
 </html>"##,
         base_css = get_base_css(),
-        relay_name = config.relay_name(),
+        relay_name = escape_html(&config.relay_name()),
         home_path = escape_html(&home_path),
         path = escape_html(path),
         version = get_version(),
@@ -741,10 +741,10 @@ pub fn get_404_html(config: &Config, npub: &str, identifier: &str) -> String {
 </body>
 </html>"##,
         base_css = get_base_css(),
-        relay_name = config.relay_name(),
+        relay_name = escape_html(&config.relay_name()),
         home_path = escape_html(&home_path),
-        npub = npub,
-        identifier = identifier,
+        npub = escape_html(npub),
+        identifier = escape_html(identifier),
         version = get_version(),
         footer_script = get_footer_script(),
         theme_toggle = get_theme_toggle_html(),
@@ -892,11 +892,11 @@ pub fn get_repo_html(config: &Config, npub: &str, identifier: &str) -> String {
 </body>
 </html>"##,
         base_css = get_base_css(),
-        relay_name = config.relay_name(),
+        relay_name = escape_html(&config.relay_name()),
         home_path = escape_html(&home_path),
         relay_path = relay_path,
-        npub = npub,
-        identifier = identifier,
+        npub = escape_html(npub),
+        identifier = escape_html(identifier),
         encoded_identifier = percent_encode(identifier),
         version = get_version(),
         theme_toggle = get_theme_toggle_html(),
@@ -919,5 +919,63 @@ mod tests {
             "reflected request path must be HTML-escaped"
         );
         assert!(!html.contains("<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn repo_404_escapes_identifier_and_npub() {
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "relay.example"]).unwrap();
+        // The identifier lands inside `<code>…</code>`. Slash-free payloads
+        // like `<img … onerror=…>` are the live primitive: they pass
+        // `validate_repository_identifier` (no `/`, `\`, NUL), so a percent-
+        // encoded request such as `/%3Cimg%20…%3E.git` decodes straight into
+        // the page. (Closing-tag breakouts like `</code><script>` need a `/`
+        // and are rejected by identifier validation before reaching here; the
+        // assertion still guards the slot at unit level if routing changes.)
+        let npub = "npub1evil<script>";
+        let identifier = r#"<img src=x onerror=alert(1)>"#;
+        let html = get_404_html(&config, npub, identifier);
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "repo-404 identifier/npub must be HTML-escaped"
+        );
+        assert!(!html.contains(identifier));
+        assert!(!html.contains("npub1evil<script>"));
+    }
+
+    #[test]
+    fn repo_page_escapes_identifier_and_npub() {
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "relay.example"]).unwrap();
+        let npub = "npub1evil<script>";
+        // Slash-free stored-XSS primitive for the `<h1>…</h1>` slot.
+        let identifier = r#"<img src=x onerror=alert(1)>"#;
+        let html = get_repo_html(&config, npub, identifier);
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "repo-page identifier/npub must be HTML-escaped"
+        );
+        assert!(!html.contains(identifier));
+        assert!(!html.contains("npub1evil<script>"));
+    }
+
+    /// The repo page embeds the coordinate in an inline `<script>` block
+    /// (GitWorkshop link building). Only the percent-encoded identifier and
+    /// the bech32-constrained npub land inside the JS string literal there —
+    /// both inert without escaping — but escaping the plain identifier and
+    /// npub everywhere they DO appear keeps the page safe if a future
+    /// template change moves a raw value into a JS string or attribute
+    /// context. `'` → `&#39;` closes single-quoted-string breakouts;
+    /// `<` → `&lt;` closes `</script>` early termination.
+    #[test]
+    fn repo_page_escapes_script_and_quote_metacharacters() {
+        let config = Config::try_parse_from(["ngit-grasp", "--domain", "relay.example"]).unwrap();
+        let valid_npub =
+            "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgg";
+        for identifier in ["';alert('x')//", "<script>alert(1)</script>"] {
+            let html = get_repo_html(&config, valid_npub, identifier);
+            assert!(
+                !html.contains(identifier),
+                "raw identifier must not appear anywhere in the page: {identifier}"
+            );
+        }
     }
 }
