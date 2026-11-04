@@ -87,6 +87,8 @@ struct RelayOptions {
     log_level: Option<String>,
     relay_max_subscriptions: Option<usize>,
     sync_recursive_descendant_limit: Option<usize>,
+    /// NGIT_GIT_HTTP_MAX_BODY_BYTES override (None = production default).
+    git_http_max_body_bytes: Option<usize>,
     private_members: Option<String>,
     /// Explicit NGIT_USER_INDEX_RELAYS value (comma-separated), overriding
     /// the bootstrap relay's double duty as the sole user-index target.
@@ -559,6 +561,19 @@ impl TestRelay {
         .await
     }
 
+    /// Start a relay with a small git-HTTP body cap so oversized/bomb
+    /// rejection can be exercised without sending ~512 MiB.
+    pub async fn start_with_git_http_max_body_bytes(limit: usize) -> Self {
+        Self::start_internal(
+            port::reserve_port(),
+            RelayOptions {
+                git_http_max_body_bytes: Some(limit),
+                ..RelayOptions::default()
+            },
+        )
+        .await
+    }
+
     pub async fn start_with_blossom_proxy(
         reservation: port::PortReservation,
         backend: String,
@@ -962,6 +977,10 @@ impl TestRelay {
 
         if let Some(limit) = options.sync_recursive_descendant_limit {
             cmd.env("NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT", limit.to_string());
+        }
+
+        if let Some(limit) = options.git_http_max_body_bytes {
+            cmd.env("NGIT_GIT_HTTP_MAX_BODY_BYTES", limit.to_string());
         }
 
         // Add negentropy disable flag if requested

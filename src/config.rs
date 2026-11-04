@@ -928,6 +928,21 @@ pub struct Config {
     #[arg(long, env = "NGIT_RELAY_FILTER_LIMIT", default_value_t = 500)]
     pub relay_filter_limit: usize,
 
+    /// Maximum git smart-HTTP request body in bytes, applied to both the raw
+    /// (compressed) body and, for `Content-Encoding: gzip`, the decompressed
+    /// body. Bodies that exceed the limit are rejected with 413 before they
+    /// can be buffered in memory, bounding the memory a push can force the
+    /// relay to allocate (a gzip body can otherwise expand ~1000x).
+    ///
+    /// Legitimate pushes of large code repositories must fit under this
+    /// budget; raise it for hosts that accept very large packs.
+    #[arg(
+        long,
+        env = "NGIT_GIT_HTTP_MAX_BODY_BYTES",
+        default_value_t = 512 * 1024 * 1024
+    )]
+    pub git_http_max_body_bytes: usize,
+
     /// Application log level or an explicit tracing filter expression.
     /// Bare levels keep dependency logging at warn.
     #[arg(long, env = "NGIT_LOG_LEVEL", default_value = "info")]
@@ -1707,6 +1722,7 @@ impl Config {
             relay_max_subscriptions: 500,
             relay_max_event_size_bytes: 192 * 1024,
             relay_filter_limit: 500,
+            git_http_max_body_bytes: 512 * 1024 * 1024,
             log_level: "debug".to_string(),
         }
     }

@@ -1634,6 +1634,29 @@ The NIP-11 document advertises `NGIT_RELAY_MAX_SUBSCRIPTIONS` as
 per-connection subscription ledger and adaptive pagination. Event size has no
 equivalent standard NIP-11 field, so it remains documented configuration only.
 
+#### `NGIT_GIT_HTTP_MAX_BODY_BYTES`
+
+**Description:** Maximum git smart-HTTP request body in bytes. Applied twice: to the raw (on-the-wire, possibly gzip-compressed) body **and** to the decompressed body when the client sends `Content-Encoding: gzip`. A body that exceeds the limit on either measure is rejected with HTTP `413 Payload Too Large` before the relay buffers it in memory. This bounds the memory a single push can force the relay to allocate, defeating both oversized uploads and gzip compression bombs (~1000x expansion).  
+**Type:** Integer  
+**Default:** `536870912` (512 MiB)  
+**Required:** No
+
+**Examples:**
+
+```bash
+# Lower bound for a memory-constrained relay
+NGIT_GIT_HTTP_MAX_BODY_BYTES=134217728   # 128 MiB
+
+# Higher bound for hosts accepting very large pushes
+NGIT_GIT_HTTP_MAX_BODY_BYTES=2147483648  # 2 GiB
+```
+
+**Notes:**
+
+- Legitimate pushes of large code repositories must fit under this budget; a receive-pack body is buffered in memory before being streamed to the git subprocess, so the cap directly bounds that allocation.
+- A gzip body larger in *compressed* form than the limit is rejected before any decompression is attempted; a body whose *decompressed* size exceeds the limit is treated as a compression bomb and rejected.
+- Applies to both the standard `/<npub>/<identifier>.git/git-*-pack` endpoints and the `/prs/` endpoints.
+
 ---
 
 ### Logging Configuration

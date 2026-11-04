@@ -63,6 +63,95 @@ fn is_peer_scoped_http_error(error: &hyper::Error) -> bool {
         || error.is_body_write_aborted()
 }
 
+/// Reads a git smart-HTTP request body into memory with a hard byte cap on
+/// BOTH the raw (on-the-wire, possibly gzipped) body and the decompressed
+/// body.
+///
+/// The naive `req.collect()` buffers the whole request with no limit, and a
+/// `GzDecoder` can expand a small gzip body by ~1000x, so an anonymous client
+/// could otherwise force the relay to allocate unbounded memory. Bounding the
+/// compressed read stops oversized uploads; bounding the decompressed output
+/// stops compression bombs. In either case we return 413 before the memory is
+/// committed.
+///
+/// On success returns the (decompressed if `gzip`) body bytes, matching the
+/// previous behavior of silently using the raw body when the bytes are not
+/// actually gzip-compressed. On an over-limit body returns `Err(())` so the
+/// caller can respond 413 (it owns response framing and CORS headers).
+async fn read_git_request_body(
+    req: Request<Incoming>,
+    content_encoding: Option<&str>,
+    max_body_bytes: usize,
+) -> Result<Bytes, ()> {
+    use http_body_util::Limited;
+
+    // Cap the on-the-wire (compressed) body. `Limited` yields a LengthLimitError
+    // from `collect()` once the body grows past `max_body_bytes`, so we never
+    // buffer more than that even for chunked encoding without a Content-Length.
+    let limited = Limited::new(req.into_body(), max_body_bytes);
+    let raw_body = match limited.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            tracing::warn!(
+                max_body_bytes,
+                "git HTTP request body exceeded configured limit"
+            );
+            return Err(());
+        }
+    };
+
+    if content_encoding != Some("gzip") {
+        return Ok(raw_body);
+    }
+
+    gunzip_capped(&raw_body, max_body_bytes)
+}
+
+/// Gunzip `raw_body`, rejecting any stream whose decompressed size exceeds
+/// `max_body_bytes`.
+///
+/// A small valid gzip body can describe an output ~1000x its size (a
+/// compression bomb), so decompression must be bounded independently of the
+/// already-capped compressed read. This reads through `take(max_body_bytes +
+/// 1)`, which stops the decoder — and therefore the destination `Vec` growth —
+/// at the budget regardless of how large the stream claims to be; a stream
+/// that produces more than the budget surfaces in the `Ok` arm with
+/// `decompressed.len() > max_body_bytes` and is rejected. The allocation is
+/// therefore bounded at `max_body_bytes + 1`, never the bomb's full size.
+///
+/// Returns the raw body unchanged when it is not actually gzip (`Err` from the
+/// decoder), preserving the handler's historical tolerance for mislabeled
+/// bodies.
+fn gunzip_capped(raw_body: &[u8], max_body_bytes: usize) -> Result<Bytes, ()> {
+    use std::io::Read as _;
+
+    let mut decompressed = Vec::new();
+    let mut bounded = flate2::read::GzDecoder::new(raw_body).take(max_body_bytes as u64 + 1);
+    match bounded.read_to_end(&mut decompressed) {
+        Ok(_) if decompressed.len() <= max_body_bytes => {
+            tracing::debug!(
+                "Decompressed gzip body: {} -> {} bytes",
+                raw_body.len(),
+                decompressed.len()
+            );
+            Ok(Bytes::from(decompressed))
+        }
+        Ok(_) => {
+            tracing::warn!(
+                max_body_bytes,
+                "git HTTP gzip body decompressed beyond configured limit"
+            );
+            Err(())
+        }
+        Err(e) => {
+            tracing::warn!("Failed to decompress gzip body: {}", e);
+            // Fall back to raw body (might work if not actually gzip),
+            // preserving prior behavior for mislabeled bodies.
+            Ok(Bytes::copy_from_slice(raw_body))
+        }
+    }
+}
+
 /// CORS headers required by GRASP-01 specification (lines 48-51)
 const CORS_ALLOW_ORIGIN: &str = "*";
 const CORS_ALLOW_METHODS: &str = "GET, POST";
@@ -289,27 +378,23 @@ impl Service<Request<Incoming>> for HttpService {
                 let config_clone = self.config.clone();
 
                 return Box::pin(async move {
-                    // Collect (and gunzip if needed) the request body just like
-                    // the standard git branch does.
-                    let raw_body = req
-                        .collect()
-                        .await
-                        .map(|collected| collected.to_bytes())
-                        .unwrap_or_else(|_| Bytes::new());
-                    let body_bytes = if content_encoding.as_deref() == Some("gzip") {
-                        use flate2::read::GzDecoder;
-                        use std::io::Read;
-                        let mut decoder = GzDecoder::new(&raw_body[..]);
-                        let mut decompressed = Vec::new();
-                        match decoder.read_to_end(&mut decompressed) {
-                            Ok(_) => Bytes::from(decompressed),
-                            Err(e) => {
-                                tracing::warn!("/prs/ gzip decompress failed: {}", e);
-                                raw_body
-                            }
+                    // Read (and gunzip if needed) the request body with the
+                    // same hard size caps as the standard git branch.
+                    let body_bytes = match read_git_request_body(
+                        req,
+                        content_encoding.as_deref(),
+                        config_clone.git_http_max_body_bytes,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(()) => {
+                            return Ok(add_cors_headers(
+                                Response::builder().status(hyper::StatusCode::PAYLOAD_TOO_LARGE),
+                            )
+                            .body(full_body(Bytes::from_static(b"payload too large")))
+                            .unwrap());
                         }
-                    } else {
-                        raw_body
                     };
 
                     let result: Result<Response<HttpBody>, git::handlers::GitError> =
@@ -504,41 +589,25 @@ impl Service<Request<Incoming>> for HttpService {
                 .expect("parse_git_url validated repository coordinate");
             let metrics_clone = self.metrics.clone();
             let relay = self.relay.clone();
+            let max_body_bytes = self.config.git_http_max_body_bytes;
 
             return Box::pin(async move {
-                // Collect request body once before the match statement
-                let raw_body = req
-                    .collect()
-                    .await
-                    .map(|collected| collected.to_bytes())
-                    .unwrap_or_else(|_| Bytes::new());
-
-                // Decompress gzip-encoded request bodies
-                // Git clients send Content-Encoding: gzip for POST requests
-                let body_bytes = if content_encoding.as_deref() == Some("gzip") {
-                    use flate2::read::GzDecoder;
-                    use std::io::Read;
-
-                    let mut decoder = GzDecoder::new(&raw_body[..]);
-                    let mut decompressed = Vec::new();
-                    match decoder.read_to_end(&mut decompressed) {
-                        Ok(_) => {
-                            tracing::debug!(
-                                "Decompressed gzip body: {} -> {} bytes",
-                                raw_body.len(),
-                                decompressed.len()
-                            );
-                            Bytes::from(decompressed)
+                // Read the request body with a hard cap on both the raw and
+                // gzip-decompressed size, rejecting oversized bodies (413)
+                // before they can be buffered in memory.
+                let body_bytes =
+                    match read_git_request_body(req, content_encoding.as_deref(), max_body_bytes)
+                        .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(()) => {
+                            return Ok(add_cors_headers(
+                                Response::builder().status(hyper::StatusCode::PAYLOAD_TOO_LARGE),
+                            )
+                            .body(full_body(Bytes::from_static(b"payload too large")))
+                            .unwrap());
                         }
-                        Err(e) => {
-                            tracing::warn!("Failed to decompress gzip body: {}", e);
-                            // Fall back to raw body (might work if not actually gzip)
-                            raw_body
-                        }
-                    }
-                } else {
-                    raw_body
-                };
+                    };
 
                 let result = match (method.as_ref(), subpath.as_str()) {
                     // GET|HEAD /info/refs?service=git-upload-pack or git-receive-pack
@@ -1183,5 +1252,72 @@ mod tests {
                 "unexpected kind: {kind:?}"
             );
         }
+    }
+
+    /// Build `n` bytes of gzip-compressed zeros (a compression bomb: highly
+    /// compressible, so a few hundred bytes on the wire describe `n` out).
+    fn gzip_of_zeros(n: usize) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![0u8; n]).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn gunzip_capped_passes_through_body_within_budget() {
+        let body = gzip_of_zeros(1024);
+        let out = gunzip_capped(&body, 4096).expect("in-budget body is accepted");
+        assert_eq!(out.len(), 1024);
+    }
+
+    #[test]
+    fn gunzip_capped_rejects_bomb_without_full_expansion() {
+        // 64 MiB of zeros compresses to ~65 KB on the wire. With a 1 MiB cap
+        // the decoder must be cut off at the budget, never materialising the
+        // full 64 MiB — the returned rejection is what makes the HTTP layer
+        // answer 413 instead of exhausting memory.
+        let bomb = gzip_of_zeros(64 * 1024 * 1024);
+        let cap = 1024 * 1024;
+        assert!(
+            bomb.len() < cap,
+            "fixture bomb must fit under the cap on the wire"
+        );
+        assert!(
+            gunzip_capped(&bomb, cap).is_err(),
+            "over-budget decompression must be rejected"
+        );
+    }
+
+    #[test]
+    fn gunzip_capped_bounds_destination_allocation() {
+        // The security property: the destination Vec is bounded by `take(cap+1)`
+        // regardless of how large the gzip stream claims to be. A stream that
+        // exceeds the budget reads exactly cap+1 bytes (then is rejected), one
+        // that fits reads its true length.
+        let over = gzip_of_zeros(8 * 1024 * 1024);
+        let cap = 1024 * 1024;
+        // Reading through take(cap+1) directly must stop at cap+1 even though
+        // the stream really contains 8 MiB.
+        use std::io::Read as _;
+        let mut dest = Vec::new();
+        let mut bounded = flate2::read::GzDecoder::new(&over[..]).take(cap as u64 + 1);
+        bounded.read_to_end(&mut dest).unwrap();
+        assert_eq!(dest.len(), cap + 1, "decoder output is capped at cap+1");
+
+        // And an exactly-in-budget stream is read in full.
+        let fits = gzip_of_zeros(cap);
+        let mut dest = Vec::new();
+        let mut bounded = flate2::read::GzDecoder::new(&fits[..]).take(cap as u64 + 1);
+        bounded.read_to_end(&mut dest).unwrap();
+        assert_eq!(dest.len(), cap);
+    }
+
+    #[test]
+    fn gunzip_capped_passes_through_non_gzip_body_unchanged() {
+        let raw = b"this is not gzip".to_vec();
+        let out = gunzip_capped(&raw, 1024).expect("non-gzip falls back to raw");
+        assert_eq!(&out[..], &raw[..]);
     }
 }

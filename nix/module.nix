@@ -790,6 +790,16 @@ let
         default = 500;
         description = "Per-filter result cap, including when limit is omitted";
       };
+      gitHttpMaxBodyBytes = mkOption {
+        type = types.ints.positive;
+        default = 512 * 1024 * 1024;
+        description = ''
+          Maximum git smart-HTTP request body in bytes, applied to both the raw
+          (compressed) body and, for Content-Encoding: gzip, the decompressed
+          body. Oversized bodies are rejected with HTTP 413 before being
+          buffered in memory, bounding push memory use against gzip bombs.
+        '';
+      };
 
       user = mkOption {
         type = types.str;
@@ -922,6 +932,7 @@ let
       NGIT_RELAY_MAX_SUBSCRIPTIONS = toString cfg.relayMaxSubscriptions;
       NGIT_RELAY_MAX_EVENT_SIZE_BYTES = toString cfg.relayMaxEventSizeBytes;
       NGIT_RELAY_FILTER_LIMIT = toString cfg.relayFilterLimit;
+      NGIT_GIT_HTTP_MAX_BODY_BYTES = toString cfg.gitHttpMaxBodyBytes;
       NGIT_USER_INDEX_RELAYS = concatStringsSep "," cfg.userIndexRelays;
       NGIT_SYNC_PLUS_FALLBACK_RELAYS =
         concatStringsSep "," cfg.syncPlusFallbackRelays;
