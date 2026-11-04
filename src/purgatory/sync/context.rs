@@ -914,9 +914,32 @@ async fn run_observed_git_command_with_policy(
     })
 }
 
+/// Signal the whole process group led by `pid`.
+///
+/// # Why `kill(-pid)` is safe here and must not be reordered
+///
+/// `pid` is the child id Tokio returned, and `process_group(0)` at spawn made
+/// that child the leader of a process group whose pgid equals `pid`. The
+/// caller (`run_observed_git_command_with_policy`) holds the child handle
+/// **unreaped** for the entire window during which this can be signalled, and
+/// every path reaps it via `child.wait()` *before* disarming the
+/// `ProcessGroupGuard`. Signalling therefore only ever happens while the
+/// leader's pid is still owned by that reaped-or-running child:
+///
+/// - An unreaped (running or zombie) child keeps `pid` reserved by the OS, so
+///   `pid` cannot have been recycled into an unrelated process group.
+/// - After reaping, the guard is disarmed first, so no signal is sent once the
+///   pid could be recycled.
+/// - Group *members* that exit early and get recycled do not rejoin this pgid:
+///   any process that calls `setpgid` gets a fresh group id, so `kill(-pgid)`
+///   can only ever hit descendants of the original leader.
+///
+/// Do not move the guard's `disarm()` to after `wait()`, and do not drop the
+/// child handle before signalling; doing either reopens the pid-reuse window.
 fn signal_process_group(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
     // SAFETY: `pid` is the live child id returned by Tokio, and the child was
-    // placed into a process group whose id equals that pid before spawn.
+    // placed into a process group whose id equals that pid before spawn. See
+    // the doc comment above for the pid-reuse invariant the caller upholds.
     let result = unsafe { libc::kill(-(pid as libc::pid_t), signal) };
     if result == 0 {
         Ok(())
