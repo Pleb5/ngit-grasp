@@ -135,7 +135,7 @@ impl Nip01SmokeTests {
         .run(|| async {
             // Step 1: GENERATE - Create TestContext and get ValidRepoServed fixture
             let ctx = TestContext::new(client);
-            let _event = ctx
+            let event = ctx
                 .get_fixture(FixtureKind::ValidRepoServed)
                 .await
                 .map_err(|e| format!("Failed to create ValidRepoServed fixture: {}", e))?;
@@ -151,8 +151,8 @@ impl Nip01SmokeTests {
                 .map_err(|e| format!("Failed to subscribe: {}", e))?;
 
             // Should have at least our event
-            if events.is_empty() {
-                return Err("No events received from subscription".to_string());
+            if !events.iter().any(|received| received.id == event.id) {
+                return Err(format!("Subscription omitted fixture event {}", event.id));
             }
 
             Ok(())
@@ -171,21 +171,113 @@ impl Nip01SmokeTests {
             "MUST support CLOSE to end subscriptions",
         )
         .run(|| async {
-            // For now, we just verify we can query events
-            // Full subscription management with CLOSE would require
-            // lower-level WebSocket access
-
-            let filter = Filter::new().kind(Kind::TextNote).limit(1);
-
-            let _events = client
-                .subscribe(vec![filter], Some(std::time::Duration::from_secs(2)))
+            Self::observe_close(client)
                 .await
-                .map_err(|e| format!("Failed to subscribe: {}", e))?;
-
-            // If we got here, subscription worked
-            Ok(())
+                .map_err(|error| format!("{error:#}"))
         })
         .await
+    }
+
+    async fn observe_close(client: &AuditClient) -> anyhow::Result<()> {
+        use anyhow::{anyhow, ensure, Context};
+        use std::time::Duration;
+
+        let issue = TestContext::new(client)
+            .get_fixture(FixtureKind::RepoWithIssue)
+            .await?;
+        let event = client
+            .event_builder(
+                Kind::TextNote,
+                format!("CLOSE check {}", uuid::Uuid::new_v4()),
+            )
+            .tag(Tag::event(issue.id))
+            .build(client.keys())?;
+        let relay = client
+            .client()
+            .relays()
+            .await
+            .into_values()
+            .next()
+            .context("No relay configured")?;
+        let filter = Filter::new().id(event.id);
+        let mut frames = Box::pin(relay.notifications().filter_map(|notification| {
+            std::future::ready(match notification {
+                RelayNotification::Message { message } => Some(*message),
+                _ => None,
+            })
+        }));
+        let closed = relay.subscribe(filter.clone()).await?;
+        let control = SubscriptionId::generate();
+        let budget = Duration::from_secs(5);
+        let result = tokio::time::timeout(budget, async {
+            loop {
+                let frame = frames
+                    .next()
+                    .await
+                    .context("Connection closed before first EOSE")?;
+                if matches!(frame, RelayMessage::EndOfStoredEvents(id) if *id == closed) {
+                    break;
+                }
+            }
+            // Keep the SDK subscription registered locally so a service that
+            // ignores this CLOSE cannot have its stray EVENT discarded by the SDK.
+            relay.send_msg(ClientMessage::close(closed.clone())).await?;
+            relay.subscribe(filter).with_id(control.clone()).await?;
+            loop {
+                let frame = frames
+                    .next()
+                    .await
+                    .context("Connection closed before control EOSE")?;
+                if matches!(frame, RelayMessage::EndOfStoredEvents(id) if *id == control) {
+                    break;
+                }
+            }
+            let id = client.send_event(event).await?;
+            let mut deliveries = Box::pin(frames.filter_map(|frame| {
+                std::future::ready(match frame {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if event.id == id => Some(subscription_id.into_owned()),
+                    _ => None,
+                })
+            }));
+            loop {
+                let sub = deliveries
+                    .next()
+                    .await
+                    .context("Connection closed before event delivery")?;
+                ensure!(
+                    sub != closed,
+                    "Service sent an EVENT on the closed subscription"
+                );
+                if sub == control {
+                    break;
+                }
+            }
+
+            // Live deliveries can arrive in either order. Observe the closed
+            // subscription briefly after the control saw the same event.
+            let closed_delivery = async {
+                while let Some(sub) = deliveries.next().await {
+                    ensure!(
+                        sub != closed,
+                        "Service sent an EVENT on the closed subscription"
+                    );
+                }
+                Err(anyhow!("Connection closed during the CLOSE check"))
+            };
+            tokio::time::timeout(Duration::from_millis(250), closed_delivery)
+                .await
+                .unwrap_or(Ok(()))
+        })
+        .await;
+        let close_cleanup = relay.unsubscribe(&closed).await;
+        let control_cleanup = relay.unsubscribe(&control).await;
+        result.context("Timed out observing subscription closure")??;
+        close_cleanup?;
+        control_cleanup?;
+        Ok(())
     }
 
     /// Test 5: Rejects events with invalid signatures
