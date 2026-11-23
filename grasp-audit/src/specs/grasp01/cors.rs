@@ -410,8 +410,7 @@ fn check_cors_allow_headers(response: &reqwest::Response, context: &str) -> Resu
         .map_err(|e| format!("Invalid Access-Control-Allow-Headers header value: {}", e))?;
 
     // The header should contain at least Content-Type (case-insensitive)
-    let headers_lower = value.to_lowercase();
-    if !headers_lower.contains("content-type") {
+    if !allows_content_type(value) {
         return Err(format!(
             "Expected Access-Control-Allow-Headers to include Content-Type, got: '{}' on {}",
             value, context
@@ -419,6 +418,12 @@ fn check_cors_allow_headers(response: &reqwest::Response, context: &str) -> Resu
     }
 
     Ok(())
+}
+
+fn allows_content_type(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|name| name.trim().eq_ignore_ascii_case("Content-Type"))
 }
 
 /// Check OPTIONS preflight response
@@ -445,6 +450,12 @@ fn check_options_response(response: &reqwest::Response, context: &str) -> Result
 mod tests {
     use super::*;
     use crate::AuditConfig;
+
+    #[test]
+    fn cors_requires_the_complete_content_type_token() {
+        assert!(allows_content_type("Authorization, CONTENT-Type"));
+        assert!(!allows_content_type("X-Content-Type-Options"));
+    }
 
     #[tokio::test]
     #[ignore] // Requires running relay
