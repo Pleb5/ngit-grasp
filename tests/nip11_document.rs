@@ -80,3 +80,30 @@ async fn audit_rejects_oversized_nip11_before_scoring_fields() {
         specs::grasp06::fixtures::advertises_grasp(&TestContext::new(&client), "GRASP-06").await;
     assert!(discovery.unwrap_err().to_string().contains("byte limit"));
 }
+
+#[tokio::test]
+async fn audit_accepts_a_minimal_grasp_nip11_document() {
+    let relay = common::MockRelay::start_with_nip11_document(serde_json::json!({
+        "supported_grasps": ["GRASP-01"],
+        "repo_acceptance_criteria": "Open"
+    }))
+    .await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let results = specs::Nip11DocumentTests::run_all(&client).await;
+    assert!(results.all_passed(), "{:#?}", results.results);
+}
+
+#[tokio::test]
+async fn audit_rejects_mixed_supported_grasp_types() {
+    let relay = common::MockRelay::start_with_nip11_document(serde_json::json!({
+        "supported_grasps": ["GRASP-01", 6]
+    }))
+    .await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let result = specs::Nip11DocumentTests::test_nip11_supported_grasps_field(&client).await;
+    assert!(result.error.unwrap().contains("must be strings"));
+}

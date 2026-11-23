@@ -8,9 +8,9 @@
 //! - Includes repo_acceptance_criteria field describing acceptance policy
 //! - Handles curation field correctly (present if curated, absent otherwise)
 
-use crate::probe::{read_limited_body, MAX_NIP11_BODY_BYTES};
 use crate::specs::grasp01::SpecRef;
-use crate::{AuditClient, AuditResult, TestResult};
+use crate::specs::grasp06::fixtures::Nip11DocFixture;
+use crate::{AuditClient, AuditResult, TestContext, TestResult};
 
 pub struct Nip11DocumentTests;
 
@@ -43,48 +43,14 @@ impl Nip11DocumentTests {
             "MUST serve NIP-11 document",
         )
         .run(|| async {
-            // 1. Extract HTTP(S) URL from client's WebSocket URL
-            let ws_url = client
-                .relay_url()
+            let doc = TestContext::new(client)
+                .get(&Nip11DocFixture)
                 .await
-                .map_err(|e| format!("Failed to get relay URL: {}", e))?;
-            let http_url = AuditClient::ws_to_http_url(&ws_url)
-                .map_err(|e| format!("Failed to convert WebSocket URL to HTTP: {}", e))?;
+                .map_err(|e| e.to_string())?;
 
-            // 2. HTTP GET to base URL with Accept: application/nostr+json header
-            let http_client = crate::network::http_client();
-            let response = http_client
-                .get(&http_url)
-                .header("Accept", "application/nostr+json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
-
-            // 3. Verify 200 OK response
-            if !response.status().is_success() {
-                return Err(format!(
-                    "Expected 200 OK, got {} {}",
-                    response.status().as_u16(),
-                    response.status().canonical_reason().unwrap_or("Unknown")
-                ));
+            if !doc.is_object() {
+                return Err("NIP-11 document must be a JSON object".to_string());
             }
-
-            // 4. Verify response is valid JSON
-            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
-                .await
-                .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-            let doc: serde_json::Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("Response is not valid JSON: {}", e))?;
-
-            // 5. Verify has required NIP-11 fields
-            let required_fields = ["name", "description", "software", "version"];
-            for field in &required_fields {
-                if doc.get(field).is_none() {
-                    return Err(format!("Missing required NIP-11 field: {}", field));
-                }
-            }
-
             Ok(())
         })
         .await
@@ -101,28 +67,10 @@ impl Nip11DocumentTests {
             "MUST list supported GRASPs as string array",
         )
         .run(|| async {
-            // 1. Fetch NIP-11 document
-            let ws_url = client
-                .relay_url()
+            let doc = TestContext::new(client)
+                .get(&Nip11DocFixture)
                 .await
-                .map_err(|e| format!("Failed to get relay URL: {}", e))?;
-            let http_url = AuditClient::ws_to_http_url(&ws_url)
-                .map_err(|e| format!("Failed to convert WebSocket URL to HTTP: {}", e))?;
-
-            let http_client = crate::network::http_client();
-            let response = http_client
-                .get(&http_url)
-                .header("Accept", "application/nostr+json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
-
-            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
-                .await
-                .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-            let doc: serde_json::Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("Response is not valid JSON: {}", e))?;
+                .map_err(|e| e.to_string())?;
 
             // 2. Verify `supported_grasps` field exists
             let supported_grasps = doc
@@ -135,12 +83,12 @@ impl Nip11DocumentTests {
                 .ok_or_else(|| "supported_grasps must be an array".to_string())?;
 
             // 4. Verify array includes "GRASP-01"
-            let grasp_strings: Vec<String> = grasps_array
+            let grasp_strings: Vec<&str> = grasps_array
                 .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
+                .map(|v| v.as_str().ok_or("supported_grasps entries must be strings"))
+                .collect::<Result<_, _>>()?;
 
-            if !grasp_strings.contains(&"GRASP-01".to_string()) {
+            if !grasp_strings.contains(&"GRASP-01") {
                 return Err(format!(
                     "supported_grasps must include 'GRASP-01', found: {:?}",
                     grasp_strings
@@ -148,7 +96,7 @@ impl Nip11DocumentTests {
             }
 
             // 5. Verify format: each entry should match pattern "GRASP-\d{2}"
-            let grasp_pattern = regex::Regex::new(r"^GRASP-\d{2}$")
+            let grasp_pattern = regex::Regex::new(r"^GRASP-[0-9]{2}$")
                 .map_err(|e| format!("Failed to compile regex: {}", e))?;
 
             for grasp in &grasp_strings {
@@ -176,28 +124,10 @@ impl Nip11DocumentTests {
             "MUST list repository acceptance criteria",
         )
         .run(|| async {
-            // 1. Fetch NIP-11 document
-            let ws_url = client
-                .relay_url()
+            let doc = TestContext::new(client)
+                .get(&Nip11DocFixture)
                 .await
-                .map_err(|e| format!("Failed to get relay URL: {}", e))?;
-            let http_url = AuditClient::ws_to_http_url(&ws_url)
-                .map_err(|e| format!("Failed to convert WebSocket URL to HTTP: {}", e))?;
-
-            let http_client = crate::network::http_client();
-            let response = http_client
-                .get(&http_url)
-                .header("Accept", "application/nostr+json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
-
-            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
-                .await
-                .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-            let doc: serde_json::Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("Response is not valid JSON: {}", e))?;
+                .map_err(|e| e.to_string())?;
 
             // 2. Verify `repo_acceptance_criteria` field exists
             let criteria = doc
@@ -230,28 +160,10 @@ impl Nip11DocumentTests {
             "MUST include curation if curated, omit otherwise",
         )
         .run(|| async {
-            // 1. Fetch NIP-11 document
-            let ws_url = client
-                .relay_url()
+            let doc = TestContext::new(client)
+                .get(&Nip11DocFixture)
                 .await
-                .map_err(|e| format!("Failed to get relay URL: {}", e))?;
-            let http_url = AuditClient::ws_to_http_url(&ws_url)
-                .map_err(|e| format!("Failed to convert WebSocket URL to HTTP: {}", e))?;
-
-            let http_client = crate::network::http_client();
-            let response = http_client
-                .get(&http_url)
-                .header("Accept", "application/nostr+json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
-
-            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
-                .await
-                .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-            let doc: serde_json::Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("Response is not valid JSON: {}", e))?;
+                .map_err(|e| e.to_string())?;
 
             // 2. Check if `curation` field exists
             if let Some(curation) = doc.get("curation") {
