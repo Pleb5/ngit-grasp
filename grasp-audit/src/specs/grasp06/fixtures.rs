@@ -6,6 +6,7 @@
 //!
 //! See [`crate::Fixture`] for the caching model.
 
+use crate::probe::{read_limited_body, MAX_NIP11_BODY_BYTES};
 use crate::{AuditClient, Fixture, TestContext};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -50,9 +51,10 @@ impl Fixture for Nip11DocFixture {
             ));
         }
 
-        let json: Value = response
-            .json()
+        let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
             .await
+            .map_err(anyhow::Error::msg)?;
+        let json = serde_json::from_slice(&body)
             .map_err(|e| anyhow!("NIP-11 response is not valid JSON: {}", e))?;
 
         Ok(json)

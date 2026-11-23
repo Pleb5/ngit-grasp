@@ -17,6 +17,7 @@
 
 use crate::git_command;
 use crate::git_output::AuditGitOutput;
+use crate::probe::{read_limited_body, MAX_GIT_ADVERTISEMENT_BYTES};
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
@@ -364,7 +365,7 @@ impl GitCloneTests {
         }
 
         // Get response body
-        let body = match response.text().await {
+        let body = match read_limited_body(response, MAX_GIT_ADVERTISEMENT_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 return TestResult::new(
@@ -376,6 +377,7 @@ impl GitCloneTests {
             }
         };
 
+        let body = String::from_utf8_lossy(&body);
         // Check for required capabilities
         let has_allow_reachable = body.contains("allow-reachable-sha1-in-want");
         let has_allow_tip = body.contains("allow-tip-sha1-in-want");

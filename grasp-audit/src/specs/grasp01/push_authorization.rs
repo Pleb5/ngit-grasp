@@ -33,6 +33,7 @@ const PR_TEST_COMMIT_HASH: &str = "5a51b30e4615b572dcd5b9e487861b58605a5c21";
 
 use crate::git_command;
 use crate::git_output::AuditGitOutput;
+use crate::probe::{read_limited_body, MAX_GIT_ADVERTISEMENT_BYTES};
 use crate::specs::grasp01::SpecRef;
 use crate::{
     clone_repo, create_commit, create_deterministic_commit_with_variant, try_push, try_push_to_ref,
@@ -309,11 +310,11 @@ async fn get_default_branch_from_info_refs(
         ));
     }
 
-    let body = response
-        .text()
+    let body = read_limited_body(response, MAX_GIT_ADVERTISEMENT_BYTES)
         .await
         .map_err(|e| format!("Failed to read response body: {}", e))?;
 
+    let body = String::from_utf8_lossy(&body);
     // Parse the git smart HTTP response to find symref=HEAD:refs/heads/xxx
     // The format is: capabilities are space-separated after the first NUL byte
     // Example line: 0000000000000000000000000000000000000000 capabilities^{}\0symref=HEAD:refs/heads/master ...

@@ -41,8 +41,8 @@ fn expected_state_refs<'a>(
         .collect()
 }
 
-const MAX_NIP11_BODY_BYTES: usize = 256 * 1024;
-const MAX_GIT_ADVERTISEMENT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_NIP11_BODY_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_GIT_ADVERTISEMENT_BYTES: usize = 1024 * 1024;
 
 /// Stable identifiers for probe checks, in execution order.
 ///
@@ -306,7 +306,7 @@ fn repository_identifier(event: &Event) -> Result<String, String> {
     Ok(id)
 }
 
-async fn read_limited_body(
+pub(crate) async fn read_limited_body(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {

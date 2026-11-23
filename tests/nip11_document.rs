@@ -60,3 +60,23 @@ isolated_test!(test_nip11_document_exists);
 isolated_test!(test_nip11_supported_grasps_field);
 isolated_test!(test_nip11_repo_acceptance_criteria_field);
 isolated_test!(test_nip11_curation_field);
+
+#[tokio::test]
+async fn audit_rejects_oversized_nip11_before_scoring_fields() {
+    let relay = common::mock_relay::MockRelay::start_with_nip11_document(serde_json::json!({
+        "name": "fixture",
+        "description": "x".repeat(256 * 1024),
+        "version": "1",
+        "software": "fixture",
+        "supported_grasps": ["GRASP-01", "GRASP-06"]
+    }))
+    .await;
+    let client = AuditClient::new(&relay.url(), AuditConfig::isolated())
+        .await
+        .unwrap();
+    let document = specs::Nip11DocumentTests::test_nip11_document_exists(&client).await;
+    assert!(document.error.unwrap().contains("byte limit"));
+    let discovery =
+        specs::grasp06::fixtures::advertises_grasp(&TestContext::new(&client), "GRASP-06").await;
+    assert!(discovery.unwrap_err().to_string().contains("byte limit"));
+}

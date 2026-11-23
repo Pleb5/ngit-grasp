@@ -8,6 +8,7 @@
 //! - Includes repo_acceptance_criteria field describing acceptance policy
 //! - Handles curation field correctly (present if curated, absent otherwise)
 
+use crate::probe::{read_limited_body, MAX_NIP11_BODY_BYTES};
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, AuditResult, TestResult};
 
@@ -69,12 +70,11 @@ impl Nip11DocumentTests {
             }
 
             // 4. Verify response is valid JSON
-            let json_text = response
-                .text()
+            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-            let doc: serde_json::Value = serde_json::from_str(&json_text)
+            let doc: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("Response is not valid JSON: {}", e))?;
 
             // 5. Verify has required NIP-11 fields
@@ -117,12 +117,11 @@ impl Nip11DocumentTests {
                 .await
                 .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
 
-            let json_text = response
-                .text()
+            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-            let doc: serde_json::Value = serde_json::from_str(&json_text)
+            let doc: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("Response is not valid JSON: {}", e))?;
 
             // 2. Verify `supported_grasps` field exists
@@ -193,12 +192,11 @@ impl Nip11DocumentTests {
                 .await
                 .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
 
-            let json_text = response
-                .text()
+            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-            let doc: serde_json::Value = serde_json::from_str(&json_text)
+            let doc: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("Response is not valid JSON: {}", e))?;
 
             // 2. Verify `repo_acceptance_criteria` field exists
@@ -248,12 +246,11 @@ impl Nip11DocumentTests {
                 .await
                 .map_err(|e| format!("Failed to fetch NIP-11 document: {}", e))?;
 
-            let json_text = response
-                .text()
+            let body = read_limited_body(response, MAX_NIP11_BODY_BYTES)
                 .await
                 .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-            let doc: serde_json::Value = serde_json::from_str(&json_text)
+            let doc: serde_json::Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("Response is not valid JSON: {}", e))?;
 
             // 2. Check if `curation` field exists
