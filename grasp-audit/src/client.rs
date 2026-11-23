@@ -28,6 +28,7 @@ pub(crate) fn http_base(address: &str) -> std::borrow::Cow<'_, str> {
 /// - CLI creates one AuditClient → fixtures shared across all tests
 /// - cargo test creates one AuditClient per test → fixtures isolated per test
 pub struct AuditClient {
+    _fixture_proxy: Option<crate::pinned_proxy::PinnedSocksProxy>,
     client: Client,
     pub config: AuditConfig,
     keys: Keys,
@@ -56,6 +57,7 @@ impl AuditClient {
             .authenticator(SignerAuthenticator::new(keys.clone()))
             .build();
         Self {
+            _fixture_proxy: None,
             client,
             config,
             keys,
@@ -75,7 +77,8 @@ impl AuditClient {
     /// Connect with a caller-supplied signing identity.
     pub async fn new_with_keys(relay_url: &str, config: AuditConfig, keys: Keys) -> Result<Self> {
         let builder = Client::builder().authenticator(SignerAuthenticator::new(keys.clone()));
-        let client = match crate::network::websocket_proxy() {
+        let (proxy, fixture_proxy) = crate::network::websocket_proxy(relay_url).await?;
+        let client = match proxy {
             Some(proxy) => builder.proxy(proxy),
             None => builder,
         }
@@ -91,6 +94,7 @@ impl AuditClient {
             return Err(anyhow!("Failed to connect to relay at '{relay_url}'"));
         }
         Ok(Self {
+            _fixture_proxy: fixture_proxy,
             client,
             config,
             keys,
@@ -632,6 +636,7 @@ mod tests {
         let recursive_maintainer_keys = Keys::generate();
         let pr_author_keys = Keys::generate();
         let client = AuditClient {
+            _fixture_proxy: None,
             client: Client::builder()
                 .authenticator(SignerAuthenticator::new(keys.clone()))
                 .build(),
@@ -658,6 +663,7 @@ mod tests {
         let recursive_maintainer_keys = Keys::generate();
         let pr_author_keys = Keys::generate();
         let client = AuditClient {
+            _fixture_proxy: None,
             client: Client::builder()
                 .authenticator(SignerAuthenticator::new(keys.clone()))
                 .build(),

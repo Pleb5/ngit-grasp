@@ -153,8 +153,7 @@ NetworkMode::Local }` to `run_probe_with_options` for loopback fixtures.
 For an audit built from the lower-level Rust fixtures, prepare a
 `ServiceNetwork` and wrap client construction and suite execution in
 `network.run(async { ... })` to use the same pinned transports as the CLI.
-Standalone fixture helpers also support direct calls in trusted integration
-tests.
+Outside a network scope, `AuditClient` accepts only trusted loopback fixtures.
 
 ```rust
 use grasp_audit::*;

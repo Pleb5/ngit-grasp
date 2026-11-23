@@ -19,6 +19,7 @@ pub enum NetworkMode {
 /// The address set is resolved once and retained across all transports and
 /// reconnects for the lifetime of one run.
 pub struct ServiceNetwork {
+    service: reqwest::Url,
     proxy: PinnedSocksProxy,
     http: reqwest::Client,
     protocol: &'static str,
@@ -31,14 +32,7 @@ tokio::task_local! {
 
 impl ServiceNetwork {
     pub async fn prepare(service: &str, mode: NetworkMode, deadline: Instant) -> Result<Self> {
-        let url = reqwest::Url::parse(service).context("invalid service URL")?;
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            bail!("service URL must omit credentials, query and fragment");
-        }
+        let url = service_url(service)?;
         let protocol = match (url.scheme(), mode) {
             ("wss", _) => "https",
             ("ws", NetworkMode::Local) => "http",
@@ -64,6 +58,7 @@ impl ServiceNetwork {
             ))?)
             .build()?;
         Ok(Self {
+            service: url,
             proxy,
             http,
             protocol,
@@ -76,6 +71,21 @@ impl ServiceNetwork {
     pub async fn run<F: Future>(self, operation: F) -> F::Output {
         SERVICE.scope(self, operation).await
     }
+}
+
+fn service_url(service: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(service).context("invalid service URL")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("service URL must omit credentials, query and fragment");
+    }
+    if !matches!(url.scheme(), "ws" | "wss") {
+        bail!("expected a ws/wss service URL");
+    }
+    Ok(url)
 }
 
 fn http_builder() -> reqwest::ClientBuilder {
@@ -92,10 +102,50 @@ pub(crate) fn http_client() -> reqwest::Client {
         .unwrap_or_else(|_| http_builder().build().expect("initialize HTTP client"))
 }
 
-pub(crate) fn websocket_proxy() -> Option<nostr_sdk::prelude::Proxy> {
-    SERVICE
-        .try_with(|network| nostr_sdk::prelude::Proxy::all(network.proxy.address()))
-        .ok()
+/// Library fixtures can connect directly to a loopback literal. For the
+/// conventional localhost name, retain the validated address set for SDK
+/// reconnects as well. Remote targets require an explicit network scope.
+pub(crate) async fn websocket_proxy(
+    service: &str,
+) -> Result<(Option<nostr_sdk::prelude::Proxy>, Option<PinnedSocksProxy>)> {
+    let url = service_url(service)?;
+    if let Ok(proxy) = SERVICE.try_with(|network| {
+        if url != network.service {
+            bail!("client URL differs from the selected service");
+        }
+        Ok(nostr_sdk::prelude::Proxy::all(network.proxy.address()))
+    }) {
+        return Ok((Some(proxy?), None));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("service URL has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+    {
+        return Ok((None, None));
+    }
+    if !host.eq_ignore_ascii_case("localhost") {
+        bail!("wrap client construction and audit operations in ServiceNetwork::run for non-loopback services");
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("missing service port"))?;
+    let addresses = resolve(
+        host,
+        port,
+        NetworkMode::Local,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await?;
+    let pin = PinnedSocksProxy::start(host.to_owned(), port, addresses).await?;
+    Ok((
+        Some(nostr_sdk::prelude::Proxy::all(pin.address())),
+        Some(pin),
+    ))
 }
 
 pub(crate) fn configure_git(cmd: &mut Command) {
@@ -328,6 +378,30 @@ mod tests {
             other.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[tokio::test]
+    async fn library_clients_check_their_scope_before_connecting() {
+        assert!(websocket_proxy("ws://127.0.0.1:7000").await.is_ok());
+        let error = websocket_proxy("wss://service.example")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("ServiceNetwork::run"));
+        let network = ServiceNetwork::prepare(
+            "ws://127.0.0.1:7000/a",
+            NetworkMode::Local,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        network
+            .run(async {
+                assert!(websocket_proxy("ws://127.0.0.1:7000/a").await.is_ok());
+                assert!(websocket_proxy("ws://127.0.0.1:7000/b").await.is_err());
+                assert!(websocket_proxy("wss://127.0.0.1:7000/a").await.is_err());
+            })
+            .await;
     }
 
     #[tokio::test]
