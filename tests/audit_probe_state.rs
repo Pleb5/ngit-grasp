@@ -1,7 +1,10 @@
 mod common;
 
 use common::{publish_served_audit_repo_with_state, wait_for_event_served, TestRelay};
-use grasp_audit::{probe::run_probe, AuditClient, AuditConfig, DETERMINISTIC_COMMIT_HASH};
+use grasp_audit::{
+    run_probe_with_options, AuditClient, AuditConfig, NetworkMode, ProbeOptions,
+    DETERMINISTIC_COMMIT_HASH,
+};
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 
@@ -65,7 +68,17 @@ async fn probe_scopes_same_identifier_states_and_reports_extra_refs() {
             .unwrap();
     }
 
-    let report = run_probe(relay.url(), None, true, 10, 30).await;
+    let report = run_probe_with_options(
+        relay.url(),
+        None,
+        true,
+        10,
+        30,
+        ProbeOptions {
+            network: NetworkMode::Local,
+        },
+    )
+    .await;
     let selection = report
         .checks
         .iter()
@@ -98,7 +111,17 @@ async fn probe_scopes_same_identifier_states_and_reports_extra_refs() {
             .unwrap();
         assert!(result.status.success());
     }
-    let report = run_probe(relay.url(), None, true, 10, 30).await;
+    let report = run_probe_with_options(
+        relay.url(),
+        None,
+        true,
+        10,
+        30,
+        ProbeOptions {
+            network: NetworkMode::Local,
+        },
+    )
+    .await;
     let check = report
         .checks
         .iter()
@@ -111,5 +134,71 @@ async fn probe_scopes_same_identifier_states_and_reports_extra_refs() {
         "{error}"
     );
     assert!(error.contains("refs/tags/stale: unexpected ref"), "{error}");
+    relay.stop().await;
+}
+
+/// The release job builds the audit CLI before running this binary-level check.
+/// Both write paths run exclusively against this disposable service.
+#[tokio::test]
+#[ignore = "requires the separately built grasp-audit CLI"]
+async fn audit_release_cli_on_local_service() {
+    let relay = TestRelay::start_with_grasp_06_enabled().await;
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("../grasp-audit");
+    for args in [
+        &["probe", "--create-repo"][..],
+        &["probe"],
+        &["audit", "--spec", "all"],
+    ] {
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.args(args)
+            .args(["--service", relay.url(), "--local", "--json"])
+            .env_remove("GRASP_AUDIT_NSEC")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+            .await
+            .expect("local CLI exceeded deadline")
+            .expect("build the grasp-audit CLI before running the release test");
+        assert!(
+            output.status.success(),
+            "{args:?} failed\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if args[0] == "probe" {
+            assert_eq!(report["all_passed"], true);
+            let checks = report["checks"].as_array().unwrap();
+            assert!(checks
+                .iter()
+                .any(|check| check["name"] == "git_refs_match_state"));
+            assert!(checks
+                .iter()
+                .all(|check| check["passed"] == true && check["skipped"] == false));
+        } else {
+            assert_eq!(report["outcome"], "pass");
+            let specs = report["specs"].as_array().unwrap();
+            for id in ["GRASP-01", "GRASP-06"] {
+                let spec = specs.iter().find(|s| s["id"] == id).unwrap();
+                assert!(spec["counts"]["passed"].as_u64().unwrap() > 0);
+                assert_eq!(spec["counts"]["failed"], 0);
+                let skipped: Vec<_> = spec["tests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|test| test["outcome"] == "skipped")
+                    .map(|test| test["id"].as_str().unwrap())
+                    .collect();
+                if id == "GRASP-06" {
+                    assert_eq!(skipped, ["prs_namespace_404_when_grasp06_not_advertised"]);
+                } else {
+                    assert!(skipped.is_empty(), "{skipped:?}");
+                }
+            }
+        }
+    }
     relay.stop().await;
 }

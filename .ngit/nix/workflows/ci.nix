@@ -65,7 +65,11 @@ in {
     };
     text = builtins.readFile ./build-audit-macos.sh;
   };
-  auditTests = rust "audit-tests" "cargo test --locked --offline -p grasp-audit";
+  auditTests = rust "audit-tests" ''
+    cargo test --locked --offline -p grasp-audit
+    cargo build --locked --offline -p grasp-audit
+    cargo test --locked --offline -p ngit-grasp --test audit_probe_state audit_release_cli_on_local_service -- --ignored --exact
+  '';
   commands = {
     format = command "format" "cargo fmt --all -- --check";
     compile = rust "compile" "cargo test --workspace --locked --offline --no-run";

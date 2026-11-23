@@ -157,7 +157,9 @@ For example, `grasp-audit-v0.3.0-rc.1` selects the audit workflow and its
    ```
 
 The [audit release workflow](../../.ngit/nix/workflows/audit_release.yaml)
-runs the locked grasp-audit tests and builds three archives. The Linux runner
+runs the locked grasp-audit tests and builds three archives. Its release check
+starts a disposable GRASP-06-enabled service and runs the built CLI for the
+write probe, read-only probe, and full audit. The Linux runner
 builds static musl binaries for x86_64 and ARM64. The Apple Silicon runner
 builds a universal macOS binary for Apple Silicon and Intel, verifies both
 slices and their system library dependencies, ad-hoc signs the binary, and
