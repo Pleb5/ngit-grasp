@@ -36,6 +36,8 @@ const SIGNING_SECRET_ENV_VARS: [&str; 2] = [GRASP_AUDIT_NSEC_ENV, "NGIT_RELAY_OW
 /// `GIT_CONFIG_SYSTEM`; the flake pins a far newer git.
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
+    // Fixtures distinguish Git's remote ref refusals from transport errors.
+    cmd.env("LC_ALL", "C");
     // Mask the system config and the user-global config in both of its
     // locations (~/.gitconfig and $XDG_CONFIG_HOME/git/config).
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -59,6 +61,36 @@ pub fn git_command() -> Command {
     cmd
 }
 
+/// Distinguish remote receive-pack refusals from local, HTTP and transport failures.
+/// The latter cannot establish that the service evaluated a proposed ref.
+pub(crate) fn push_result(output: &std::process::Output) -> Result<bool, String> {
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Git's --porcelain ref-status lines are tab-separated. A protocol ERR
+    // packet instead arrives as a remote fatal error before any ref status.
+    let refusal = stdout.lines().any(|line| {
+        line.starts_with("!\t")
+            && line
+                .split('\t')
+                .nth(2)
+                .is_some_and(|summary| summary.starts_with("[remote rejected]"))
+    }) || stderr
+        .lines()
+        .any(|line| line.starts_with("remote: ERR ") || line.starts_with("fatal: remote error: "));
+    if refusal {
+        Ok(false)
+    } else {
+        Err(format!(
+            "Git push failed without a remote ref rejection ({}): {}",
+            output.status,
+            stderr.trim()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +112,32 @@ mod tests {
                     .any(|(name, value)| name == secret_name && value.is_none()),
                 "{secret_name} must be removed from git's environment"
             );
+        }
+    }
+
+    #[test]
+    fn only_remote_ref_rejections_satisfy_negative_push_checks() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = |stdout: &str, stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        for error in [
+            "fatal: unable to connect",
+            "fatal: the remote end hung up unexpectedly",
+            "The requested URL returned error: 404",
+        ] {
+            assert!(push_result(&failed("", error)).is_err());
+        }
+        for output in [
+            failed(
+                "!\tHEAD:refs/heads/main\t[remote rejected] (hook declined)",
+                "",
+            ),
+            failed("", "remote: ERR not permitted"),
+        ] {
+            assert!(!push_result(&output).unwrap());
         }
     }
 

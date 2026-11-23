@@ -2668,12 +2668,12 @@ pub fn create_deterministic_commit(clone_path: &Path, _message: &str) -> Result<
 /// ```
 pub fn try_push(clone_path: &Path) -> Result<bool, String> {
     let output = git_command()
-        .args(["push", "origin", "main", "--force"])
+        .args(["push", "--porcelain", "origin", "main", "--force"])
         .current_dir(clone_path)
         .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
-    Ok(output.status.success())
+    crate::git::push_result(&output)
 }
 
 /// Attempt a git push to a specific ref and return success/failure
@@ -2705,12 +2705,17 @@ pub fn try_push(clone_path: &Path) -> Result<bool, String> {
 /// ```
 pub fn try_push_to_ref(clone_path: &Path, ref_name: &str) -> Result<bool, String> {
     let output = git_command()
-        .args(["push", "origin", &format!("HEAD:{}", ref_name)])
+        .args([
+            "push",
+            "--porcelain",
+            "origin",
+            &format!("HEAD:{}", ref_name),
+        ])
         .current_dir(clone_path)
         .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
-    Ok(output.status.success())
+    crate::git::push_result(&output)
 }
 
 /// Initialise a fresh local git repo with a remote URL configured, ready for push.

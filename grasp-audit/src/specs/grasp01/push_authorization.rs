@@ -259,6 +259,7 @@ fn push_to_pr_ref(clone_path: &Path, pr_event_id: &str) -> Result<bool, String> 
     let push_output = git_command()
         .args([
             "push",
+            "--porcelain",
             "--force",
             "origin",
             &format!("HEAD:refs/nostr/{}", pr_event_id),
@@ -267,7 +268,7 @@ fn push_to_pr_ref(clone_path: &Path, pr_event_id: &str) -> Result<bool, String> 
         .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
-    Ok(push_output.status.success())
+    crate::git::push_result(&push_output)
 }
 
 /// Queries the git smart HTTP info/refs endpoint to determine the default branch.

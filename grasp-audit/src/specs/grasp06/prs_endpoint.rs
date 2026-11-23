@@ -315,19 +315,8 @@ impl PrsEndpointTests {
     /// - `refs/nostr/<not-64-hex>` — right top-level namespace but invalid
     ///   event-id shape (clearly non-hex, clearly wrong length).
     ///
-    /// ## Why a "not found" stderr is treated as a test failure
-    ///
-    /// Spec line 11 requires that any well-formed `/prs/<npub>/<id>.git` path
-    /// respond as an empty bare repo (i.e. the endpoint must be reachable).
-    /// If a push gets a 404, the endpoint doesn't exist — the rejection is
-    /// trivial and tells us nothing about the ref-name validator. To stay
-    /// useful as TDD red pre-implementation AND as a regression guard
-    /// post-implementation, the test distinguishes:
-    /// - push fails with HTTP 404 ("repository ... not found") → **test
-    ///   fails** with "endpoint not implemented".
-    /// - push fails any other way (typically ERR pkt-line from
-    ///   git-receive-pack) → **test passes**: rejection is from the
-    ///   validator, which is what the spec requires.
+    /// Each push must receive an explicit receive-pack refusal. Local Git
+    /// errors, unavailable endpoints, and lost connections fail the check.
     pub async fn test_prs_push_other_refs_rejected(client: &AuditClient) -> TestResult {
         TestResult::new(
             super::test_ids::REJECT_OTHER_REFS,
@@ -354,13 +343,13 @@ impl PrsEndpointTests {
             //   earlier tests in the same run.
             let prs_url_a = build_fresh_prs_url(&http_url)?;
             let refname_a = "refs/heads/main".to_string();
-            check_push_rejected_not_404(&workspace.path, &prs_url_a, &refname_a)?;
+            check_push_rejected(&workspace.path, &prs_url_a, &refname_a)?;
 
             // Sub-case (b): refs/nostr/<not-hex> — right top-level prefix,
             //   wrong event-id shape. Non-hex characters and wrong length.
             let prs_url_b = build_fresh_prs_url(&http_url)?;
             let refname_b = "refs/nostr/not-a-valid-event-id".to_string();
-            check_push_rejected_not_404(&workspace.path, &prs_url_b, &refname_b)?;
+            check_push_rejected(&workspace.path, &prs_url_b, &refname_b)?;
 
             Ok(())
         })
@@ -692,85 +681,21 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
 /// the spec-correct outcome.
 fn git_push(cwd: &Path, url: &str, refname: &str) -> std::io::Result<std::process::Output> {
     git_command()
-        .args(["push", url, &format!("HEAD:{}", refname)])
+        .args(["push", "--porcelain", url, &format!("HEAD:{}", refname)])
         .current_dir(cwd)
         .audit_output()
 }
 
-/// Drive a `git push` and require that it is rejected — but not with a 404.
-///
-/// A 404 means the `/prs/<npub>/<id>.git` endpoint doesn't exist at all,
-/// which is itself a spec violation (line 13 requires the endpoint to be
-/// reachable as an empty bare repo). Treating a 404 as "rejected" would let
-/// this test pass against an unimplemented relay, defeating the purpose.
-///
-/// Spec-correct rejection looks like:
-/// - exit non-zero, AND
-/// - stderr does not contain a transport-specific missing-repository message.
-///
-/// In practice this means the rejection came from `git-receive-pack` on the
-/// server side (typically an `ERR` pkt-line such as
-/// `remote: refusing to push refs/heads/main ...`).
-fn check_push_rejected_not_404(cwd: &Path, url: &str, refname: &str) -> Result<(), String> {
+/// Verify receive-pack explicitly refused the tested ref.
+fn check_push_rejected(cwd: &Path, url: &str, refname: &str) -> Result<(), String> {
     let out = git_push(cwd, url, refname)
         .map_err(|e| format!("Failed to execute git push to {}: {}", url, e))?;
 
-    if out.status.success() {
+    if crate::git::push_result(&out)? {
         return Err(format!(
-            "Expected push to {} (ref={}) to be REJECTED, but it succeeded: relay accepted \
-             a ref outside `refs/nostr/<event-id>` which violates GRASP-06 06.md line 13",
-            url, refname
-        ));
-    }
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr_indicates_missing_prs_endpoint(&stderr) {
-        return Err(format!(
-            "Push to {} (ref={}) failed with a 404 — the /prs/ endpoint is not implemented. \
-             GRASP-06 06.md line 11 requires the endpoint to be reachable as an empty bare \
-             repo, so this test cannot meaningfully assert the line 13 rejection contract. \
-             stderr was: {}",
-            url,
-            refname,
-            stderr.trim()
+            "Service accepted prohibited ref {refname} at {url}"
         ));
     }
 
     Ok(())
-}
-
-/// Recognize Git's missing-smart-HTTP-endpoint diagnostics without treating
-/// arbitrary `404` digits in an echoed URL as an HTTP status.
-fn stderr_indicates_missing_prs_endpoint(stderr: &str) -> bool {
-    stderr.to_lowercase().lines().any(|line| {
-        let line = line.trim();
-        line.contains("requested url returned error: 404")
-            || line == "remote: repository not found."
-            || (line.starts_with("fatal: repository ") && line.ends_with(" not found"))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::stderr_indicates_missing_prs_endpoint;
-
-    #[test]
-    fn missing_endpoint_detection_accepts_git_transport_diagnostics() {
-        for stderr in [
-            "fatal: unable to access 'https://example.test/repo.git/': The requested URL returned error: 404",
-            "fatal: repository 'https://example.test/repo.git/' not found",
-            "remote: Repository not found.",
-        ] {
-            assert!(stderr_indicates_missing_prs_endpoint(stderr), "{stderr}");
-        }
-    }
-
-    #[test]
-    fn missing_endpoint_detection_ignores_404_digits_in_rejection_url() {
-        let stderr = "remote: ERR GRASP-06: only pushes to refs/nostr/<event-id> are accepted\n\
-fatal: the remote end hung up unexpectedly\n\
-error: failed to push some refs to 'http://127.0.0.1/prs/npub/audit-probe-6218-404b.git'";
-
-        assert!(!stderr_indicates_missing_prs_endpoint(stderr));
-    }
 }
