@@ -138,8 +138,8 @@ Error: GRASP-01 compliance failed
 Run a read-only probe against a public service or a compliance audit against your local test service.
 
 ```bash
-cargo run --bin grasp-audit -- probe --service gitnostr.com --harden-network
-cargo run --bin grasp-audit -- audit --service http://localhost:7000
+cargo run --bin grasp-audit -- probe --service gitnostr.com
+cargo run --bin grasp-audit -- audit --local --service http://localhost:7000
 ```
 
 **What this would check:**

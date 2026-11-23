@@ -5,13 +5,13 @@
 //! ## Test Suites
 //!
 //! - [`Nip01SmokeTests`] - Basic NIP-01 relay functionality (WebSocket-only)
-//! - [`Nip11DocumentTests`] - NIP-11 relay information document (WebSocket-only)
+//! - [`Nip11DocumentTests`] - NIP-11 relay information document (HTTP)
 //! - [`EventAcceptancePolicyTests`] - Event acceptance rules (WebSocket-only)
-//! - [`CorsTests`] - CORS headers on Git HTTP endpoints (requires git-data-dir)
-//! - [`GitCloneTests`] - Git clone operations (requires git-data-dir)
-//! - [`GitFilterTests`] - Git filter capability for partial clone (requires git-data-dir)
-//! - [`PushAuthorizationTests`] - Push authorization (requires git-data-dir)
-//! - [`RepositoryCreationTests`] - Repository creation (requires git-data-dir)
+//! - [`CorsTests`] - CORS headers on Git HTTP endpoints
+//! - [`GitCloneTests`] - Git clone operations
+//! - [`GitFilterTests`] - Git filter capability for partial clone
+//! - [`PushAuthorizationTests`] - Push authorization
+//! - [`RepositoryCreationTests`] - Repository creation
 
 pub mod cors;
 pub mod event_acceptance_policy;

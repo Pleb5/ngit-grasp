@@ -207,37 +207,13 @@ println!("Results: {}/{} passed ({:.1}%)",
 
 ## CLI Design
 
-### Command Structure
+Use a read-only probe for public availability checks. A full audit publishes
+events and pushes Git fixtures. The local examples use a disposable service.
 
 ```bash
-grasp-audit audit [OPTIONS]
-
-Options:
-  --service <ADDRESS>    GRASP service to test (required)
-  --mode <MODE>        ci or production (default: ci)
-  --run-id <ID>        Custom run ID (production mode only)
-  --spec <SPEC>        Test spec to run (default: all)
-  --verbose            Detailed output
-```
-
-### Usage Examples
-
-```bash
-# CI mode - quick smoke test
-grasp-audit audit \
-  --service ws://localhost:7000 \
-  --mode ci \
-  --spec nip01-smoke
-
-# Production mode - full compliance audit
-grasp-audit audit \
-  --service wss://relay.example.com \
-  --mode production \
-  --run-id "audit-2025-12-04" \
-  --verbose
-
-# Test all specs
-grasp-audit audit --service ws://localhost:7000
+grasp-audit probe --service gitnostr.com
+grasp-audit audit --local --service ws://localhost:7000 --mode isolated --spec nip01-smoke
+grasp-audit audit --local --service ws://localhost:7000 --json
 ```
 
 ---
@@ -424,7 +400,7 @@ nix develop -c cargo test --lib
 nix develop -c bash test-ngit-relay.sh --mode test
 
 # CLI audit
-nix develop -c cargo run -- audit --service ws://localhost:7000
+nix develop -c cargo run -- audit --local --service ws://localhost:7000
 ```
 
 ### Key Files
