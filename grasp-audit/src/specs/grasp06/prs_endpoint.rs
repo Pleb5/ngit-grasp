@@ -28,32 +28,38 @@ impl PrsEndpointTests {
     /// but does not advertise it, capability discovery is broken.
     ///
     /// Branches:
-    /// - NIP-11 lists `GRASP-06`  -> test trivially passes (precondition not met).
+    /// - NIP-11 lists `GRASP-06`  -> the 404 check is skipped.
     /// - NIP-11 does not list it -> `GET /prs/<valid-npub>/anything.git/info/refs?service=git-upload-pack`
     ///   MUST return HTTP 404.
     pub async fn test_prs_namespace_404_when_grasp06_not_advertised(
         client: &AuditClient,
     ) -> TestResult {
-        TestResult::new(
+        let advertised = advertises_grasp(&TestContext::new(client), "GRASP-06").await;
+        Self::check_unadvertised_namespace(client, advertised.as_ref()).await
+    }
+
+    pub(super) async fn check_unadvertised_namespace(
+        client: &AuditClient,
+        advertised: Result<&bool, &anyhow::Error>,
+    ) -> TestResult {
+        let test = TestResult::new(
             super::test_ids::NAMESPACE_404_WHEN_NOT_ADVERTISED,
             SpecRef::Grasp06NotAdvertised404,
             "MUST return 404 on /prs/ when GRASP-06 is not advertised in NIP-11",
-        )
-        .run(|| async {
-            let ctx = TestContext::new(client);
-
-            // 1. Capability check via the shared NIP-11 fixture.
-            let advertised = advertises_grasp(&ctx, "GRASP-06")
-                .await
-                .map_err(|e| format!("Failed to determine GRASP-06 advertisement: {}", e))?;
-
-            if advertised {
-                // Precondition not met — the gate doesn't apply. Pass trivially;
-                // the "what /prs/ must do when advertised" behaviour is covered
-                // by other tests in this module.
-                return Ok(());
+        );
+        match advertised {
+            Ok(true) => {
+                return test
+                    .skip("GRASP-06 advertised; the 404 requirement applies only without GRASP-06")
             }
-
+            Err(error) => {
+                return test.fail(format!(
+                    "Could not determine GRASP-06 advertisement: {error}"
+                ))
+            }
+            Ok(false) => {}
+        }
+        test.run(|| async {
             // 2. Resolve the HTTP base URL for the probe.
             let ws_url = client
                 .relay_url()

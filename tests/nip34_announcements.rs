@@ -91,3 +91,23 @@ async fn local_send_failure_is_not_a_passing_rejection() {
     assert!(result.error.unwrap().contains("read-only"));
     relay.stop().await;
 }
+
+#[tokio::test]
+async fn archive_service_skips_both_foreign_announcement_rejections() {
+    let relay = common::MockRelay::start_with_nip11_document(serde_json::json!({
+        "supported_grasps": ["GRASP-01", "GRASP-05"]
+    }))
+    .await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let clone =
+        specs::EventAcceptancePolicyTests::test_reject_repo_announcement_missing_clone_tag(&client)
+            .await;
+    let relays =
+        specs::EventAcceptancePolicyTests::test_reject_repo_announcement_missing_relays_tag(
+            &client,
+        )
+        .await;
+    assert!(clone.skipped && relays.skipped);
+}

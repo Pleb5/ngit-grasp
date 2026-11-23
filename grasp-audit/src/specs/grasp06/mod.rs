@@ -101,21 +101,12 @@ impl Grasp06Tests {
     pub async fn run_all(client: &AuditClient) -> AuditResult {
         let mut results = AuditResult::new("GRASP-06 Compliance Tests");
 
-        // (1) Discovery gate — always runs. Trivially passes when GRASP-06
-        //     IS advertised (precondition not met); enforces /prs/ -> 404
-        //     when it isn't.
-        results.add(
-            PrsEndpointTests::test_prs_namespace_404_when_grasp06_not_advertised(client).await,
-        );
-
-        // (2) Branch once. NIP-11 fetch failures are treated conservatively
-        //     as "not advertised": we cannot confirm the feature is enabled.
         let ctx = TestContext::new(client);
-        let advertised = fixtures::advertises_grasp(&ctx, "GRASP-06")
-            .await
-            .unwrap_or(false);
+        let advertised = fixtures::advertises_grasp(&ctx, "GRASP-06").await;
+        results
+            .add(PrsEndpointTests::check_unadvertised_namespace(client, advertised.as_ref()).await);
 
-        if advertised {
+        if matches!(advertised, Ok(true)) {
             // (3a) On-contract tests run with real assertions.
             results.add(Nip11Tests::test_nip11_advertises_grasp_06_when_enabled(client).await);
             results
@@ -156,7 +147,11 @@ impl Grasp06Tests {
             // (3b) Visible skipped stubs — same SpecRef and requirement text
             //      as the real tests, so they show up in the report under the
             //      same spec lines but rendered grey with a reason.
-            let reason = "GRASP-06 not advertised in NIP-11";
+            let reason = if advertised.is_err() {
+                "GRASP-06 capability discovery failed"
+            } else {
+                "GRASP-06 not advertised in NIP-11"
+            };
             results.add(
                 TestResult::new(
                     test_ids::NIP11_ADVERTISED_WHEN_ENABLED,

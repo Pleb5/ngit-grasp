@@ -255,12 +255,28 @@ impl EventAcceptancePolicyTests {
     pub async fn test_reject_repo_announcement_missing_clone_tag(
         client: &AuditClient,
     ) -> TestResult {
-        TestResult::new(
+        let test = TestResult::new(
             "reject_repo_announcement_missing_clone_tag",
             SpecRef::NostrRelayRejectMissingCloneRelays,
             "MUST reject announcements not listing service in clone tag",
+        );
+        match crate::specs::grasp06::fixtures::advertises_grasp(
+            &TestContext::new(client),
+            "GRASP-05",
         )
-        .run(|| async {
+        .await
+        {
+            Ok(true) => {
+                return test.skip("GRASP-05 permits accepting mirrored repository announcements")
+            }
+            Err(error) => {
+                return test.fail(format!(
+                    "Could not determine GRASP-05 advertisement: {error}"
+                ))
+            }
+            Ok(false) => {}
+        }
+        test.run(|| async {
             // Get relay URL from client
             let relay_url = client
                 .client()
@@ -301,12 +317,28 @@ impl EventAcceptancePolicyTests {
     pub async fn test_reject_repo_announcement_missing_relays_tag(
         client: &AuditClient,
     ) -> TestResult {
-        TestResult::new(
+        let test = TestResult::new(
             "reject_repo_announcement_missing_relays_tag",
             SpecRef::NostrRelayRejectMissingCloneRelays,
             "MUST reject announcements not listing service in relays tag",
+        );
+        match crate::specs::grasp06::fixtures::advertises_grasp(
+            &TestContext::new(client),
+            "GRASP-05",
         )
-        .run(|| async {
+        .await
+        {
+            Ok(true) => {
+                return test.skip("GRASP-05 permits accepting mirrored repository announcements")
+            }
+            Err(error) => {
+                return test.fail(format!(
+                    "Could not determine GRASP-05 advertisement: {error}"
+                ))
+            }
+            Ok(false) => {}
+        }
+        test.run(|| async {
             // Get relay URL from client
             let relay_url = client
                 .client()

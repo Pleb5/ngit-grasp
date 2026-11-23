@@ -68,9 +68,16 @@ impl Fixture for Nip11DocFixture {
 /// audit run / `TestContext` hit cache.
 pub async fn advertises_grasp(ctx: &TestContext<'_>, grasp: &str) -> Result<bool> {
     let doc = ctx.get(&Nip11DocFixture).await?;
-    Ok(doc
+    let entries = doc
         .get("supported_grasps")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().any(|v| v.as_str() == Some(grasp)))
-        .unwrap_or(false))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("NIP-11 supported_grasps must be a string array"))?;
+    let mut advertised = false;
+    for entry in entries {
+        let name = entry
+            .as_str()
+            .ok_or_else(|| anyhow!("NIP-11 supported_grasps entries must be strings"))?;
+        advertised |= name == grasp;
+    }
+    Ok(advertised)
 }

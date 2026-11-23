@@ -420,3 +420,35 @@ async fn pr_event_after_crash_recovers_prs_placeholder_scope() {
         .unwrap();
     relay.stop().await;
 }
+
+#[tokio::test]
+async fn capability_discovery_reports_a_skip_only_when_known() {
+    use grasp_audit::{
+        specs::grasp06::{Grasp06Tests, PrsEndpointTests},
+        AuditClient, AuditConfig,
+    };
+    let relay = common::MockRelay::start_with_nip11_document(
+        serde_json::json!({"supported_grasps": ["GRASP-06"]}),
+    )
+    .await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let gate = PrsEndpointTests::test_prs_namespace_404_when_grasp06_not_advertised(&client).await;
+    assert!(gate.skipped);
+
+    let relay = common::MockRelay::start_with_nip11_document(
+        serde_json::json!({"supported_grasps": "broken"}),
+    )
+    .await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let suite = Grasp06Tests::run_all(&client).await;
+    assert_eq!(suite.failed_count(), 1);
+    assert!(suite
+        .results
+        .iter()
+        .filter(|r| r.skipped)
+        .all(|r| r.skip_reason.as_deref() == Some("GRASP-06 capability discovery failed")));
+}
