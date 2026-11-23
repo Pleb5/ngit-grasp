@@ -157,16 +157,17 @@ pub(super) fn scoped_state_refs<'a>(
 
 /// Compare only branches and unpeeled tags. HEAD, protocol capabilities,
 /// peeled annotated tags and refs/nostr are not repository-state refs.
+pub(super) fn is_state_ref(name: &str) -> bool {
+    (name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) && !name.ends_with("^{}")
+}
+
 pub(super) fn ref_mismatches(
     expected: &HashMap<String, String>,
     actual: &[(String, String)],
 ) -> Vec<String> {
     let actual: BTreeMap<_, _> = actual
         .iter()
-        .filter(|(name, _)| {
-            (name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
-                && !name.ends_with("^{}")
-        })
+        .filter(|(name, _)| is_state_ref(name))
         .map(|(name, hash)| (name.as_str(), hash.as_str()))
         .collect();
     let expected: BTreeMap<_, _> = expected
@@ -396,6 +397,36 @@ mod tests {
         assert_eq!(selected(&events, &owner).unwrap(), "owner");
         assert!(scoped_state_refs(&events[..1], owner.public_key(), "repo").is_err());
         assert!(scoped_state_refs(&events[1..], owner.public_key(), "repo").is_err());
+    }
+
+    #[test]
+    fn published_peeled_entry_does_not_hide_tag_object_divergence() {
+        let tag_object = "e4747cd256e467dc461830582e33a0ebf21c2e18";
+        let commit = "81eefeed0f89bc169d036e26e316e2bbaf3cf944";
+        let state = EventBuilder::new(Kind::RepoState, "")
+            .tags([
+                Tag::custom("refs/tags/v0.1.0", [tag_object]),
+                Tag::custom("refs/tags/v0.1.0^{}", [commit]),
+                Tag::custom("refs/tags/light", [commit]),
+            ])
+            .finalize(&Keys::generate())
+            .unwrap();
+        let expected = super::super::expected_state_refs([&state]);
+        let mut actual = vec![
+            ("refs/tags/v0.1.0".into(), tag_object.into()),
+            ("refs/tags/v0.1.0^{}".into(), commit.into()),
+            ("refs/tags/light".into(), commit.into()),
+        ];
+        assert!(ref_mismatches(&expected, &actual).is_empty());
+        actual.pop();
+        actual[0].1 = commit.into();
+        assert_eq!(
+            ref_mismatches(&expected, &actual),
+            [
+                format!("refs/tags/light: expected {commit} not found in refs"),
+                format!("refs/tags/v0.1.0: expected {tag_object} got {commit}"),
+            ]
+        );
     }
 
     #[test]

@@ -32,7 +32,7 @@ fn expected_state_refs<'a>(
         .iter()
         .filter_map(|tag| {
             let name = tag.kind().to_string();
-            if name.starts_with("refs/heads/") || name.starts_with("refs/tags/") {
+            if state::is_state_ref(&name) {
                 tag.content().map(|hash| (name, hash.to_string()))
             } else {
                 None
