@@ -2407,6 +2407,7 @@ pub async fn send_and_verify_rejected(
 
 use crate::git_command;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -2505,7 +2506,9 @@ pub fn clone_repo(relay_domain: &str, npub: &str, repo_id: &str) -> Result<PathB
 /// ```
 pub fn create_commit(clone_path: &Path, message: &str) -> Result<String, String> {
     let test_file = clone_path.join(format!("test-{}.txt", uuid::Uuid::new_v4()));
-    fs::write(&test_file, message).map_err(|e| format!("Failed to write file: {}", e))?;
+    fs::File::create_new(&test_file)
+        .and_then(|mut file| file.write_all(message.as_bytes()))
+        .map_err(|e| format!("Failed to write file: {}", e))?;
 
     let filename = test_file.file_name().unwrap().to_str().unwrap();
     let output = git_command()
@@ -2581,6 +2584,17 @@ impl CommitVariant {
     }
 }
 
+// A checked-out tree controls the existing directory entry, including its
+// type and permissions. Replace that entry before creating a fixture file.
+fn write_fixture_file(path: &Path, content: &str) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::File::create_new(path)?.write_all(content.as_bytes())
+}
+
 /// Create a deterministic commit with fixed dates and GPG disabled
 ///
 /// The variant parameter allows different commit hashes for different pubkey types:
@@ -2603,7 +2617,7 @@ pub fn create_deterministic_commit_with_variant(
     let content = variant.file_content();
     let message = variant.commit_message();
 
-    fs::write(&test_file, content).map_err(|e| format!("Failed to write file: {}", e))?;
+    write_fixture_file(&test_file, content).map_err(|e| format!("Failed to write file: {}", e))?;
 
     let output = git_command()
         .args(["add", "test.txt"])
@@ -2807,6 +2821,19 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::AuditConfig;
+
+    #[test]
+    fn checkout_entries_are_replaced_before_fixture_writes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let existing = fixture.path().join("original");
+        let target = fixture.path().join("test.txt");
+        fs::write(&existing, "original").unwrap();
+        std::os::unix::fs::symlink(&existing, &target).unwrap();
+        write_fixture_file(&target, "fixture").unwrap();
+        assert!(target.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "fixture");
+        assert_eq!(fs::read_to_string(existing).unwrap(), "original");
+    }
 
     #[test]
     fn test_context_mode_from_audit_mode() {
