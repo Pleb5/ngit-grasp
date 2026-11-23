@@ -68,15 +68,11 @@ impl ProbeCheckName {
         std::iter::successors(Some(Self::ConnectWebsocket), |name| name.next())
     }
 
-    fn after_connection_failure() -> impl Iterator<Item = Self> {
-        [
-            Self::Nip11Fetch,
-            Self::PublishEvents,
-            Self::GitRepoInitialised,
-            Self::GitPush,
-            Self::GitFetchRefs,
-        ]
-        .into_iter()
+    fn write_only(self) -> bool {
+        matches!(
+            self,
+            Self::PublishEvents | Self::GitRepoInitialised | Self::GitPush
+        )
     }
 
     const fn next(self) -> Option<Self> {
@@ -406,6 +402,27 @@ impl WriteFixture {
     }
 }
 
+/// Client-level fetches intentionally suppress per-relay errors. This probe
+/// needs the selected service's own subscription outcome, including timeouts.
+async fn fetch_service_events(
+    client: &AuditClient,
+    service: &str,
+    filter: Filter,
+    max_events: usize,
+    timeout: Duration,
+) -> Result<std::collections::BTreeSet<Event>, String> {
+    let relay = client
+        .client()
+        .relay(service)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("service connection is missing")?;
+    tokio::time::timeout(timeout, relay.fetch_events(filter).max_events(max_events))
+        .await
+        .map_err(|_| "timeout waiting for repository events".to_string())?
+        .map_err(|error| error.to_string())
+}
+
 /// Both probe modes require an intact Git advertisement before comparing refs.
 async fn git_fetch_check<E: std::fmt::Display>(
     result: Result<Result<reqwest::Response, E>, tokio::time::error::Elapsed>,
@@ -570,7 +587,14 @@ async fn probe_service(
             let already: std::collections::HashSet<&str> = $checks.iter().map(|c| c.name).collect();
             for name in ProbeCheckName::operational() {
                 if !already.contains(name.as_str()) {
-                    $checks.push(skipped(name, "overall timeout"));
+                    $checks.push(skipped(
+                        name,
+                        if read_only && name.write_only() {
+                            "read-only mode"
+                        } else {
+                            "overall timeout"
+                        },
+                    ));
                 }
             }
             let all_passed = $checks.iter().all(|c| c.passed || c.skipped);
@@ -638,8 +662,13 @@ async fn probe_service(
                 error: Some(e.to_string()),
             });
             // Skip all remaining steps
-            for name in ProbeCheckName::after_connection_failure() {
-                checks.push(skipped(name, "connect_websocket failed"));
+            for name in ProbeCheckName::operational().skip(1) {
+                let reason = if read_only && name.write_only() {
+                    "read-only mode"
+                } else {
+                    "connect_websocket failed"
+                };
+                checks.push(skipped(name, reason));
             }
             return ProbeReport {
                 relay_url: relay_url.to_string(),
@@ -1012,75 +1041,42 @@ async fn probe_service(
                 ProbeCheckName::ServesLatestAnnouncement
             );
         }
+        let selection_start = Instant::now();
         let filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(1);
-        let existing = client
-            .client()
-            .fetch_events(filter)
-            .timeout(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(5)),
-            )
+        let query_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(timeout_secs.min(5)));
+        let selected = fetch_service_events(&client, relay_url, filter, 1, query_timeout)
             .await
-            .unwrap_or_default();
-
-        let found_event = existing.iter().next();
-
-        if read_only {
-            // Explicit check: was an announcement found?
-            match found_event {
-                Some(ev) => {
-                    let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
-                    let ann_id = ev
-                        .tags
-                        .iter()
-                        .find(|t| t.kind() == "d")
-                        .and_then(|t| t.content())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    checks.push(ProbeCheck {
-                        name: ProbeCheckName::ServesLatestAnnouncement.as_str(),
-                        passed: true,
-                        skipped: false,
-                        duration_ms: 0,
-                        detail: Some(format!("{}/{}", ann_npub, ann_id)),
-                        error: None,
-                    });
-                }
-                None => {
-                    checks.push(ProbeCheck {
-                        name: ProbeCheckName::ServesLatestAnnouncement.as_str(),
-                        passed: false,
-                        skipped: false,
-                        duration_ms: 0,
-                        detail: None,
-                        error: Some("no kind:30617 announcements found on relay".to_string()),
-                    });
-                    let all_passed = checks.iter().all(|c| c.passed || c.skipped);
-                    return ProbeReport {
-                        relay_url: relay_url.to_string(),
-                        timestamp,
-                        all_passed,
-                        total_duration_ms: total_start.elapsed().as_millis() as u64,
-                        checks,
-                    };
-                }
-            }
-        }
-
-        match found_event {
-            Some(ev) => {
-                let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
-                let ann_id = ev
+            .and_then(|events| {
+                events
+                    .into_iter()
+                    .next()
+                    .ok_or("no kind:30617 announcements found on service".to_string())
+            })
+            .and_then(|event| {
+                let identifier = event
                     .tags
-                    .iter()
-                    .find(|t| t.kind() == "d")
-                    .and_then(|t| t.content())
-                    .unwrap_or("unknown")
-                    .to_string();
+                    .identifier()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("announcement has no repository identifier")?
+                    .to_owned();
+                Ok((event, identifier))
+            });
 
+        match selected {
+            Ok((ev, ann_id)) => {
+                let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
+                checks.push(ProbeCheck {
+                    name: ProbeCheckName::ServesLatestAnnouncement.as_str(),
+                    passed: true,
+                    skipped: false,
+                    duration_ms: selection_start.elapsed().as_millis() as u64,
+                    detail: Some(format!("{ann_npub}/{ann_id}")),
+                    error: None,
+                });
                 let fetch_url = local_clone_url(
-                    ev,
+                    &ev,
                     reqwest::Url::parse(&http_base).expect("validated service URL"),
                     &ann_npub,
                     &ann_id,
@@ -1131,23 +1127,21 @@ async fn probe_service(
                         let filter = Filter::new()
                             .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
                             .custom_tag(SingleLetterTag::LOWERCASE_D, ann_id.clone());
-                        let expected = match client
-                            .client()
-                            .fetch_events(filter)
-                            .timeout(
-                                deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .min(Duration::from_secs(5)),
-                            )
-                            .await
-                        {
-                            Ok(events) => {
-                                state::scoped_state_refs(events.iter(), ev.pubkey, &ann_id)
-                            }
-                            Err(error) => Err(format!(
-                                "failed to fetch repository authority and state: {error}"
-                            )),
-                        };
+                        let state_start = Instant::now();
+                        let query_timeout = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(timeout_secs.min(5)));
+                        let expected =
+                            fetch_service_events(&client, relay_url, filter, 1024, query_timeout)
+                                .await
+                                .map_err(|error| {
+                                    format!(
+                                        "failed to fetch repository authority and state: {error}"
+                                    )
+                                })
+                                .and_then(|events| {
+                                    state::scoped_state_refs(events.iter(), ev.pubkey, &ann_id)
+                                });
                         let error = match expected {
                             Ok(expected) => {
                                 let mismatches = state::ref_mismatches(&expected, &fetched_refs);
@@ -1159,27 +1153,28 @@ async fn probe_service(
                             name: ProbeCheckName::GitRefsMatchState.as_str(),
                             passed: error.is_none(),
                             skipped: false,
-                            duration_ms: 0,
+                            duration_ms: state_start.elapsed().as_millis() as u64,
                             detail: None,
                             error,
                         });
                     }
                 }
             }
-            None => {
-                // Not read-only (already handled above) but no repo found
+            Err(error) => {
                 checks.push(ProbeCheck {
-                    name: ProbeCheckName::GitFetchRefs.as_str(),
+                    name: ProbeCheckName::ServesLatestAnnouncement.as_str(),
                     passed: false,
                     skipped: false,
-                    duration_ms: 0,
+                    duration_ms: selection_start.elapsed().as_millis() as u64,
                     detail: None,
-                    error: Some("no repositories found on relay".to_string()),
+                    error: Some(error),
                 });
-                checks.push(skipped(
+                for name in [
+                    ProbeCheckName::GitFetchRefs,
                     ProbeCheckName::GitRefsMatchState,
-                    "no announcement found",
-                ));
+                ] {
+                    checks.push(skipped(name, "serves_latest_announcement failed"));
+                }
             }
         }
     }
