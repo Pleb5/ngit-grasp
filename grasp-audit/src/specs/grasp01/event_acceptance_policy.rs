@@ -282,7 +282,7 @@ impl EventAcceptancePolicyTests {
                 .tag(Tag::custom("name", vec!["Test Repo No Clone"]))
                 .tag(Tag::custom(
                     "clone",
-                    vec!["https://github.com/user/repo.git"],
+                    vec!["https://other-grasp.example.invalid/user/repo.git"],
                 )) // NOT this service
                 .tag(Tag::custom("relays", vec![relay_url.clone()])) // Correct relay
                 .build(client.keys())
@@ -308,7 +308,7 @@ impl EventAcceptancePolicyTests {
             if events.iter().any(|e| e.id == event_id) {
                 return Err(format!(
                     "Relay incorrectly accepted announcement without service in clone tag. \
-                    Event ID: {}, Clone URL: https://github.com/user/repo.git (should require {})",
+                    Event ID: {}, Clone URL: https://other-grasp.example.invalid/user/repo.git (should require {})",
                     event_id, relay_url
                 ));
             }
@@ -363,7 +363,7 @@ impl EventAcceptancePolicyTests {
                         client.public_key()
                     )],
                 )) // Correct clone
-                .tag(Tag::custom("relays", vec!["wss://relay.damus.io"])) // NOT this service
+                .tag(Tag::custom("relays", vec!["wss://other-grasp.example.invalid"])) // NOT this service
                 .build(client.keys())
                 .map_err(|e| format!("Failed to build event: {}", e))?;
 
@@ -387,7 +387,7 @@ impl EventAcceptancePolicyTests {
             if events.iter().any(|e| e.id == event_id) {
                 return Err(format!(
                     "Relay incorrectly accepted announcement without service in relays tag. \
-                    Event ID: {}, Relays URL: wss://relay.damus.io (should require {})",
+                    Event ID: {}, Relays URL: wss://other-grasp.example.invalid (should require {})",
                     event_id, relay_url
                 ));
             }
@@ -491,14 +491,14 @@ impl EventAcceptancePolicyTests {
                 .tag(Tag::custom(
                     "clone",
                     vec![format!(
-                        "https://another-grasp-server.com/{}/{}.git",
+                        "https://other-grasp.example.invalid/{}/{}.git",
                         recursive_maintainer_npub, repo_id
                     )],
                 ))
                 // Relays also points elsewhere (not this server)
                 .tag(Tag::custom(
                     "relays",
-                    vec!["wss://relay.damus.io"],
+                    vec!["wss://other-grasp.example.invalid"],
                 ))
                 // List the assigning maintainer back: this replaceable event
                 // supersedes the fixture's reciprocal announcement, and NIP-34

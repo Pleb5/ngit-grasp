@@ -1228,11 +1228,11 @@ impl<'a> TestContext<'a> {
             .tag(Tag::custom(
                 "clone",
                 vec![format!(
-                    "https://another-grasp-server.com/{}/{}.git",
+                    "https://other-grasp.example.invalid/{}/{}.git",
                     recursive_maintainer_npub, repo_id
                 )],
             ))
-            .tag(Tag::custom("relays", vec!["wss://relay.damus.io"]))
+            .tag(Tag::custom("relays", vec!["wss://other-grasp.example.invalid"]))
             .tag(Tag::custom(
                 "maintainers",
                 vec![self.client.maintainer_pubkey_hex()],

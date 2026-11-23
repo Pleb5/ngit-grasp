@@ -880,13 +880,13 @@ impl PurgatoryTests {
                 .tag(Tag::custom(
                     "clone",
                     vec![format!(
-                        "https://another-grasp-server.com/{}/{}.git",
+                        "https://other-grasp.example.invalid/{}/{}.git",
                         new_maintainer_npub, repo_id
                     )],
                 ))
                 .tag(Tag::custom(
                     "relays",
-                    vec!["wss://relay.damus.io".to_string()],
+                    vec!["wss://other-grasp.example.invalid".to_string()],
                 ))
                 .tag(Tag::custom(
                     "maintainers",
