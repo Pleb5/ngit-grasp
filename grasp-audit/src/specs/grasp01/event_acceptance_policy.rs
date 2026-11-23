@@ -288,32 +288,8 @@ impl EventAcceptancePolicyTests {
                 .build(client.keys())
                 .map_err(|e| format!("Failed to build event: {}", e))?;
 
-            let event_id = event.id;
-
-            // Send event - expect rejection
-            let _send_result = client.send_event(event.clone()).await;
-
-            // Query to verify event is NOT stored
-            let filter = Filter::new()
-                .kind(Kind::GitRepoAnnouncement)
-                .author(client.public_key())
-                .identifier(&repo_id);
-
-            let events = client
-                .query(filter)
+            send_and_verify_rejected(client, event, "repository announcement missing the service")
                 .await
-                .map_err(|e| format!("Failed to query events from relay: {}", e))?;
-
-            // Verify event was rejected (not stored)
-            if events.iter().any(|e| e.id == event_id) {
-                return Err(format!(
-                    "Relay incorrectly accepted announcement without service in clone tag. \
-                    Event ID: {}, Clone URL: https://other-grasp.example.invalid/user/repo.git (should require {})",
-                    event_id, relay_url
-                ));
-            }
-
-            Ok(())
         })
         .await
     }
@@ -358,41 +334,21 @@ impl EventAcceptancePolicyTests {
                 .tag(Tag::custom(
                     "clone",
                     vec![format!(
-                        "{}/{}/test-repo.git",
-                        http_url,
-                        client.public_key()
+                        "{}/{}/{}.git",
+                        http_url.trim_end_matches('/'),
+                        client.public_key().to_bech32().map_err(|e| e.to_string())?,
+                        repo_id
                     )],
                 )) // Correct clone
-                .tag(Tag::custom("relays", vec!["wss://other-grasp.example.invalid"])) // NOT this service
+                .tag(Tag::custom(
+                    "relays",
+                    vec!["wss://other-grasp.example.invalid"],
+                )) // NOT this service
                 .build(client.keys())
                 .map_err(|e| format!("Failed to build event: {}", e))?;
 
-            let event_id = event.id;
-
-            // Send event - expect rejection
-            let _send_result = client.send_event(event.clone()).await;
-
-            // Query to verify event is NOT stored
-            let filter = Filter::new()
-                .kind(Kind::GitRepoAnnouncement)
-                .author(client.public_key())
-                .identifier(&repo_id);
-
-            let events = client
-                .query(filter)
+            send_and_verify_rejected(client, event, "repository announcement missing the service")
                 .await
-                .map_err(|e| format!("Failed to query events from relay: {}", e))?;
-
-            // Verify event was rejected (not stored)
-            if events.iter().any(|e| e.id == event_id) {
-                return Err(format!(
-                    "Relay incorrectly accepted announcement without service in relays tag. \
-                    Event ID: {}, Relays URL: wss://other-grasp.example.invalid (should require {})",
-                    event_id, relay_url
-                ));
-            }
-
-            Ok(())
         })
         .await
     }

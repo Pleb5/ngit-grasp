@@ -319,21 +319,10 @@ impl EventAcceptanceTests {
                 .build(client.pr_author_keys())
                 .map_err(|e| format!("Failed to build PR event: {}", e))?;
 
-            // 4. Send and require rejection. send_event* methods translate
-            //    a relay-reported failure into Err — so Ok here means the
-            //    relay accepted the event, which is the spec violation we
-            //    are guarding against.
-            match client.send_event_and_note_purgatory(event).await {
-                Ok(_) => Err(
-                    "Relay ACCEPTED a PR event for an un-announced coord whose clone tag did NOT \
-                     name this relay's /prs/ endpoint. GRASP-06 06.md line 22 requires the \
-                     relaxation to apply only when the clone tag names this relay; this is either \
-                     a missing host check in the relaxation branch or a regression in the \
-                     baseline GRASP-01 rejection."
-                        .to_string(),
-                ),
-                Err(_) => Ok(()),
-            }
+            client
+                .expect_event_rejection(&event)
+                .await
+                .map_err(|e| e.to_string())
         })
         .await
     }

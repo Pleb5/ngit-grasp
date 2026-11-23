@@ -201,8 +201,8 @@ impl Nip01SmokeTests {
         .run(|| async {
             // Create a valid event
             let event = client
-                .event_builder(Kind::TextNote, "Invalid signature test")
-                .build(client.keys())
+                .create_repo_announcement("invalid-event")
+                .await
                 .map_err(|e| format!("Failed to build event: {}", e))?;
 
             // Corrupt the signature by creating a new event with wrong sig
@@ -229,15 +229,10 @@ impl Nip01SmokeTests {
             let invalid_event: Event = serde_json::from_value(invalid_event_json)
                 .map_err(|e| format!("Failed to create invalid event: {}", e))?;
 
-            // Try to send the invalid event
-            let result = client.send_event(invalid_event).await;
-
-            // We expect this to fail
-            if result.is_ok() {
-                return Err("Relay accepted event with invalid signature".to_string());
-            }
-
-            Ok(())
+            client
+                .expect_event_rejection(&invalid_event)
+                .await
+                .map_err(|e| e.to_string())
         })
         .await
     }
@@ -255,8 +250,8 @@ impl Nip01SmokeTests {
         .run(|| async {
             // Create a valid event
             let event = client
-                .event_builder(Kind::TextNote, "Invalid ID test")
-                .build(client.keys())
+                .create_repo_announcement("invalid-event")
+                .await
                 .map_err(|e| format!("Failed to build event: {}", e))?;
 
             // Create event JSON with corrupted ID
@@ -274,15 +269,10 @@ impl Nip01SmokeTests {
             let invalid_event: Event = serde_json::from_value(invalid_event_json)
                 .map_err(|e| format!("Failed to create invalid event: {}", e))?;
 
-            // Try to send the invalid event
-            let result = client.send_event(invalid_event).await;
-
-            // We expect this to fail
-            if result.is_ok() {
-                return Err("Relay accepted event with invalid ID".to_string());
-            }
-
-            Ok(())
+            client
+                .expect_event_rejection(&invalid_event)
+                .await
+                .map_err(|e| e.to_string())
         })
         .await
     }

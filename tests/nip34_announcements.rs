@@ -72,3 +72,22 @@ isolated_test!(test_accept_kind1_referenced_in_kind1);
 isolated_test!(test_reject_orphan_issue);
 isolated_test!(test_reject_orphan_kind1);
 isolated_test!(test_reject_comment_quoting_other_repo);
+
+#[tokio::test]
+async fn local_send_failure_is_not_a_passing_rejection() {
+    let relay = TestRelay::start().await;
+    let mut config = AuditConfig::isolated();
+    config.read_only = true;
+    let client = AuditClient::new(relay.url(), config).await.unwrap();
+    let result =
+        specs::EventAcceptancePolicyTests::test_reject_repo_announcement_missing_relays_tag(
+            &client,
+        )
+        .await;
+    assert!(!result.passed);
+    assert!(result.error.unwrap().contains("read-only"));
+    let result = specs::Nip01SmokeTests::test_reject_invalid_signature(&client).await;
+    assert!(!result.passed);
+    assert!(result.error.unwrap().contains("read-only"));
+    relay.stop().await;
+}

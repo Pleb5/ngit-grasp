@@ -1232,7 +1232,10 @@ impl<'a> TestContext<'a> {
                     recursive_maintainer_npub, repo_id
                 )],
             ))
-            .tag(Tag::custom("relays", vec!["wss://other-grasp.example.invalid"]))
+            .tag(Tag::custom(
+                "relays",
+                vec!["wss://other-grasp.example.invalid"],
+            ))
             .tag(Tag::custom(
                 "maintainers",
                 vec![self.client.maintainer_pubkey_hex()],
@@ -2323,7 +2326,7 @@ pub async fn send_and_verify_accepted(
 ///
 /// This is a common test pattern helper that:
 /// 1. Sends an event to the relay via the client
-/// 2. Handles both explicit rejection errors and silent rejection
+/// 2. Requires an explicit negative acknowledgement
 /// 3. Verifies the event was NOT stored in the relay
 ///
 /// # Arguments
@@ -2348,54 +2351,18 @@ pub async fn send_and_verify_rejected(
     event: Event,
     description: &str,
 ) -> Result<(), String> {
-    use nostr_sdk::prelude::Filter;
-    use std::time::Duration;
-
-    let event_id = event.id;
-
-    // Try to send event - rejection may cause send_event to fail with an error
-    let send_result = client.send_event(event).await;
-
-    // If send succeeded, the relay might have accepted it (we'll verify below)
-    // If send failed, check if it's a rejection error (expected)
-    if let Err(e) = send_result {
-        let err_msg = e.to_string().to_lowercase();
-        // Check if error message indicates rejection (not network/other errors)
-        if err_msg.contains("rejected") || err_msg.contains("blocked") {
-            // Expected rejection - verify event is NOT in database
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let filter = Filter::new().id(event_id);
-            let events = client
-                .query(filter)
-                .await
-                .map_err(|e| format!("Failed to query relay for verification: {}", e))?;
-
-            if !events.is_empty() {
-                return Err(format!(
-                    "Event was rejected but still stored: {}",
-                    description
-                ));
-            }
-
-            return Ok(()); // Rejected as expected
-        } else {
-            // Unexpected error (network, etc.)
-            return Err(format!("Failed to send event to relay: {}", e));
-        }
-    }
-
-    // Send succeeded, verify event was NOT stored (relay should have rejected)
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let filter = Filter::new().id(event_id);
-    let events = client
-        .query(filter)
+    client
+        .expect_event_rejection(&event)
         .await
-        .map_err(|e| format!("Failed to query relay for verification: {}", e))?;
-
-    if !events.is_empty() {
-        return Err(format!("Event should be rejected: {}", description));
+        .map_err(|e| format!("Expected rejection for {description}: {e:#}"))?;
+    if client
+        .is_event_on_relay(event.id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "Event was rejected but still served: {description}"
+        ));
     }
 
     Ok(())

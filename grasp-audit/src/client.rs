@@ -187,6 +187,27 @@ impl AuditClient {
         Ok(event_id)
     }
 
+    /// Require a negative NIP-01 acknowledgement from the service.
+    /// The pool-level send aggregates relay errors into strings, so use the
+    /// single relay directly to distinguish a negative OK from transport errors.
+    pub(crate) async fn expect_event_rejection(&self, event: &Event) -> Result<()> {
+        if self.config.read_only {
+            return Err(anyhow!("Client is in read-only mode"));
+        }
+        let relay = self
+            .client
+            .relays()
+            .await
+            .into_values()
+            .next()
+            .context("No relay configured")?;
+        match relay.send_event(event).await {
+            Err(error) if error.kind() == nostr_sdk::error::ErrorKind::Rejected => Ok(()),
+            Err(error) => Err(error).context("No negative acknowledgement from relay"),
+            Ok(_) => Err(anyhow!("Relay accepted event {}", event.id)),
+        }
+    }
+
     /// Send an event (with audit tags automatically added) and expect OK, success, 'purgatory:', verify not served - TODO the msg verificaiton is not implemented
     pub async fn send_event_expect_purgatory_not_served(&self, event: Event) -> Result<EventId> {
         if self.config.read_only {
