@@ -485,6 +485,50 @@ async fn read_probe_body(
     .map_err(|_| "timeout reading response body".to_string())?
 }
 
+/// Owned by a write-mode run so cancellation and early returns clean up the repo.
+struct WriteFixture {
+    repo: tempfile::TempDir,
+    clone_url: String,
+    announcement: Event,
+    state: Event,
+}
+
+impl WriteFixture {
+    fn prepare(
+        keys: &Keys,
+        config: &AuditConfig,
+        service: &str,
+        http: &str,
+    ) -> anyhow::Result<Self> {
+        let repo = tempfile::Builder::new().prefix("grasp-probe-").tempdir()?;
+        let identifier = format!("probe-{}", uuid::Uuid::new_v4());
+        let clone_url = format!("{http}/{}/{identifier}.git", keys.public_key().to_bech32()?);
+        init_local_repo(repo.path(), &clone_url).map_err(anyhow::Error::msg)?;
+        let hash = create_commit(repo.path(), "GRASP probe commit").map_err(anyhow::Error::msg)?;
+        let announcement = crate::audit::AuditEventBuilder::new(
+            Kind::GitRepoAnnouncement,
+            "GRASP probe repository",
+            config.clone(),
+        )
+        .tag(Tag::identifier(&identifier))
+        .tag(Tag::custom("name", ["GRASP Probe Repository"]))
+        .tag(Tag::custom("clone", [&clone_url]))
+        .tag(Tag::custom("relays", [service]))
+        .build(keys)?;
+        let state = crate::audit::AuditEventBuilder::new(Kind::RepoState, "", config.clone())
+            .tag(Tag::identifier(&identifier))
+            .tag(Tag::custom("refs/heads/main", [hash]))
+            .tag(Tag::custom("HEAD", ["ref: refs/heads/main"]))
+            .build(keys)?;
+        Ok(Self {
+            repo,
+            clone_url,
+            announcement,
+            state,
+        })
+    }
+}
+
 /// Both probe modes require an intact Git advertisement before comparing refs.
 async fn git_fetch_check<E: std::fmt::Display>(
     result: Result<Result<reqwest::Response, E>, tokio::time::error::Elapsed>,
@@ -703,89 +747,12 @@ pub async fn run_probe_with_options(
     // PREPARE (offline)
     // ============================================================
     let keys = keys.unwrap_or_else(Keys::generate);
-    let npub = match keys.public_key().to_bech32() {
-        Ok(n) => n,
-        Err(e) => {
-            // Can't proceed without npub
-            return ProbeReport {
-                relay_url: relay_url.to_string(),
-                timestamp,
-                all_passed: false,
-                total_duration_ms: total_start.elapsed().as_millis() as u64,
-                checks: vec![ProbeCheck {
-                    name: ProbeCheckName::Prepare.as_str(),
-                    passed: false,
-                    skipped: false,
-                    duration_ms: 0,
-                    detail: None,
-                    error: Some(format!("Failed to derive npub: {}", e)),
-                }],
-            };
-        }
-    };
-
-    let repo_id = format!("probe-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let _relay_domain = relay_url
-        .trim_start_matches("ws://")
-        .trim_start_matches("wss://")
-        .trim_end_matches('/')
-        .to_string();
     let http_base = relay_url
         .replace("ws://", "http://")
         .replace("wss://", "https://")
         .trim_end_matches('/')
         .to_string();
-    let clone_url = format!("{}/{}/{}.git", http_base, npub, repo_id);
-
-    // Create temp dir for local repo
-    let local_repo_path =
-        std::env::temp_dir().join(format!("grasp-probe-{}", uuid::Uuid::new_v4()));
-
-    // Initialise local repo (offline)
-    let init_result = init_local_repo(&local_repo_path, &clone_url);
-    let commit_hash = if init_result.is_ok() {
-        create_commit(&local_repo_path, "GRASP probe commit").ok()
-    } else {
-        None
-    };
-
-    // Build announcement and state events (not sent yet)
     let config = AuditConfig::probe();
-    let announcement_event_opt: Option<Event>;
-    let state_event_opt: Option<Event>;
-
-    {
-        use nostr_sdk::prelude::*;
-
-        let ann_result = crate::audit::AuditEventBuilder::new(
-            Kind::GitRepoAnnouncement,
-            "GRASP probe repository",
-            config.clone(),
-        )
-        .tag(Tag::identifier(&repo_id))
-        .tag(Tag::custom("name", vec!["GRASP Probe Repository"]))
-        .tag(Tag::custom("clone", vec![clone_url.clone()]))
-        .tag(Tag::custom("relays", vec![relay_url.to_string()]))
-        .build(&keys);
-
-        announcement_event_opt = ann_result.ok();
-
-        let state_result = if let Some(ref ch) = commit_hash {
-            crate::audit::AuditEventBuilder::new(Kind::RepoState, "", config.clone())
-                .tag(Tag::identifier(&repo_id))
-                .tag(Tag::custom("refs/heads/main", vec![ch.clone()]))
-                .tag(Tag::custom(
-                    "HEAD",
-                    vec!["ref: refs/heads/main".to_string()],
-                ))
-                .build(&keys)
-                .ok()
-        } else {
-            None
-        };
-
-        state_event_opt = state_result;
-    }
 
     // ============================================================
     // Step 1: connect_websocket
@@ -846,7 +813,6 @@ pub async fn run_probe_with_options(
             for name in ProbeCheckName::after_connection_failure() {
                 checks.push(skipped(name, "connect_websocket failed"));
             }
-            let _ = std::fs::remove_dir_all(&local_repo_path);
             return ProbeReport {
                 relay_url: relay_url.to_string(),
                 timestamp,
@@ -954,7 +920,7 @@ pub async fn run_probe_with_options(
     // ============================================================
     // Step 3: publish_events (requires step 1; skipped in read_only)
     // ============================================================
-    let mut write_succeeded = false;
+    let mut written = None;
 
     if Instant::now() >= deadline {
         deadline_return!(
@@ -977,25 +943,25 @@ pub async fn run_probe_with_options(
     } else {
         let step3_start = Instant::now();
 
-        let send_result = match (&announcement_event_opt, &state_event_opt) {
-            (Some(ann), Some(state)) => {
-                let r1 = client.send_event(ann.clone()).await;
-                let r2 = if r1.is_ok() {
-                    client.send_event(state.clone()).await
-                } else {
-                    r1.map(|_| EventId::from_byte_array([0; 32]))
-                };
-                r2
-            }
-            _ => Err(anyhow::anyhow!(
-                "Events could not be built (local repo init failed)"
-            )),
+        let send = async {
+            let fixture = WriteFixture::prepare(&keys, &config, relay_url, &http_base)?;
+            client.send_event(fixture.announcement.clone()).await?;
+            client.send_event(fixture.state.clone()).await?;
+            anyhow::Ok(fixture)
         };
+        let send_result = tokio::time::timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(timeout_secs)),
+            send,
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timeout publishing probe events")));
 
         let step3_ms = step3_start.elapsed().as_millis() as u64;
 
         match send_result {
-            Ok(_) => {
+            Ok(fixture) => {
                 checks.push(ProbeCheck {
                     name: ProbeCheckName::PublishEvents.as_str(),
                     passed: true,
@@ -1004,7 +970,7 @@ pub async fn run_probe_with_options(
                     detail: None,
                     error: None,
                 });
-                write_succeeded = true;
+                written = Some(fixture);
             }
             Err(e) => {
                 checks.push(ProbeCheck {
@@ -1027,7 +993,7 @@ pub async fn run_probe_with_options(
         // ============================================================
         // Step 4: git_repo_initialised (requires step 3)
         // ============================================================
-        if write_succeeded {
+        if let Some(fixture) = &written {
             if Instant::now() >= deadline {
                 deadline_return!(
                     relay_url,
@@ -1039,7 +1005,7 @@ pub async fn run_probe_with_options(
                 );
             }
             let step4_start = Instant::now();
-            let poll_url = format!("{}/info/refs?service=git-upload-pack", clone_url);
+            let poll_url = format!("{}/info/refs?service=git-upload-pack", fixture.clone_url);
             let http_client = reqwest::Client::new();
             // Cap the poll deadline at both 15s and the overall deadline
             let poll_deadline = (Instant::now() + Duration::from_secs(15)).min(deadline);
@@ -1079,7 +1045,7 @@ pub async fn run_probe_with_options(
                     detail: None,
                     error: Some("timeout waiting for repo to be initialised (15s)".to_string()),
                 });
-                write_succeeded = false;
+                written = None;
                 checks.push(skipped(
                     ProbeCheckName::GitPush,
                     "git_repo_initialised timed out",
@@ -1090,7 +1056,7 @@ pub async fn run_probe_with_options(
         // ============================================================
         // Step 5: git_push (requires step 4)
         // ============================================================
-        if write_succeeded {
+        if let Some(fixture) = &written {
             if Instant::now() >= deadline {
                 deadline_return!(
                     relay_url,
@@ -1102,7 +1068,7 @@ pub async fn run_probe_with_options(
                 );
             }
             let step5_start = Instant::now();
-            let push_result = try_push(&local_repo_path);
+            let push_result = try_push(fixture.repo.path());
             let step5_ms = step5_start.elapsed().as_millis() as u64;
 
             match push_result {
@@ -1125,7 +1091,7 @@ pub async fn run_probe_with_options(
                         detail: None,
                         error: Some("push rejected by relay".to_string()),
                     });
-                    write_succeeded = false;
+                    written = None;
                 }
                 Err(e) => {
                     checks.push(ProbeCheck {
@@ -1136,7 +1102,7 @@ pub async fn run_probe_with_options(
                         detail: None,
                         error: Some(e),
                     });
-                    write_succeeded = false;
+                    written = None;
                 }
             }
         }
@@ -1151,7 +1117,7 @@ pub async fn run_probe_with_options(
     //
     // In read-only mode we also run a find_announcement check first.
 
-    if write_succeeded {
+    if let Some(fixture) = &written {
         // ---- Write path ----
         // Step 6a: git_fetch_refs — just verify the endpoint returns 200
         if Instant::now() >= deadline {
@@ -1164,7 +1130,7 @@ pub async fn run_probe_with_options(
                 ProbeCheckName::GitFetchRefs
             );
         }
-        let refs_url = format!("{}/info/refs?service=git-upload-pack", clone_url);
+        let refs_url = format!("{}/info/refs?service=git-upload-pack", fixture.clone_url);
         let http_client = reqwest::Client::new();
 
         let step6_start = Instant::now();
@@ -1180,7 +1146,7 @@ pub async fn run_probe_with_options(
             step6_start,
             deadline,
             timeout_secs,
-            Some(clone_url.clone()),
+            Some(fixture.clone_url.clone()),
         )
         .await;
         checks.push(check);
@@ -1191,7 +1157,7 @@ pub async fn run_probe_with_options(
                 "git_fetch_refs failed",
             )),
             Some(fetched_refs) => {
-                let expected = expected_state_refs(state_event_opt.iter());
+                let expected = expected_state_refs([&fixture.state]);
                 let mismatches = state::ref_mismatches(&expected, &fetched_refs);
 
                 checks.push(ProbeCheck {
@@ -1266,7 +1232,6 @@ pub async fn run_probe_with_options(
                         detail: None,
                         error: Some("no kind:30617 announcements found on relay".to_string()),
                     });
-                    let _ = std::fs::remove_dir_all(&local_repo_path);
                     let all_passed = checks.iter().all(|c| c.passed || c.skipped);
                     return ProbeReport {
                         relay_url: relay_url.to_string(),
@@ -1426,11 +1391,6 @@ pub async fn run_probe_with_options(
         }
     }
 
-    // ============================================================
-    // CLEANUP
-    // ============================================================
-    let _ = std::fs::remove_dir_all(&local_repo_path);
-
     let all_passed = checks.iter().all(|c| c.passed || c.skipped);
     ProbeReport {
         relay_url: relay_url.to_string(),
@@ -1472,6 +1432,35 @@ mod tests {
             local_clone_url(&hosted, origin, "npub", "one repo"),
             "https://local.example/repo.git"
         );
+    }
+
+    #[test]
+    fn write_fixture_publishes_the_commit_it_will_push_and_cleans_up_on_drop() {
+        let fixture = WriteFixture::prepare(
+            &Keys::generate(),
+            &AuditConfig::probe(),
+            "ws://localhost:7000",
+            "http://localhost:7000",
+        )
+        .unwrap();
+        let path = fixture.repo.path().to_owned();
+        let head = crate::git_command()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&path)
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        let refs = expected_state_refs([&fixture.state]);
+        assert_eq!(
+            refs["refs/heads/main"],
+            String::from_utf8(head.stdout).unwrap().trim()
+        );
+        assert_eq!(
+            fixture.state.tags.identifier(),
+            fixture.announcement.tags.identifier()
+        );
+        drop(fixture);
+        assert!(!path.exists());
     }
 
     fn ref_state(keys: &Keys, timestamp: u64, branch: &str) -> Event {
