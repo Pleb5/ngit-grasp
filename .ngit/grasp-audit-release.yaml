@@ -1,0 +1,43 @@
+schema: 1
+identifier: grasp-audit
+pubkey: npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr
+name: grasp-audit
+summary: Probe GRASP services and audit their protocol compliance.
+description: |
+  grasp-audit checks a GRASP service over Nostr and Git Smart HTTP. It offers
+  a read-only health probe and a compliance suite with disposable Git fixtures.
+tags:
+  - nostr
+  - git
+  - grasp
+  - developer-tools
+  - self-hosting
+  - rust
+license: MIT
+website: https://gitworkshop.dev/danconwaydev.com/ngit-grasp
+repository: nostr://npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/relay.ngit.dev/ngit-grasp
+icon: static/icon.png
+release_notes: grasp-audit/CHANGELOG.md
+publication:
+  blossom_servers:
+    - https://relay.ngit.dev
+    - https://blossom.primal.net
+    - https://blossom.ditto.pub
+    - https://haven.danconwaydev.com
+  relays:
+    - wss://relay.zapstore.dev
+    - wss://relay.ditto.pub
+    - wss://relay.dreamith.to
+    - wss://relay.primal.net
+  zapstore_relay: true
+  strict_metadata: true
+assets:
+  # The signed kind-3063 event carries the archive's SHA-256. A separate
+  # checksum asset would duplicate that trust record, and some catalogs require
+  # every release asset to declare a target platform.
+  - file: dist/grasp-audit-{version}-x86_64-unknown-linux-musl.tar.gz
+    filename: grasp-audit-{version}-x86_64-unknown-linux-musl.tar.gz
+    mime: application/gzip
+    platforms:
+      - linux-x86_64
+    variant: static-musl

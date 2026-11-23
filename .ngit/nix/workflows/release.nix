@@ -1,7 +1,8 @@
 { pkgs, rustToolchain, version, ngit }:
 let
   tools = [ pkgs.git pkgs.coreutils pkgs.python3 ngit ];
-  context = builtins.readFile ./release-context.sh;
+  packageContext = package: "release_package=${package}\n" + builtins.readFile ./release-context.sh;
+  context = packageContext "ngit-grasp";
   command = name: inputs: text: pkgs.writeShellApplication {
       inherit name;
       runtimeInputs = tools ++ inputs;
@@ -60,6 +61,11 @@ in {
     '';
     publish-container = command "ngit-grasp-publish-container" [] (builtins.readFile ./publish-container.sh);
     publish-release = command "ngit-grasp-publish-release" [] (builtins.readFile ./publish-release.sh);
+    publish-audit = pkgs.writeShellApplication {
+      name = "grasp-audit-publish-release";
+      runtimeInputs = tools;
+      text = packageContext "grasp-audit" + builtins.readFile ./publish-release.sh;
+    };
     publish-crates = cratesCommand "ngit-grasp-publish-crates"
       (context + builtins.readFile ./publish-crates.sh);
   };
@@ -78,7 +84,7 @@ in {
     ln -s ${ngit} "$out/ngit"
   '';
   checks.release-scripts = pkgs.runCommand "ngit-grasp-release-script-tests" {
-    nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.git pkgs.coreutils ];
+    nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.pyyaml ])) pkgs.bash pkgs.git pkgs.coreutils ];
   } ''
     python3 ${./release-tests.py} ${./.}
     touch "$out"

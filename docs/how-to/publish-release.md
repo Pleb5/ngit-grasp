@@ -130,3 +130,36 @@ These checks inspect CLI compatibility and exercise release guards, secret
 handling and artifact fan-in using fake external commands. They do not publish
 or perform a full Docker release run. Providers must allow enough predecessor
 artifact bytes for the OCI layout (including extracted archive transport).
+
+## Publish grasp-audit
+
+Audit releases use `grasp-audit-v<version>`. Relay releases use `v<version>`.
+For example, `grasp-audit-v0.3.0-rc.1` selects the audit workflow and its
+`rc` channel. An audit release leaves the relay’s `stable` branch alone.
+
+1. Before the first audit release, initialize or link the **grasp-audit**
+   application under the release publisher’s identity. The pinned ngit CLI
+   requires an explicit application when the repository already has a linked
+   relay application. Use `ngit release app init --id grasp-audit --name grasp-audit
+   --summary "GRASP service health and compliance checks" --platform linux-x86_64
+   --license MIT` for a new application. Verify the linked identifier and
+   owner with `ngit release app list --linked --json`. CI uses the same
+   `NGIT_PUBLISHER_NBUNKSEC` secret as the relay release.
+2. Set the version in `grasp-audit/Cargo.toml`, update the workspace
+   `Cargo.lock`, and move the audit changelog’s Unreleased entries into a
+   `## [<version>] - YYYY-MM-DD` section. Commit those changes.
+3. When publication is authorized, tag the release commit and push that tag.
+   For example, for audit version 0.3.0:
+
+   ```bash
+   git tag -a grasp-audit-v0.3.0 -m "grasp-audit 0.3.0"
+   git push origin refs/tags/grasp-audit-v0.3.0
+   ```
+
+The [audit release workflow](../../.ngit/nix/workflows/audit_release.yaml)
+runs the locked grasp-audit test suite and builds a static x86_64 Linux musl
+binary. After both jobs succeed, the publisher sends the archive and
+audit-specific release notes through NIP-82. The publisher verifies the
+fetched tag, allocated commit, and audit crate version before publication.
+The relay archive, container, and crates.io publishers use a separate tag
+filter. The audit crate remains unpublished on crates.io.

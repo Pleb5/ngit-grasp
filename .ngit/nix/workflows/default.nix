@@ -19,6 +19,10 @@ in {
       verify-container.verify = release.commands.verify-container;
       publish-release.publish = release.commands.publish-release;
     };
+    audit_release = {
+      tests.test = ci.auditTests;
+      publish.publish = release.commands.publish-audit;
+    };
     crates_release.publish.publish = release.commands.publish-crates;
     container_backfill = {
       container.build = release.commands.backfill-container;

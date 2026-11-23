@@ -34,6 +34,7 @@
         else "unknown";
       ngitGraspVersion =
         (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+      auditVersion = (builtins.fromTOML (builtins.readFile ./grasp-audit/Cargo.toml)).package.version;
       perSystem = forAllSystems (system:
       let
         overlays = [ (import rust-overlay) ];
@@ -50,6 +51,30 @@
                 --replace-fail 'port: z.number().int().min(1).max(65535)' 'port: z.number().int().min(0).max(65535)'
             '';
           }) else null;
+        staticBinary = pname: version: pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+          inherit pname version;
+          src = ./.;
+          NGIT_BUILD_REVISION = sourceRevision;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+
+          cargoBuildFlags = [ "-p" pname ];
+          nativeBuildInputs = with pkgs; [ pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [ openssl ];
+
+          doCheck = false;
+        };
+        releaseArchive = package: let inherit (package) pname version; in pkgs.runCommand "${pname}-release-archive" {
+          nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
+        } ''
+          archive="${pname}-${version}-${pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget}"
+          mkdir -p "$archive" "$out/release"
+          cp ${package}/bin/${pname} "$archive/"
+          cp ${./LICENSE} "$archive/LICENSE"
+          tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
+            -czf "$out/release/$archive.tar.gz" "$archive"
+        '';
         ci = import ./.ngit/nix/workflows {
           inherit pkgs referenceBlossomServer;
           blossomServer = if pkgs.stdenv.isLinux then ditto-blossom.packages.${system}.default else null;
@@ -118,7 +143,7 @@
 
           grasp-audit = pkgs.rustPlatform.buildRustPackage {
             pname = "grasp-audit";
-            version = "0.2.0";
+            version = auditVersion;
             src = ./.;
             cargoLock = {
               lockFile = ./Cargo.lock;
@@ -136,32 +161,9 @@
         } // pkgs.lib.optionalAttrs (referenceBlossomServer != null) {
           reference-blossom-fixture = referenceBlossomServer;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
-          release-archive = pkgs.runCommand "ngit-grasp-release-archive" {
-            nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
-          } ''
-            archive="ngit-grasp-${ngitGraspVersion}-${pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget}"
-            mkdir -p "$archive" "$out/release"
-            cp ${self.packages.${system}.static}/bin/ngit-grasp "$archive/"
-            cp ${./LICENSE} "$archive/"
-            tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
-              -czf "$out/release/$archive.tar.gz" "$archive"
-          '';
-          # Portable release binary used by the tag-triggered release workflow.
-          static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
-            pname = "ngit-grasp";
-            version = ngitGraspVersion;
-            src = ./.;
-            NGIT_BUILD_REVISION = sourceRevision;
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
-
-            cargoBuildFlags = [ "-p" "ngit-grasp" ];
-            nativeBuildInputs = with pkgs; [ pkg-config ];
-            buildInputs = with pkgs.pkgsStatic; [ openssl ];
-
-            doCheck = false;
-          };
+          static = staticBinary "ngit-grasp" ngitGraspVersion;
+          release-archive = releaseArchive self.packages.${system}.static;
+          grasp-audit-release-archive = releaseArchive (staticBinary "grasp-audit" auditVersion);
         };
       });
     in {

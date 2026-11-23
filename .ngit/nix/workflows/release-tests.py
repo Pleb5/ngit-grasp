@@ -1,4 +1,5 @@
 """Exercise release guards and fan-in without network or publishing effects."""
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import yaml
 
 SCRIPTS = Path(sys.argv.pop(1))
 SHA = "a" * 40
@@ -43,9 +46,9 @@ esac''')
         path.write_text("#!" + shutil.which("bash") + "\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_script(self, script):
+    def run_script(self, script, package="ngit-grasp"):
         result = subprocess.run(["bash", "-euo", "pipefail", "-c",
-                                 (SCRIPTS / "release-context.sh").read_text() + "\n" + (SCRIPTS / script).read_text()],
+                                 f"release_package={package}\n" + (SCRIPTS / "release-context.sh").read_text() + "\n" + (SCRIPTS / script).read_text()],
                                 cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertNotIn("private-", result.stdout + result.stderr)
         return result
@@ -58,6 +61,53 @@ esac''')
         self.assertIn("--commit\n" + SHA, args)
         self.assertIn("--channel\nmain", args)
         self.assertNotIn("private-", args)
+
+    def test_tag_pushes_select_exactly_one_product(self):
+        tag_filters = {}
+        for path in SCRIPTS.glob("*.yaml"):
+            workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            push = workflow["on"].get("push")
+            if push is not None:
+                self.assertTrue(push.get("tags") or push.get("branches"), path.name)
+                tag_filters[path.stem] = push.get("tags", [])
+        for version in ("1.2.3", "1.2.3-rc.1"):
+            for tag, expected in [
+                (f"grasp-audit-v{version}", {"audit_release"}),
+                (f"v{version}", {"release", "crates_release"}),
+            ]:
+                with self.subTest(tag=tag):
+                    matched = {name for name, patterns in tag_filters.items()
+                               if any(fnmatch.fnmatchcase(tag, pattern) for pattern in patterns)}
+                    self.assertEqual(matched, expected)
+
+    def test_audit_publishes_only_its_archive_and_manifest(self):
+        version = "0.3.0-rc.1"
+        tag = f"grasp-audit-v{version}"
+        self.env["NGIT_CI_REF"] = f"refs/tags/{tag}"
+        (self.root / "grasp-audit").mkdir()
+        (self.root / "grasp-audit/Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
+        archive = f"grasp-audit-{version}-x86_64-unknown-linux-musl.tar.gz"
+        (self.root / "inputs/archive/artifacts/release-archive" / archive).write_bytes(b"audit binary")
+        result = self.run_script("publish-release.sh", "grasp-audit")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list((self.root / "dist").iterdir()), [self.root / "dist" / archive])
+        self.assertEqual((self.root / "dist" / archive).read_bytes(), b"audit binary")
+        args = (self.root / "publish-args").read_text().splitlines()
+        self.assertEqual(args[:3], ["release", "publish", version])
+        for flag, expected in [("--manifest", ".ngit/grasp-audit-release.yaml"),
+                               ("--tag", tag), ("--channel", "rc"), ("--commit", SHA)]:
+            self.assertEqual(args[args.index(flag) + 1], expected)
+
+    def test_publishers_reject_the_other_namespace(self):
+        self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+        self.env["NGIT_CI_REF"] = "refs/tags/grasp-audit-v3.0.1"
+        for script in ("publish-release.sh", "publish-crates.sh", "publish-container.sh"):
+            self.assertNotEqual(self.run_script(script).returncode, 0)
+        (self.root / "grasp-audit").mkdir()
+        (self.root / "grasp-audit/Cargo.toml").write_text('[package]\nversion = "0.2.0"\n')
+        result = self.run_script("publish-release.sh", "grasp-audit")
+        self.assertIn("must match grasp-audit/Cargo.toml", result.stderr)
+        self.assertFalse((self.root / "publish-args").exists())
 
     def test_container_consumes_layout_on_manual_backfill(self):
         self.env["NGIT_CI_TRIGGER"] = "manual"

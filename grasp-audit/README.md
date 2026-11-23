@@ -2,6 +2,8 @@
 
 A reusable audit and compliance testing tool for GRASP protocol implementations.
 
+Release notes are in the [grasp-audit changelog](CHANGELOG.md). Maintainers can follow the [audit binary release procedure](../docs/how-to/publish-release.md#publish-grasp-audit).
+
 ## Features
 
 - ✅ **Shared Fixtures**: Fixtures cached and reused across tests (default for CLI) to reduce rate-limitting

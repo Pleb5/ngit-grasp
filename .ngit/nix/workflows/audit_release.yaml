@@ -1,0 +1,29 @@
+version: 1
+system: x86_64-linux
+name: grasp-audit binary release
+reuse: never
+on:
+  push:
+    tags: ["grasp-audit-v*"]
+jobs:
+  tests:
+    requirements:
+      resources:
+        memory-mib: {gte: 4096}
+        scratch-mib: {gte: 16384}
+    steps:
+      - dependencies: {build: packages.x86_64-linux.ci-dependencies}
+      - test
+  archive:
+    requirements:
+      resources:
+        memory-mib: {gte: 4096}
+    build: packages.x86_64-linux.grasp-audit-release-archive
+    artifacts:
+      release-archive: release
+  publish:
+    needs: [archive, tests]
+    steps:
+      - tools: {build: packages.x86_64-linux.ci-publisher-tools}
+      - publish
+    secrets: [NGIT_PUBLISHER_NBUNKSEC]

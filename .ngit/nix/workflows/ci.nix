@@ -51,6 +51,7 @@ in {
     { name = "sources"; path = vendor; }
     { name = "openssl"; path = pkgs.openssl.dev; }
   ] ++ map (tool: { name = tool.name; path = tool; }) tools);
+  auditTests = rust "audit-tests" "cargo test --locked --offline -p grasp-audit";
   commands = {
     format = command "format" "cargo fmt --all -- --check";
     compile = rust "compile" "cargo test --workspace --locked --offline --no-run";
