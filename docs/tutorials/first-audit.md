@@ -135,16 +135,11 @@ Error: GRASP-01 compliance failed
 
 ## Step 6: Audit a GRASP-Compliant Relay
 
-To audit a real GRASP relay (when available):
+Run a read-only probe against a public service or a compliance audit against your local test service.
 
 ```bash
-# Example (relay doesn't exist yet):
-cargo run --bin grasp-audit -- --relay wss://gitnostr.com
-
-# Or use the library:
-let client = AuditClient::new("wss://gitnostr.com").await?;
-let results = client.run_full_audit().await?;
-println!("{}", results.summary());
+cargo run --bin grasp-audit -- probe --service gitnostr.com --harden-network
+cargo run --bin grasp-audit -- audit --service http://localhost:7000
 ```
 
 **What this would check:**

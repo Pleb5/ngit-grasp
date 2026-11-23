@@ -54,9 +54,9 @@ impl std::fmt::Display for AuditSelection {
 enum Commands {
     /// Run a probe/smoke test against a server
     Probe {
-        /// Relay URL (e.g., wss://relay.ngit.dev)
-        #[arg(short, long)]
-        relay: Option<String>,
+        /// GRASP service host or URL. Bare hosts use TLS. Use http:// or ws:// for plaintext.
+        #[arg(long, value_parser = parse_service)]
+        service: Option<String>,
 
         /// Output machine-readable JSON
         #[arg(long, default_value_t = false)]
@@ -86,9 +86,9 @@ enum Commands {
 
     /// Run audit tests against a server
     Audit {
-        /// Relay URL (e.g., ws://localhost:7000)
-        #[arg(short, long)]
-        relay: String,
+        /// GRASP service host or URL. Bare hosts use TLS. Use http:// or ws:// for plaintext.
+        #[arg(long, value_parser = parse_service)]
+        service: String,
 
         /// Fixture mode: shared (default) or isolated
         #[arg(short, long, default_value = "shared")]
@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
         }
         Err(error) if audit_json => {
             let report = AuditReport::error(
-                requested_relay(&args),
+                requested_service(&args),
                 "",
                 parse_started_at,
                 parse_started.elapsed(),
@@ -155,7 +155,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Probe {
-            relay,
+            service,
             json,
             timeout,
             watch,
@@ -163,7 +163,7 @@ async fn main() -> Result<()> {
             create_repo,
             harden_network,
         } => {
-            let relay = match relay {
+            let relay = match service {
                 Some(relay) => relay,
                 None => {
                     let mut command = Cli::command();
@@ -215,13 +215,13 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Audit {
-            relay,
+            service,
             mode,
             spec,
             git_data_dir,
             json,
             keys,
-        } => run_audit(relay, mode, spec, git_data_dir, json, keys).await?,
+        } => run_audit(service, mode, spec, git_data_dir, json, keys).await?,
     }
 
     Ok(())
@@ -231,16 +231,43 @@ fn audit_json_requested(args: &[OsString]) -> bool {
     args.get(1).is_some_and(|arg| arg == "audit") && args.iter().skip(2).any(|arg| arg == "--json")
 }
 
-fn requested_relay(args: &[OsString]) -> String {
+/// Normalize the CLI service address to the WebSocket endpoint used by the SDK.
+fn parse_service(input: &str) -> std::result::Result<String, String> {
+    let (scheme, address) = input.split_once("://").unwrap_or(("https", input));
+    let ws_scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        _ => return Err("use a host or an http, https, ws or wss URL".into()),
+    };
+    if address.is_empty()
+        || address.starts_with('/')
+        || address.contains('\\')
+        || address.chars().any(char::is_whitespace)
+    {
+        return Err("expected a service host, optional port and base path".into());
+    }
+    let url = reqwest::Url::parse(&format!("{ws_scheme}://{address}"))
+        .map_err(|_| "invalid GRASP service address")?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("expected a service host, optional port and base path".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn requested_service(args: &[OsString]) -> String {
     for (index, arg) in args.iter().enumerate().skip(2) {
-        if arg == "--relay" || arg == "-r" {
-            return args
-                .get(index + 1)
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_default();
-        }
-        if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--relay=")) {
-            return value.to_string();
+        let value = if arg == "--service" {
+            args.get(index + 1).and_then(|value| value.to_str())
+        } else {
+            arg.to_str().and_then(|arg| arg.strip_prefix("--service="))
+        };
+        if let Some(value) = value {
+            return parse_service(value).unwrap_or_default();
         }
     }
     String::new()
@@ -279,7 +306,7 @@ async fn run_audit(
     if !json {
         println!("🔍 GRASP Audit Tool");
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        println!("Relay:   {relay}");
+        println!("Service: {relay}");
         println!("Mode:    {mode}");
         println!("Spec:    {spec}");
         println!("Run ID:  {run_id}");
@@ -629,7 +656,7 @@ mod tests {
             let parsed = Cli::try_parse_from([
                 "grasp-audit",
                 subcommand,
-                "--relay",
+                "--service",
                 "wss://example.com",
                 "--nsec",
                 "secret",
@@ -644,11 +671,36 @@ mod tests {
     }
 
     #[test]
+    fn service_addresses_select_transport_and_preserve_mount() {
+        for input in [
+            "example.com:8443/team",
+            "https://example.com:8443/team/",
+            "wss://example.com:8443/team",
+        ] {
+            assert_eq!(parse_service(input).unwrap(), "wss://example.com:8443/team");
+        }
+        for input in ["ws://[::1]:7000/team", "http://[::1]:7000/team"] {
+            assert_eq!(parse_service(input).unwrap(), "ws://[::1]:7000/team");
+        }
+        for invalid in [
+            "",
+            "ftp://example.com",
+            "https:///path",
+            "//example.com",
+            "https://user:password@example.com",
+            "example.com?query",
+            "example.com#part",
+        ] {
+            assert!(parse_service(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn audit_selection_is_validated_by_clap() {
         let parsed = Cli::try_parse_from([
             "grasp-audit",
             "audit",
-            "--relay",
+            "--service",
             "wss://example.com",
             "--spec",
             "not-an-audit",
@@ -663,13 +715,13 @@ mod tests {
             "grasp-audit",
             "audit",
             "--json",
-            "--relay=wss://relay.example",
+            "--service=wss://relay.example",
         ]
         .into_iter()
         .map(OsString::from)
         .collect();
 
         assert!(audit_json_requested(&args));
-        assert_eq!(requested_relay(&args), "wss://relay.example");
+        assert_eq!(requested_service(&args), "wss://relay.example");
     }
 }

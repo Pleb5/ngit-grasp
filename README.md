@@ -682,7 +682,7 @@ It is a member of the same workspace, so run it with `-p grasp-audit` from anywh
 nix develop -c cargo test -p grasp-audit
 
 # Test against any relay (including external ones)
-nix develop -c cargo run -p grasp-audit -- --url wss://relay.example.com
+nix develop -c cargo run -p grasp-audit -- audit --service relay.example.com
 ```
 
 ### Development Commands

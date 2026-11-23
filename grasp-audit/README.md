@@ -18,10 +18,10 @@ cd grasp-audit
 cargo install --path .
 
 # Probe a relay (read-only health check — no keys needed)
-grasp-audit probe --relay wss://relay.ngit.dev
+grasp-audit probe --service relay.ngit.dev
 
 # Full compliance audit
-grasp-audit audit --relay wss://relay.ngit.dev
+grasp-audit audit --service relay.ngit.dev
 ```
 
 ## Usage Examples
@@ -32,25 +32,31 @@ A fast, lightweight smoke test that checks whether a relay is healthy. Read-only
 
 ```bash
 # Basic health check
-grasp-audit probe --relay wss://relay.ngit.dev
+grasp-audit probe --service relay.ngit.dev
 
 # Machine-readable JSON (one line per run — pipe-friendly)
-grasp-audit probe --relay wss://relay.ngit.dev --json
+grasp-audit probe --service relay.ngit.dev --json
 
 # Continuous monitoring (re-runs every 10 seconds)
-grasp-audit probe --relay wss://relay.ngit.dev --watch 10
+grasp-audit probe --service relay.ngit.dev --watch 10
 
 # Pipe JSON output to a log file
-grasp-audit probe --relay wss://relay.ngit.dev --json --watch 10 >> probe.log
+grasp-audit probe --service relay.ngit.dev --json --watch 10 >> probe.log
 
 # Harden a scheduled read-only probe against untrusted network targets
-grasp-audit probe --relay wss://relay.ngit.dev --json --harden-network
+grasp-audit probe --service relay.ngit.dev --json --harden-network
 
 # Full write-path check: publish events, git push, verify refs match state
 # (requires write access; use --nsec for whitelisted relays)
-grasp-audit probe --relay wss://relay.ngit.dev --create-repo
-grasp-audit probe --relay wss://relay.ngit.dev --create-repo --nsec nsec1...
+grasp-audit probe --service relay.ngit.dev --create-repo
+grasp-audit probe --service relay.ngit.dev --create-repo --nsec nsec1...
 ```
+
+Both commands take `--service HOST[:PORT][/PATH]`. A bare address, `https://`,
+or `wss://` selects HTTPS and secure WebSocket. For plaintext use `http://`
+or `ws://` explicitly, including on localhost. For example,
+`--service http://localhost:7334` uses plaintext for both protocols.
+Migrate existing `--relay` or `-r` invocations to `--service`.
 
 `--harden-network` is opt-in so `ws://localhost` remains available for local
 development. Scheduled probes of discovered servers should enable it. Hardened
@@ -100,16 +106,16 @@ entries are excluded from that set.
 
 ```bash
 # Audit a production GRASP relay (shared fixtures - default)
-grasp-audit audit --relay wss://relay.ngit.dev
+grasp-audit audit --service relay.ngit.dev
 
 # Audit local development relay
-grasp-audit audit --relay ws://localhost:7334 --spec nip01-smoke
+grasp-audit audit --service ws://localhost:7334 --spec nip01-smoke
 
 # Run with isolated fixtures (for testing/debugging)
-grasp-audit audit --relay ws://localhost:7334 --mode isolated --spec push-auth
+grasp-audit audit --service ws://localhost:7334 --mode isolated --spec push-auth
 
 # Emit one stable JSON document for a scheduled full audit
-grasp-audit audit --relay wss://relay.ngit.dev --spec all --json
+grasp-audit audit --service relay.ngit.dev --spec all --json
 ```
 
 `audit --json` writes one schema-versioned document to stdout and suppresses
@@ -134,9 +140,9 @@ scheduled jobs. The two command-line options cannot be used together. If no
 source is supplied, the tool generates a fresh key as before.
 
 ```bash
-grasp-audit probe --relay wss://relay.ngit.dev --create-repo --nsec nsec1...
-grasp-audit audit --relay wss://relay.ngit.dev --nsec-file /run/credentials/audit_nsec
-GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --relay wss://relay.ngit.dev
+grasp-audit probe --service relay.ngit.dev --create-repo --nsec nsec1...
+grasp-audit audit --service relay.ngit.dev --nsec-file /run/credentials/audit_nsec
+GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --service relay.ngit.dev
 ```
 
 ### As a Library (Audit)
@@ -210,7 +216,7 @@ Use this when:
 
 ```bash
 # CLI uses shared mode by default
-grasp-audit audit --relay wss://relay.ngit.dev
+grasp-audit audit --service relay.ngit.dev
 ```
 
 ```rust
@@ -230,7 +236,7 @@ Use this when:
 
 ```bash
 # Use isolated mode explicitly
-grasp-audit audit --relay ws://localhost:7334 --mode isolated
+grasp-audit audit --service ws://localhost:7334 --mode isolated
 ```
 
 ```rust

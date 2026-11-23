@@ -213,7 +213,7 @@ println!("Results: {}/{} passed ({:.1}%)",
 grasp-audit audit [OPTIONS]
 
 Options:
-  --relay <URL>        Relay to test (required)
+  --service <ADDRESS>    GRASP service to test (required)
   --mode <MODE>        ci or production (default: ci)
   --run-id <ID>        Custom run ID (production mode only)
   --spec <SPEC>        Test spec to run (default: all)
@@ -225,19 +225,19 @@ Options:
 ```bash
 # CI mode - quick smoke test
 grasp-audit audit \
-  --relay ws://localhost:7000 \
+  --service ws://localhost:7000 \
   --mode ci \
   --spec nip01-smoke
 
 # Production mode - full compliance audit
 grasp-audit audit \
-  --relay wss://relay.example.com \
+  --service wss://relay.example.com \
   --mode production \
   --run-id "audit-2025-12-04" \
   --verbose
 
 # Test all specs
-grasp-audit audit --relay ws://localhost:7000
+grasp-audit audit --service ws://localhost:7000
 ```
 
 ---
@@ -424,7 +424,7 @@ nix develop -c cargo test --lib
 nix develop -c bash test-ngit-relay.sh --mode test
 
 # CLI audit
-nix develop -c cargo run -- audit --relay ws://localhost:7000
+nix develop -c cargo run -- audit --service ws://localhost:7000
 ```
 
 ### Key Files

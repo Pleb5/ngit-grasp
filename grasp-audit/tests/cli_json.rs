@@ -36,7 +36,7 @@ fn unknown_argument_uses_audit_json_schema() {
     let report = run_invalid_audit(&[
         "audit",
         "--json",
-        "--relay",
+        "--service",
         "wss://relay.example",
         "--unknown",
     ]);
@@ -54,7 +54,7 @@ fn invalid_audit_spec_uses_audit_json_schema() {
     let report = run_invalid_audit(&[
         "audit",
         "--json",
-        "--relay",
+        "--service",
         "wss://relay.example",
         "--spec",
         "not-an-audit",
@@ -69,7 +69,7 @@ fn invalid_mode_uses_audit_json_schema_without_connecting() {
     let report = run_invalid_audit(&[
         "audit",
         "--json",
-        "--relay",
+        "--service",
         "wss://relay.example",
         "--mode",
         "invalid",

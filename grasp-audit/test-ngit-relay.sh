@@ -190,13 +190,13 @@ if [ "$MODE" = "audit" ]; then
     
     # Run grasp-audit CLI tool
     # - RELAY_URL: Environment variable used by audit tool
-    # - --relay: Command-line parameter for relay address
+    # - --service: Command-line parameter for relay address
     # - --mode ci: Continuous integration mode (structured output)
     # - --spec: Which specification to test
     # - --git-data-dir: Path to git data directory (for git-clone, push-auth, repo-creation)
     # The '|| { }' block provides user-friendly messaging on failure
     RELAY_URL="ws://localhost:$PORT" cargo run -- audit \
-        --relay "ws://localhost:$PORT" \
+        --service "ws://localhost:$PORT" \
         --mode ci \
         --spec "$SPEC" \
         --git-data-dir "$TEST_DIR/repos" || {
