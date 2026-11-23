@@ -28,7 +28,7 @@ use crate::probe::{read_limited_body, MAX_GIT_ADVERTISEMENT_BYTES};
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
-use std::fs;
+use std::path::Path;
 
 /// Test suite for Git filter capability operations
 pub struct GitFilterTests;
@@ -175,239 +175,134 @@ impl GitFilterTests {
         .pass()
     }
 
-    /// Test that filtered clone with blob:none works
-    ///
-    /// Spec: Line 40 of ../grasp/01.md
-    /// This test verifies:
-    /// 1. A repository can be cloned with --filter=blob:none
-    /// 2. The clone succeeds without downloading blob objects
-    /// 3. The cloned repository structure is valid
+    /// Verify that a filtered clone retains its tree but leaves file blobs on the server.
     pub async fn test_filtered_clone_succeeds(
         client: &AuditClient,
         relay_domain: &str,
     ) -> TestResult {
-        let test_name = "test_filtered_clone_succeeds";
-        let ctx = TestContext::new(client);
-
-        // Create repository announcement
-        let repo = match ctx.get_fixture(FixtureKind::ValidRepoSent).await {
-            Ok(r) => r,
-            Err(e) => {
-                return TestResult::new(
-                    test_name,
-                    SpecRef::GitIncludeAllowSha1InWant,
-                    "MUST serve filtered clone requests",
-                )
-                .fail(format!("Failed to create repo fixture: {}", e))
-            }
-        };
-
-        // Wait for repository creation
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        let repo_id = repo
-            .tags
-            .iter()
-            .find(|t| t.kind() == "d")
-            .and_then(|t| t.content())
-            .ok_or("Missing d tag")
-            .unwrap()
-            .to_string();
-
-        let npub = repo.pubkey.to_bech32().unwrap();
-
-        // Create a test clone directory
-        let temp_base = std::env::temp_dir();
-        let clone_dir_name = format!("grasp-test-filter-clone-{}", uuid::Uuid::new_v4());
-        let clone_path = temp_base.join(&clone_dir_name);
-
-        // Ensure clean state
-        let _ = fs::remove_dir_all(&clone_path);
-
-        // Build clone URL
-        let clone_url = format!(
-            "{}/{}/{}.git",
-            crate::client::http_base(relay_domain),
-            npub,
-            repo_id
-        );
-
-        // Attempt filtered clone with blob:none
-        let output = git_command()
-            .args([
-                "clone",
-                "--filter=blob:none",
-                &clone_url,
-                clone_path.to_str().unwrap(),
-            ])
-            .audit_output();
-
-        // Clean up
-        let cleanup = || {
-            let _ = fs::remove_dir_all(&clone_path);
-        };
-
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => {
-                cleanup();
-                return TestResult::new(
-                    test_name,
-                    SpecRef::GitIncludeAllowSha1InWant,
-                    "MUST serve filtered clone requests",
-                )
-                .fail(format!("Failed to execute git clone: {}", e));
-            }
-        };
-
-        if !output.status.success() {
-            cleanup();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return TestResult::new(
-                test_name,
-                SpecRef::GitIncludeAllowSha1InWant,
-                "MUST serve filtered clone requests",
-            )
-            .fail(format!("Filtered git clone failed: {}", stderr));
-        }
-
-        // Verify clone succeeded
-        if !clone_path.join(".git").is_dir() {
-            cleanup();
-            return TestResult::new(
-                test_name,
-                SpecRef::GitIncludeAllowSha1InWant,
-                "MUST serve filtered clone requests",
-            )
-            .fail("Filtered clone missing .git directory");
-        }
-
-        cleanup();
         TestResult::new(
-            test_name,
+            "test_filtered_clone_succeeds",
             SpecRef::GitIncludeAllowSha1InWant,
             "MUST serve filtered clone requests",
         )
-        .pass()
+        .run(|| async {
+            let url = Self::populated_repo_url(client, relay_domain).await?;
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            run_git(
+                temp.path(),
+                &["clone", "--no-checkout", "--filter=blob:none", &url, "."],
+            )?;
+            let tree = run_git(temp.path(), &["ls-tree", "HEAD", "test.txt"])?;
+            let blob = tree
+                .split_whitespace()
+                .nth(2)
+                .ok_or("Fixture tree omitted test.txt")?;
+            require_omitted(temp.path(), "HEAD", blob)
+        })
+        .await
     }
 
-    /// Test that filtered fetch with tree:0 works
-    ///
-    /// Spec: Line 40 of ../grasp/01.md
-    /// This test verifies:
-    /// 1. An existing repository can fetch with --filter=tree:0
-    /// 2. The fetch succeeds without downloading tree objects
+    /// Fetch a populated branch into a fresh repository, requesting commit objects only.
     pub async fn test_filtered_fetch_succeeds(
         client: &AuditClient,
         relay_domain: &str,
     ) -> TestResult {
-        let test_name = "test_filtered_fetch_succeeds";
-        let ctx = TestContext::new(client);
-
-        // Create repository announcement
-        let repo = match ctx.get_fixture(FixtureKind::ValidRepoSent).await {
-            Ok(r) => r,
-            Err(e) => {
-                return TestResult::new(
-                    test_name,
-                    SpecRef::GitIncludeAllowSha1InWant,
-                    "MUST serve filtered fetch requests",
-                )
-                .fail(format!("Failed to create repo fixture: {}", e))
-            }
-        };
-
-        // Wait for repository creation
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        let repo_id = repo
-            .tags
-            .iter()
-            .find(|t| t.kind() == "d")
-            .and_then(|t| t.content())
-            .ok_or("Missing d tag")
-            .unwrap()
-            .to_string();
-
-        let npub = repo.pubkey.to_bech32().unwrap();
-
-        // Create a test clone directory
-        let temp_base = std::env::temp_dir();
-        let clone_dir_name = format!("grasp-test-filter-fetch-{}", uuid::Uuid::new_v4());
-        let clone_path = temp_base.join(&clone_dir_name);
-
-        // Ensure clean state
-        let _ = fs::remove_dir_all(&clone_path);
-
-        // Build clone URL
-        let clone_url = format!(
-            "{}/{}/{}.git",
-            crate::client::http_base(relay_domain),
-            npub,
-            repo_id
-        );
-
-        // First do a shallow clone to have a repository to fetch into
-        let clone_output = git_command()
-            .args([
-                "clone",
-                "--depth=1",
-                &clone_url,
-                clone_path.to_str().unwrap(),
-            ])
-            .audit_output();
-
-        // Clean up
-        let cleanup = || {
-            let _ = fs::remove_dir_all(&clone_path);
-        };
-
-        if clone_output.is_err() || !clone_output.as_ref().unwrap().status.success() {
-            cleanup();
-            return TestResult::new(
-                test_name,
-                SpecRef::GitIncludeAllowSha1InWant,
-                "MUST serve filtered fetch requests",
-            )
-            .fail("Failed to create initial shallow clone for fetch test");
-        }
-
-        // Now attempt a filtered fetch
-        let output = git_command()
-            .args(["fetch", "--filter=tree:0", "origin"])
-            .current_dir(&clone_path)
-            .audit_output();
-
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => {
-                cleanup();
-                return TestResult::new(
-                    test_name,
-                    SpecRef::GitIncludeAllowSha1InWant,
-                    "MUST serve filtered fetch requests",
-                )
-                .fail(format!("Failed to execute git fetch: {}", e));
-            }
-        };
-
-        if !output.status.success() {
-            cleanup();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return TestResult::new(
-                test_name,
-                SpecRef::GitIncludeAllowSha1InWant,
-                "MUST serve filtered fetch requests",
-            )
-            .fail(format!("Filtered git fetch failed: {}", stderr));
-        }
-
-        cleanup();
         TestResult::new(
-            test_name,
+            "test_filtered_fetch_succeeds",
             SpecRef::GitIncludeAllowSha1InWant,
             "MUST serve filtered fetch requests",
         )
-        .pass()
+        .run(|| async {
+            let url = Self::populated_repo_url(client, relay_domain).await?;
+            let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            run_git(temp.path(), &["init", "--bare"])?;
+            run_git(
+                temp.path(),
+                &["fetch", "--filter=tree:0", &url, "refs/heads/main"],
+            )?;
+            let commit = run_git(temp.path(), &["cat-file", "commit", "FETCH_HEAD"])?;
+            let tree = commit
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("tree "))
+                .ok_or("Fetched commit omitted its tree")?;
+            require_omitted(temp.path(), "FETCH_HEAD", tree)
+        })
+        .await
+    }
+
+    async fn populated_repo_url(client: &AuditClient, service: &str) -> Result<String, String> {
+        let announcement = TestContext::new(client)
+            .get_fixture(FixtureKind::ValidRepoServed)
+            .await
+            .map_err(|e| e.to_string())?;
+        let identifier = announcement
+            .tags
+            .identifier()
+            .ok_or("Fixture announcement missing identifier")?;
+        let owner = announcement.pubkey.to_bech32().map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{}/{owner}/{identifier}.git",
+            crate::client::http_base(service)
+        ))
+    }
+}
+
+fn run_git(path: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_command()
+        .current_dir(path)
+        .args(args)
+        .audit_output()
+        .map_err(|e| format!("git {}: {e}", args[0]))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn require_omitted(path: &Path, revision: &str, expected: &str) -> Result<(), String> {
+    // --missing=print lists missing objects without implicitly fetching them
+    // from a promisor remote, which would mask a server ignoring the filter.
+    let objects = run_git(
+        path,
+        &["rev-list", "--objects", "--missing=print", revision],
+    )?;
+    if objects
+        .lines()
+        .any(|line| line.strip_prefix('?') == Some(expected))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "Git filter did not omit expected object {expected}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_transfer_cannot_pass_filter_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        run_git(temp.path(), &["init"]).unwrap();
+        run_git(temp.path(), &["config", "user.name", "audit"]).unwrap();
+        run_git(
+            temp.path(),
+            &["config", "user.email", "audit@example.invalid"],
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("test.txt"), "fixture").unwrap();
+        run_git(temp.path(), &["add", "test.txt"]).unwrap();
+        run_git(temp.path(), &["commit", "-m", "fixture"]).unwrap();
+        for object in ["HEAD:test.txt", "HEAD^{tree}"] {
+            let oid = run_git(temp.path(), &["rev-parse", object]).unwrap();
+            assert!(require_omitted(temp.path(), "HEAD", oid.trim()).is_err());
+        }
     }
 }

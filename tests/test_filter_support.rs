@@ -156,3 +156,18 @@ async fn test_filtered_fetch_succeeds() {
 
     server.stop().await;
 }
+
+/// Exercise the audit assertions themselves with populated, hosted data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_observes_filtered_objects() {
+    use grasp_audit::{specs::GitFilterTests, AuditClient, AuditConfig};
+    let relay = common::TestRelay::start().await;
+    let client = AuditClient::new(relay.url(), AuditConfig::shared())
+        .await
+        .unwrap();
+    let result = GitFilterTests::test_filtered_clone_succeeds(&client, &relay.domain()).await;
+    assert!(result.passed, "{:?}", result.error);
+    let result = GitFilterTests::test_filtered_fetch_succeeds(&client, &relay.domain()).await;
+    assert!(result.passed, "{:?}", result.error);
+    relay.stop().await;
+}
