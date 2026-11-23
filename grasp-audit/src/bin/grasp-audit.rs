@@ -275,12 +275,7 @@ async fn run_audit(
         Ok(keys) => keys,
         Err(error) => audit_runtime_error(json, &relay, &run_id, started_at, started, error),
     };
-    let relay_domain = relay
-        .trim_start_matches("ws://")
-        .trim_start_matches("wss://")
-        .trim_end_matches('/')
-        .to_string();
-
+    let relay_domain = AuditClient::ws_to_http_url(&relay)?;
     if !json {
         println!("🔍 GRASP Audit Tool");
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

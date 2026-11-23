@@ -265,8 +265,10 @@ async fn check_repo_accessible_via_http(
     repo_id: &str,
 ) -> Result<(), String> {
     let info_refs_url = format!(
-        "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
-        relay_domain, npub, repo_id
+        "{}/{}/{}.git/info/refs?service=git-upload-pack",
+        crate::client::http_base(relay_domain),
+        npub,
+        repo_id
     );
 
     let http_client = reqwest::Client::new();
@@ -306,7 +308,12 @@ async fn check_repo_accessible_via_http(
 /// Verifies that accessing the repository URL returns a webpage (2xx status)
 /// URL format: http://domain/npub/identifier.git
 async fn check_webpage_served(relay_domain: &str, npub: &str, repo_id: &str) -> Result<(), String> {
-    let repo_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+    let repo_url = format!(
+        "{}/{}/{}.git",
+        crate::client::http_base(relay_domain),
+        npub,
+        repo_id
+    );
 
     let http_client = reqwest::Client::new();
     let response = http_client
@@ -334,7 +341,12 @@ async fn check_404_for_nonexistent_repo(
     npub: &str,
     repo_id: &str,
 ) -> Result<(), String> {
-    let repo_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+    let repo_url = format!(
+        "{}/{}/{}.git",
+        crate::client::http_base(relay_domain),
+        npub,
+        repo_id
+    );
 
     let http_client = reqwest::Client::new();
     let response = http_client

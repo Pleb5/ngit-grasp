@@ -49,13 +49,13 @@ impl CorsTests {
             "Access-Control-Allow-Origin: * on all responses",
         )
         .run(|| {
-            let relay_domain = relay_domain.to_string();
+            let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
                 // Test multiple endpoints to verify "ALL responses" requirement
                 let http_client = reqwest::Client::new();
 
                 // 1. Test root endpoint
-                let root_url = format!("http://{}/", relay_domain);
+                let root_url = format!("{}/", http_base);
                 let response = http_client
                     .get(&root_url)
                     .send()
@@ -66,8 +66,8 @@ impl CorsTests {
 
                 // 2. Test a non-existent repo path (still should have CORS headers)
                 let repo_url = format!(
-                    "http://{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
-                    relay_domain
+                    "{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
+                    http_base
                 );
                 let response = http_client
                     .get(&repo_url)
@@ -95,12 +95,12 @@ impl CorsTests {
             "Access-Control-Allow-Methods: GET, POST on all responses",
         )
         .run(|| {
-            let relay_domain = relay_domain.to_string();
+            let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
                 let http_client = reqwest::Client::new();
 
                 // Test root endpoint
-                let root_url = format!("http://{}/", relay_domain);
+                let root_url = format!("{}/", http_base);
                 let response = http_client
                     .get(&root_url)
                     .send()
@@ -111,8 +111,8 @@ impl CorsTests {
 
                 // Test a repo path
                 let repo_url = format!(
-                    "http://{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
-                    relay_domain
+                    "{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
+                    http_base
                 );
                 let response = http_client
                     .get(&repo_url)
@@ -139,12 +139,12 @@ impl CorsTests {
             "Access-Control-Allow-Headers: Content-Type on all responses",
         )
         .run(|| {
-            let relay_domain = relay_domain.to_string();
+            let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
                 let http_client = reqwest::Client::new();
 
                 // Test root endpoint
-                let root_url = format!("http://{}/", relay_domain);
+                let root_url = format!("{}/", http_base);
                 let response = http_client
                     .get(&root_url)
                     .send()
@@ -155,8 +155,8 @@ impl CorsTests {
 
                 // Test a repo path
                 let repo_url = format!(
-                    "http://{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
-                    relay_domain
+                    "{}/npub1test/nonexistent.git/info/refs?service=git-upload-pack",
+                    http_base
                 );
                 let response = http_client
                     .get(&repo_url)
@@ -186,12 +186,12 @@ impl CorsTests {
             "OPTIONS requests return 204 No Content with CORS headers",
         )
         .run(|| {
-            let relay_domain = relay_domain.to_string();
+            let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
                 let http_client = reqwest::Client::new();
 
                 // 1. Test OPTIONS on root endpoint
-                let root_url = format!("http://{}/", relay_domain);
+                let root_url = format!("{}/", http_base);
                 let response = http_client
                     .request(reqwest::Method::OPTIONS, &root_url)
                     .header("Origin", "https://example.com")
@@ -203,8 +203,7 @@ impl CorsTests {
                 check_options_response(&response, "root endpoint")?;
 
                 // 2. Test OPTIONS on git-upload-pack endpoint
-                let repo_url =
-                    format!("http://{}/npub1test/test.git/git-upload-pack", relay_domain);
+                let repo_url = format!("{}/npub1test/test.git/git-upload-pack", http_base);
                 let response = http_client
                     .request(reqwest::Method::OPTIONS, &repo_url)
                     .header("Origin", "https://example.com")
@@ -216,7 +215,7 @@ impl CorsTests {
                 check_options_response(&response, "git-upload-pack endpoint")?;
 
                 // 3. Test OPTIONS on info/refs endpoint
-                let refs_url = format!("http://{}/npub1test/test.git/info/refs", relay_domain);
+                let refs_url = format!("{}/npub1test/test.git/info/refs", http_base);
                 let response = http_client
                     .request(reqwest::Method::OPTIONS, &refs_url)
                     .header("Origin", "https://example.com")
@@ -294,8 +293,10 @@ impl CorsTests {
         // Test CORS on real repo endpoint
         let http_client = reqwest::Client::new();
         let info_refs_url = format!(
-            "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
-            relay_domain, npub, repo_id
+            "{}/{}/{}.git/info/refs?service=git-upload-pack",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
         );
 
         let response = match http_client.get(&info_refs_url).send().await {

@@ -287,8 +287,10 @@ async fn get_default_branch_from_info_refs(
     repo_id: &str,
 ) -> Result<String, String> {
     let info_refs_url = format!(
-        "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
-        relay_domain, npub, repo_id
+        "{}/{}/{}.git/info/refs?service=git-upload-pack",
+        crate::client::http_base(relay_domain),
+        npub,
+        repo_id
     );
 
     let http_client = reqwest::Client::new();

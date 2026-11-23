@@ -109,8 +109,10 @@ impl GitFilterTests {
 
         // Build info/refs URL for git-upload-pack service
         let info_refs_url = format!(
-            "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
-            relay_domain, npub, repo_id
+            "{}/{}/{}.git/info/refs?service=git-upload-pack",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
         );
 
         // Make HTTP request to get the advertisement
@@ -220,7 +222,12 @@ impl GitFilterTests {
         let _ = fs::remove_dir_all(&clone_path);
 
         // Build clone URL
-        let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+        let clone_url = format!(
+            "{}/{}/{}.git",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
+        );
 
         // Attempt filtered clone with blob:none
         let output = git_command()
@@ -330,7 +337,12 @@ impl GitFilterTests {
         let _ = fs::remove_dir_all(&clone_path);
 
         // Build clone URL
-        let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+        let clone_url = format!(
+            "{}/{}/{}.git",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
+        );
 
         // First do a shallow clone to have a repository to fetch into
         let clone_output = git_command()

@@ -103,7 +103,12 @@ impl GitCloneTests {
         let _ = fs::remove_dir_all(&clone_path);
 
         // Build clone URL: http://domain/npub/identifier.git
-        let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+        let clone_url = format!(
+            "{}/{}/{}.git",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
+        );
 
         // Attempt to clone the repository
         let output = git_command()
@@ -198,7 +203,12 @@ impl GitCloneTests {
         let npub = repo.pubkey.to_bech32().unwrap();
 
         // Test valid URL format
-        let valid_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+        let valid_url = format!(
+            "{}/{}/{}.git",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
+        );
 
         // Verify URL contains expected components
         if !valid_url.contains(&npub) {
@@ -227,7 +237,7 @@ impl GitCloneTests {
         // Ensure clean state
         let _ = fs::remove_dir_all(&clone_path);
 
-        let invalid_url = format!("http://{}/invalid/path", relay_domain);
+        let invalid_url = format!("{}/invalid/path", crate::client::http_base(relay_domain));
 
         let output = git_command()
             .args(["clone", &invalid_url, clone_path.to_str().unwrap()])
@@ -320,8 +330,10 @@ impl GitCloneTests {
 
         // Build info/refs URL for git-upload-pack service
         let info_refs_url = format!(
-            "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
-            relay_domain, npub, repo_id
+            "{}/{}/{}.git/info/refs?service=git-upload-pack",
+            crate::client::http_base(relay_domain),
+            npub,
+            repo_id
         );
 
         // Make HTTP request to get the advertisement

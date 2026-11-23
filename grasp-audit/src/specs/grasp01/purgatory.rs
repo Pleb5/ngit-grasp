@@ -263,14 +263,12 @@ impl PurgatoryTests {
                 .next()
                 .ok_or("No relay connected")?
                 .to_string();
-            let relay_domain = relay_url
-                .replace("ws://", "")
-                .replace("wss://", "")
-                .replace(":8080", "");
+            let relay_domain =
+                AuditClient::ws_to_http_url(&relay_url).map_err(|e| e.to_string())?;
 
             // Check git HTTP service is available
             let info_refs_url = format!(
-                "http://{}/{}/{}.git/info/refs?service=git-upload-pack",
+                "{}/{}/{}.git/info/refs?service=git-upload-pack",
                 relay_domain, npub, repo_id
             );
 
@@ -689,13 +687,8 @@ impl PurgatoryTests {
                 .ok_or("Missing d tag in state event")?
                 .to_string();
 
-            let relay_domain = client
-                .relay_url()
-                .await
-                .map_err(|e| e.to_string())?
-                .trim_start_matches("ws://")
-                .trim_start_matches("wss://")
-                .to_string();
+            let relay_url = client.relay_url().await.map_err(|e| e.to_string())?;
+            let relay_domain = AuditClient::ws_to_http_url(&relay_url).map_err(|e| e.to_string())?;
 
             let npub = client
                 .public_key()
@@ -910,10 +903,7 @@ impl PurgatoryTests {
             tokio::time::sleep(Duration::from_millis(200)).await;
 
             // Stage 4: clone the repo and create a unique commit (not pushed yet)
-            let relay_domain = relay_url
-                .trim_start_matches("ws://")
-                .trim_start_matches("wss://")
-                .to_string();
+            let relay_domain = AuditClient::ws_to_http_url(&relay_url).map_err(|e| e.to_string())?;
 
             let clone_path = clone_repo(&relay_domain, &npub, &repo_id)
                 .map_err(|e| format!("Failed to clone repo: {}", e))?;

@@ -11,6 +11,16 @@ use std::time::Duration;
 /// Type alias for the fixture cache - shared across TestContext instances
 pub type FixtureCache = Arc<Mutex<HashMap<FixtureKind, Event>>>;
 
+/// Older library callers pass a bare host and port for a plaintext fixture.
+pub(crate) fn http_base(address: &str) -> std::borrow::Cow<'_, str> {
+    let address = address.trim_end_matches('/');
+    if address.starts_with("https://") || address.starts_with("http://") {
+        address.into()
+    } else {
+        format!("http://{address}").into()
+    }
+}
+
 /// Client for auditing GRASP implementations
 ///
 /// The AuditClient owns a fixture cache that is shared across all TestContext
@@ -285,9 +295,15 @@ impl AuditClient {
     /// Convert WebSocket URL to HTTP(S) URL for NIP-11 requests
     pub fn ws_to_http_url(ws_url: &str) -> Result<String> {
         if ws_url.starts_with("ws://") {
-            Ok(ws_url.replace("ws://", "http://"))
+            Ok(ws_url
+                .replacen("ws://", "http://", 1)
+                .trim_end_matches('/')
+                .to_owned())
         } else if ws_url.starts_with("wss://") {
-            Ok(ws_url.replace("wss://", "https://"))
+            Ok(ws_url
+                .replacen("wss://", "https://", 1)
+                .trim_end_matches('/')
+                .to_owned())
         } else {
             Err(anyhow!("Invalid WebSocket URL: {}", ws_url))
         }
@@ -712,6 +728,21 @@ impl AuditClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_http_base_preserves_transport_port_and_mount() {
+        for (ws, base) in [
+            (
+                "wss://example.com:8443/team/",
+                "https://example.com:8443/team",
+            ),
+            ("ws://localhost:8080/team", "http://localhost:8080/team"),
+        ] {
+            let url = AuditClient::ws_to_http_url(ws).unwrap();
+            assert_eq!(http_base(&url), base);
+        }
+        assert_eq!(http_base("localhost:7000"), "http://localhost:7000");
+    }
 
     #[tokio::test]
     async fn test_client_creation() {

@@ -1268,9 +1268,8 @@ impl<'a> TestContext<'a> {
             &uuid::Uuid::new_v4().to_string()[..8]
         );
 
-        let relay_domain = self.get_relay_domain().await?;
-        let relay_url = format!("ws://{}", relay_domain);
-        let http_url = format!("http://{}", relay_domain);
+        let relay_url = self.client.relay_url().await?;
+        let http_url = AuditClient::ws_to_http_url(&relay_url)?;
 
         let npub = self
             .client
@@ -1312,7 +1311,7 @@ impl<'a> TestContext<'a> {
         let announcement = self.get_cached_dependency(FixtureKind::PurgatoryValidRepoSent)?;
         let repo_id = self.extract_repo_id(&announcement)?;
 
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         let npub = self
             .client
@@ -1439,7 +1438,7 @@ impl<'a> TestContext<'a> {
         // ============================================================
 
         // Get relay domain from connected relay
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         let npub = state_event
             .pubkey
@@ -1607,7 +1606,7 @@ impl<'a> TestContext<'a> {
         // ============================================================
 
         // Get relay domain from connected relay
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         // Use owner's npub for cloning (repo belongs to owner)
         let npub = repo
@@ -1798,7 +1797,7 @@ impl<'a> TestContext<'a> {
         // ============================================================
 
         // Get relay domain from connected relay
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         // Use owner's npub for cloning (repo belongs to owner)
         let npub = repo
@@ -1987,7 +1986,7 @@ impl<'a> TestContext<'a> {
         let repo_id = self.extract_repo_id(&repo)?;
 
         // Get relay domain for cloning
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         // Owner npub for clone URL
         let npub = repo
@@ -2146,7 +2145,7 @@ impl<'a> TestContext<'a> {
         let repo = self.get_cached_dependency(FixtureKind::ValidRepoServed)?;
         let repo_id = self.extract_repo_id(&repo)?;
 
-        let relay_domain = self.get_relay_domain().await?;
+        let relay_domain = self.git_http_base().await?;
 
         let npub = repo
             .pubkey
@@ -2248,29 +2247,8 @@ impl<'a> TestContext<'a> {
         Ok(pr_event)
     }
 
-    /// Get relay domain (host:port) from the connected relay
-    ///
-    /// Extracts the domain from the relay URL for git HTTP operations.
-    /// Example: ws://localhost:7000 -> localhost:7000
-    async fn get_relay_domain(&self) -> Result<String> {
-        let relay_url = self
-            .client
-            .client()
-            .relays()
-            .await
-            .keys()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No relay connected"))?
-            .to_string();
-
-        // Extract domain from URL (ws://host:port -> host:port)
-        let domain = relay_url
-            .replace("ws://", "")
-            .replace("wss://", "")
-            .trim_end_matches('/')
-            .to_string();
-
-        Ok(domain)
+    async fn git_http_base(&self) -> Result<String> {
+        AuditClient::ws_to_http_url(&self.client.relay_url().await?)
     }
 
     /// Clear the fixture cache
@@ -2479,7 +2457,12 @@ pub fn clone_repo(relay_domain: &str, npub: &str, repo_id: &str) -> Result<PathB
     let clone_path = temp_base.join(&clone_dir_name);
     let _ = fs::remove_dir_all(&clone_path);
 
-    let clone_url = format!("http://{}/{}/{}.git", relay_domain, npub, repo_id);
+    let clone_url = format!(
+        "{}/{}/{}.git",
+        crate::client::http_base(relay_domain),
+        npub,
+        repo_id
+    );
     let output = git_command()
         .args(["clone", &clone_url, clone_path.to_str().unwrap()])
         .output()
