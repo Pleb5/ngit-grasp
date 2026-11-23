@@ -148,25 +148,35 @@ For example, `grasp-audit-v0.3.0-rc.1` selects the audit workflow and its
 2. Set the version in `grasp-audit/Cargo.toml`, update the workspace
    `Cargo.lock`, and move the audit changelog’s Unreleased entries into a
    `## [<version>] - YYYY-MM-DD` section. Commit those changes.
-3. When publication is authorized, tag the release commit and push that tag.
-   For example, for audit version 0.3.0:
+3. Push the versioned candidate commit to a branch. Dispatch the
+   [audit prep workflow](../../.ngit/nix/workflows/audit_release_prep.yaml)
+   for that exact commit and branch. For example, from the candidate branch:
 
    ```bash
-   git tag -a grasp-audit-v0.3.0 -m "grasp-audit 0.3.0"
+   candidate=$(git rev-parse HEAD)
+   ngit ci trigger "$coordinator_npub" "$candidate" \
+     --workflow .ngit/nix/workflows/audit_release_prep.yaml \
+     --ref "$(git symbolic-ref HEAD)" --json
+   ngit ci status "$candidate" --json
+   ```
+
+   Wait for the prep workflow's `ready` job to succeed. Linux builds static
+   x86-64 and ARM64 archives. The Apple Silicon runner builds the universal
+   archive, verifies its architectures, dependencies and signature, and runs
+   the extracted binary. Both the x86-64 Linux and macOS jobs exercise the
+   write probe, read-only probe and full audit against a disposable service.
+   The Intel macOS slice is inspected; the Apple Silicon slice runs natively.
+   Prep retains the three archives with their SHA-256 digests and source commit.
+4. When publication is authorized, tag **the prepared commit**. For version
+   0.3.0, with `candidate` set to the SHA from step 3:
+
+   ```bash
+   git tag -a grasp-audit-v0.3.0 "$candidate" -m "grasp-audit 0.3.0"
    git push origin refs/tags/grasp-audit-v0.3.0
    ```
 
-The [audit release workflow](../../.ngit/nix/workflows/audit_release.yaml)
-runs the locked grasp-audit tests and builds three archives. Its release check
-starts a disposable GRASP-06-enabled service and runs the built CLI for the
-write probe, read-only probe, and full audit. The Linux runner
-builds static musl binaries for x86_64 and ARM64. The Apple Silicon runner
-builds a universal macOS binary for Apple Silicon and Intel, verifies both
-slices and their system library dependencies, ad-hoc signs the binary, and
-runs a version check. The publisher requires all three archives and passing
-tests. The release manifest adds the newly published platforms to the linked
-application on publication. It publishes the binaries and
-audit-specific release notes through NIP-82. The publisher verifies the
-fetched tag, allocated commit, and audit crate version before publication.
-The relay archive, container, and crates.io publishers use a separate tag
-filter. The audit crate remains unpublished on crates.io.
+The [audit publisher](../../.ngit/nix/workflows/audit_release.yaml) uses the
+retained prep for that commit. It checks the remote tag, crate version,
+prepared commit and digest of each archive before publishing through NIP-82.
+If the candidate changes or its retained artifacts expire, repeat manual prep
+on the intended commit before tagging it.

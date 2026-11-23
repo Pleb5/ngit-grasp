@@ -57,7 +57,7 @@ in {
       (pkgs.rust-bin.stable.latest.default.override {
         targets = [ "aarch64-apple-darwin" "x86_64-apple-darwin" ];
       })
-      pkgs.coreutils pkgs.gawk pkgs.gnutar pkgs.gzip
+      pkgs.coreutils pkgs.gawk pkgs.gnutar pkgs.gzip pkgs.git
     ];
     runtimeEnv = {
       AUDIT_CARGO_VENDOR = vendor;
@@ -67,7 +67,10 @@ in {
   };
   auditTests = rust "audit-tests" ''
     cargo test --locked --offline -p grasp-audit
-    cargo build --locked --offline -p grasp-audit
+    archive=grasp-audit-${(builtins.fromTOML (builtins.readFile (src + "/grasp-audit/Cargo.toml"))).package.version}-x86_64-unknown-linux-musl
+    stage=$(mktemp -d)
+    tar -xzf "$NGIT_CI_INPUTS/archive/artifacts/release-archive/$archive.tar.gz" -C "$stage"
+    export GRASP_AUDIT_TEST_BINARY="$stage/$archive/grasp-audit"
     cargo test --locked --offline -p ngit-grasp --test audit_probe_state audit_release_cli_on_local_service -- --ignored --exact
   '';
   commands = {

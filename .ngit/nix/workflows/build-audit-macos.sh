@@ -15,6 +15,7 @@ done
 
 archive="grasp-audit-$AUDIT_VERSION-universal-apple-darwin"
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$archive" "$NGIT_CI_OUTPUT_DIR/release"
 binary="$stage/$archive/grasp-audit"
 /usr/bin/lipo -create \
@@ -32,3 +33,10 @@ binary="$stage/$archive/grasp-audit"
 cp LICENSE "$stage/$archive/LICENSE"
 tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
   -C "$stage" -czf "$NGIT_CI_OUTPUT_DIR/release/$archive.tar.gz" "$archive"
+
+# Exercise the actual archive on the native slice against a disposable service.
+mkdir "$stage/extracted"
+tar -xzf "$NGIT_CI_OUTPUT_DIR/release/$archive.tar.gz" -C "$stage/extracted"
+export GRASP_AUDIT_TEST_BINARY="$stage/extracted/$archive/grasp-audit"
+cargo test --locked --offline --target aarch64-apple-darwin -p ngit-grasp \
+  --test audit_probe_state audit_release_cli_on_local_service -- --ignored --exact

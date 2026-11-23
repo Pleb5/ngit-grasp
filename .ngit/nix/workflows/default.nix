@@ -19,9 +19,10 @@ in {
       verify-container.verify = release.commands.verify-container;
       publish-release.publish = release.commands.publish-release;
     };
-    audit_release = {
+    audit_release.publish.publish = release.commands.publish-audit;
+    audit_release_prep = {
       tests.test = ci.auditTests;
-      publish.publish = release.commands.publish-audit;
+      ready.collect = release.commands.prepare-audit;
     } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-darwin") {
       macos.build = ci.auditMacArchive;
     };

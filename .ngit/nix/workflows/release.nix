@@ -61,10 +61,17 @@ in {
     '';
     publish-container = command "ngit-grasp-publish-container" [] (builtins.readFile ./publish-container.sh);
     publish-release = command "ngit-grasp-publish-release" [] (builtins.readFile ./publish-release.sh);
+    prepare-audit = pkgs.writeShellApplication {
+      name = "grasp-audit-prepare-release";
+      runtimeInputs = [ pkgs.python3 pkgs.git ];
+      text = "python3 ${./audit-archives.py} prepare";
+    };
     publish-audit = pkgs.writeShellApplication {
       name = "grasp-audit-publish-release";
       runtimeInputs = tools;
-      text = packageContext "grasp-audit" + builtins.readFile ./publish-release.sh;
+      text = packageContext "grasp-audit" + ''
+        python3 ${./audit-archives.py} verify
+      '' + builtins.readFile ./publish-release.sh;
     };
     publish-crates = cratesCommand "ngit-grasp-publish-crates"
       (context + builtins.readFile ./publish-crates.sh);

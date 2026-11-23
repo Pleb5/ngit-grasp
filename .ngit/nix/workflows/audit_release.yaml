@@ -5,40 +5,11 @@ reuse: never
 on:
   push:
     tags: ["grasp-audit-v*"]
+needs-workflows:
+  prep: audit_release_prep.yaml
 jobs:
-  tests:
-    requirements:
-      resources:
-        memory-mib: {gte: 4096}
-        scratch-mib: {gte: 16384}
-    steps:
-      - dependencies: {build: packages.x86_64-linux.ci-dependencies}
-      - test
-  archive:
-    requirements:
-      resources:
-        memory-mib: {gte: 4096}
-    build: packages.x86_64-linux.grasp-audit-release-archive
-    artifacts:
-      release-archive: release
-  linux-arm64:
-    requirements:
-      resources:
-        memory-mib: {gte: 4096}
-    build: packages.x86_64-linux.grasp-audit-arm64-release-archive
-    artifacts:
-      release-archive: release
-  macos:
-    system: aarch64-darwin
-    requirements:
-      resources:
-        memory-mib: {gte: 8192}
-    steps:
-      - build
-    artifacts:
-      release-archive: release
   publish:
-    needs: [archive, linux-arm64, macos, tests]
+    needs: [prep.ready]
     steps:
       - tools: {build: packages.x86_64-linux.ci-publisher-tools}
       - publish

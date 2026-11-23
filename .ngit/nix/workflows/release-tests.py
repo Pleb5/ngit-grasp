@@ -48,8 +48,11 @@ esac''')
         path.chmod(0o755)
 
     def run_script(self, script, package="ngit-grasp"):
+        preflight = ""
+        if package == "grasp-audit" and script == "publish-release.sh":
+            preflight = f'python3 "{SCRIPTS / "audit-archives.py"}" verify\n'
         result = subprocess.run(["bash", "-euo", "pipefail", "-c",
-                                 f"release_package={package}\n" + (SCRIPTS / "release-context.sh").read_text() + "\n" + (SCRIPTS / script).read_text()],
+                                 f"release_package={package}\n" + (SCRIPTS / "release-context.sh").read_text() + "\n" + preflight + (SCRIPTS / script).read_text()],
                                 cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertNotIn("private-", result.stdout + result.stderr)
         return result
@@ -81,12 +84,33 @@ esac''')
                                if any(fnmatch.fnmatchcase(tag, pattern) for pattern in patterns)}
                     self.assertEqual(matched, expected)
 
+    def test_manual_audit_prep_is_the_publish_dependency(self):
+        def workflow(name):
+            return yaml.load((SCRIPTS / name).read_text(), Loader=yaml.BaseLoader)
+
+        prep = workflow("audit_release_prep.yaml")
+        self.assertEqual(set(prep["on"]), {"workflow_dispatch"})
+        self.assertEqual(prep["reuse"], "commit")
+        self.assertTrue(all("secrets" not in job for job in prep["jobs"].values()))
+        self.assertEqual(set(prep["jobs"]["ready"]["needs"]), {"archive", "linux-arm64", "macos", "tests"})
+        self.assertEqual(prep["jobs"]["macos"]["system"], "aarch64-darwin")
+        publisher = workflow("audit_release.yaml")
+        self.assertEqual(publisher["needs-workflows"], {"prep": "audit_release_prep.yaml"})
+        self.assertEqual(set(publisher["jobs"]), {"publish"})
+        self.assertEqual(publisher["jobs"]["publish"]["needs"], ["prep.ready"])
+
     def test_audit_publishes_only_its_archive_and_manifest(self):
         version = "0.3.0-rc.1"
         tag = f"grasp-audit-v{version}"
         self.env["NGIT_CI_REF"] = f"refs/tags/{tag}"
         (self.root / "grasp-audit").mkdir()
         (self.root / "grasp-audit/Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
+        release_set = self.root / "inputs/prep.ready/artifacts/release-set"
+        def prepare(trigger="manual", ref_type="branch"):
+            env = dict(self.env, NGIT_CI_TRIGGER=trigger, NGIT_CI_REF_TYPE=ref_type,
+                       NGIT_CI_OUTPUT_DIR=str(self.root / "prepared"))
+            return subprocess.run([sys.executable, SCRIPTS / "audit-archives.py", "prepare"],
+                                  cwd=self.root, env=env, capture_output=True)
         archives = {}
         for job, target in [
             ("archive", "x86_64-unknown-linux-musl"),
@@ -96,10 +120,29 @@ esac''')
             archive = f"grasp-audit-{version}-{target}.tar.gz"
             directory = self.root / "inputs" / job / "artifacts/release-archive"
             directory.mkdir(parents=True, exist_ok=True)
-            self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+            self.assertNotEqual(prepare().returncode, 0)
             self.assertFalse((self.root / "publish-args").exists())
             archives[archive] = target.encode()
             (directory / archive).write_bytes(archives[archive])
+        self.assertNotEqual(prepare("push").returncode, 0)
+        self.assertNotEqual(prepare(ref_type="tag").returncode, 0)
+        self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+        ready = prepare()
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        shutil.copytree(self.root / "prepared/release", release_set)
+        for job in ["archive", "linux-arm64", "macos"]:
+            shutil.rmtree(self.root / "inputs" / job)
+        record_file = release_set / "prep.json"
+        record = json.loads(record_file.read_text())
+        for key in ["version", "commit"]:
+            record_file.write_text(json.dumps(dict(record, **{key: "different"})))
+            self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+        record_file.write_text(json.dumps(record))
+        sample = release_set / next(iter(archives))
+        sample.write_bytes(b"changed")
+        self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+        self.assertFalse((self.root / "publish-args").exists())
+        sample.write_bytes(archives[sample.name])
         result = self.run_script("publish-release.sh", "grasp-audit")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({p.name: p.read_bytes() for p in (self.root / "dist").iterdir()}, archives)

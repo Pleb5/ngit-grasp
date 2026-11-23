@@ -143,11 +143,15 @@ async fn probe_scopes_same_identifier_states_and_reports_extra_refs() {
 #[ignore = "requires the separately built grasp-audit CLI"]
 async fn audit_release_cli_on_local_service() {
     let relay = TestRelay::start_with_grasp_06_enabled().await;
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("../grasp-audit");
+    let binary = std::env::var_os("GRASP_AUDIT_TEST_BINARY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("../grasp-audit")
+        });
     for args in [
         &["probe", "--create-repo"][..],
         &["probe"],
