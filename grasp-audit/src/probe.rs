@@ -139,6 +139,7 @@ pub struct ProbeReport {
 impl ProbeReport {
     /// Print a human-readable report with ANSI colours
     pub fn print_human(&self) {
+        use crate::result::terminal_text;
         let green = "\x1b[1;92m";
         let red = "\x1b[1;91m";
         let yellow = "\x1b[33m";
@@ -148,7 +149,7 @@ impl ProbeReport {
 
         println!(
             "{}GRASP Probe{} — {}  [{}]",
-            bold, reset, self.relay_url, self.timestamp
+            bold, reset, terminal_text(&self.relay_url, 512), self.timestamp
         );
         println!("{}", sep);
 
@@ -163,13 +164,13 @@ impl ProbeReport {
                 let reason = check.error.as_deref().unwrap_or("skipped");
                 println!(
                     "{}→{}  {:<28} skipped  {}({}){} ",
-                    yellow, reset, check.name, yellow, reason, reset
+                    yellow, reset, check.name, yellow, terminal_text(reason, 512), reset
                 );
             } else if check.passed {
                 let detail_str = check
                     .detail
                     .as_deref()
-                    .map(|d| format!("  {}", d))
+                    .map(|d| format!("  {}", terminal_text(d, 512)))
                     .unwrap_or_default();
                 println!(
                     "{}✓{}  {:<28} {}ms{}",
@@ -179,14 +180,14 @@ impl ProbeReport {
                 let detail_str = check
                     .detail
                     .as_deref()
-                    .map(|d| format!("  {}", d))
+                    .map(|d| format!("  {}", terminal_text(d, 512)))
                     .unwrap_or_default();
                 println!(
                     "{}✗{}  {:<28} {}ms{}",
                     red, reset, check.name, check.duration_ms, detail_str
                 );
                 if let Some(ref err) = check.error {
-                    println!("     {}↳ {}{}", red, err, reset);
+                    println!("     {}↳ {}{}", red, terminal_text(err, 512), reset);
                 }
             }
         }

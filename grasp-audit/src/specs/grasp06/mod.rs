@@ -428,17 +428,17 @@ fn render_test(test: &TestResult) {
         let reason = test.skip_reason.as_deref().unwrap_or("skipped");
         println!(
             "  {}{} {} (skip: {}){}",
-            color, status, test.name, reason, RESET
+            color,
+            status,
+            test.name,
+            crate::result::terminal_text(reason, 100),
+            RESET
         );
     } else {
         println!("  {}{} {}{}", color, status, test.name, RESET);
     }
     if let Some(error) = &test.error {
-        let truncated = if error.len() > 100 {
-            format!("{}...", &error[..100])
-        } else {
-            error.clone()
-        };
+        let truncated = crate::result::terminal_text(error, 100);
         println!("    {}Error: {}{}", RED, truncated, RESET);
     }
 }

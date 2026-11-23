@@ -20,6 +20,20 @@ const GREY: &str = "\x1b[90m"; // Bright black / grey — used for skipped tests
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 
+/// Render service-supplied text on one terminal line, within a byte budget.
+pub(crate) fn terminal_text(value: &str, max_bytes: usize) -> String {
+    let mut rendered = String::new();
+    for c in value.chars() {
+        let c = if c.is_control() { '�' } else { c };
+        if rendered.len() + c.len_utf8() > max_bytes {
+            rendered.push_str("...");
+            break;
+        }
+        rendered.push(c);
+    }
+    rendered
+}
+
 /// Parse line number(s) from a spec_ref string
 /// Returns a vector of line numbers that this spec_ref covers
 ///
@@ -265,7 +279,11 @@ impl AuditResult {
                             let reason = test.skip_reason.as_deref().unwrap_or("skipped");
                             println!(
                                 "  {}{} {} (skip: {}){}",
-                                color, status, test.name, reason, RESET
+                                color,
+                                status,
+                                test.name,
+                                terminal_text(reason, 100),
+                                RESET
                             );
                         } else {
                             println!("  {}{} {}{}", color, status, test.name, RESET);
@@ -273,11 +291,7 @@ impl AuditResult {
 
                         if let Some(error) = &test.error {
                             // Truncate long errors
-                            let error_display = if error.len() > 100 {
-                                format!("{}...", &error[..100])
-                            } else {
-                                error.clone()
-                            };
+                            let error_display = terminal_text(error, 100);
                             println!("    {}Error: {}{}", RED, error_display, RESET);
                         }
                     }
@@ -383,6 +397,17 @@ mod tests {
 
         assert!(!result.passed);
         assert_eq!(result.error, Some("Failed".to_string()));
+    }
+
+    #[test]
+    fn terminal_messages_handle_unicode_and_controls() {
+        let prefix = "a".repeat(99);
+        assert_eq!(
+            terminal_text(&format!("{prefix}é"), 100),
+            format!("{prefix}...")
+        );
+        assert_eq!(terminal_text("ok é", 5), "ok é");
+        assert_eq!(terminal_text("a\x1b\r\nb", 100), "a���b");
     }
 
     #[test]
