@@ -22,8 +22,8 @@ cargo install --path .
 # Probe a relay (read-only health check — no keys needed)
 grasp-audit probe --service relay.ngit.dev
 
-# Full compliance audit
-grasp-audit audit --service relay.ngit.dev
+# Full compliance audit of your disposable local service
+grasp-audit audit --local --service http://localhost:7334
 ```
 
 ## Usage Examples
@@ -47,9 +47,12 @@ grasp-audit probe --service relay.ngit.dev --json --watch 10 >> probe.log
 
 # Full write-path check: publish events, git push, verify refs match state
 # (requires write access; use --nsec for whitelisted relays)
-grasp-audit probe --service relay.ngit.dev --create-repo
-grasp-audit probe --service relay.ngit.dev --create-repo --nsec nsec1...
+grasp-audit probe --local --service http://localhost:7334 --create-repo
+grasp-audit probe --local --service http://localhost:7334 --create-repo --nsec nsec1...
 ```
+
+A read-only probe runs without a Git executable. A full audit and a write
+probe require Git on PATH and write events and repositories to the service.
 
 Both commands take `--service HOST[:PORT][/PATH]`. Bare hosts, `https://` and
 `wss://` use TLS. Public targets must resolve entirely to public addresses.
@@ -107,7 +110,7 @@ entries are excluded from that set.
 
 ```bash
 # Audit a production GRASP relay (shared fixtures - default)
-grasp-audit audit --service relay.ngit.dev
+grasp-audit audit --service grasp.example.org
 
 # Audit local development relay
 grasp-audit audit --local --service ws://localhost:7334 --spec nip01-smoke
@@ -116,7 +119,7 @@ grasp-audit audit --local --service ws://localhost:7334 --spec nip01-smoke
 grasp-audit audit --local --service ws://localhost:7334 --mode isolated --spec push-auth
 
 # Emit one stable JSON document for a scheduled full audit
-grasp-audit audit --service relay.ngit.dev --spec all --json
+grasp-audit audit --service grasp.example.org --spec all --json
 ```
 
 `audit --json` writes one schema-versioned document to stdout and suppresses
@@ -141,9 +144,9 @@ scheduled jobs. The two command-line options cannot be used together. If no
 source is supplied, the tool generates a fresh key as before.
 
 ```bash
-grasp-audit probe --service relay.ngit.dev --create-repo --nsec nsec1...
-grasp-audit audit --service relay.ngit.dev --nsec-file /run/credentials/audit_nsec
-GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --service relay.ngit.dev
+grasp-audit probe --local --service http://localhost:7334 --create-repo --nsec nsec1...
+grasp-audit audit --service grasp.example.org --nsec-file /run/credentials/audit_nsec
+GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --service grasp.example.org
 ```
 
 ### As a Library (Audit)
@@ -224,7 +227,7 @@ Use this when:
 
 ```bash
 # CLI uses shared mode by default
-grasp-audit audit --service relay.ngit.dev
+grasp-audit audit --service grasp.example.org
 ```
 
 ```rust
