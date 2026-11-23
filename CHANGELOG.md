@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Return HTTP 413 before reading a Git push whose `Content-Length` exceeds
+  the configured request limit. This applies to ordinary repositories and
+  GRASP-06 `/prs/` pushes. For chunked uploads, the relay checks the size as
+  bytes arrive.
+
 ## [3.1.1] - 2026-11-04
 
 ### Security

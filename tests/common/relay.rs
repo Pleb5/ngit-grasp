@@ -561,13 +561,14 @@ impl TestRelay {
         .await
     }
 
-    /// Start a relay with a small git-HTTP body cap so oversized/bomb
+    /// Enable both receive-pack routes with a small git-HTTP body cap so oversized/bomb
     /// rejection can be exercised without sending ~512 MiB.
     pub async fn start_with_git_http_max_body_bytes(limit: usize) -> Self {
         Self::start_internal(
             port::reserve_port(),
             RelayOptions {
                 git_http_max_body_bytes: Some(limit),
+                grasp06_enable: true,
                 ..RelayOptions::default()
             },
         )

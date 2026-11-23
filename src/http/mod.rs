@@ -16,7 +16,7 @@ use base64::Engine;
 use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use bitcoin_hashes::HashEngine;
 use http_body_util::BodyExt;
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use hyper::server::conn::http1;
 use hyper::service::Service;
@@ -80,10 +80,19 @@ fn is_peer_scoped_http_error(error: &hyper::Error) -> bool {
 /// caller can respond 413 (it owns response framing and CORS headers).
 async fn read_git_request_body(
     req: Request<Incoming>,
+    subpath: &str,
     content_encoding: Option<&str>,
     max_body_bytes: usize,
 ) -> Result<Bytes, ()> {
     use http_body_util::Limited;
+
+    // Hyper exposes a valid Content-Length as an exact size hint before the first read.
+    if req.method() == Method::POST
+        && subpath == "git-receive-pack"
+        && req.body().size_hint().lower() > max_body_bytes as u64
+    {
+        return Err(());
+    }
 
     // Cap the on-the-wire (compressed) body. `Limited` yields a LengthLimitError
     // from `collect()` once the body grows past `max_body_bytes`, so we never
@@ -382,6 +391,7 @@ impl Service<Request<Incoming>> for HttpService {
                     // same hard size caps as the standard git branch.
                     let body_bytes = match read_git_request_body(
                         req,
+                        &subpath,
                         content_encoding.as_deref(),
                         config_clone.git_http_max_body_bytes,
                     )
@@ -595,19 +605,23 @@ impl Service<Request<Incoming>> for HttpService {
                 // Read the request body with a hard cap on both the raw and
                 // gzip-decompressed size, rejecting oversized bodies (413)
                 // before they can be buffered in memory.
-                let body_bytes =
-                    match read_git_request_body(req, content_encoding.as_deref(), max_body_bytes)
-                        .await
-                    {
-                        Ok(bytes) => bytes,
-                        Err(()) => {
-                            return Ok(add_cors_headers(
-                                Response::builder().status(hyper::StatusCode::PAYLOAD_TOO_LARGE),
-                            )
-                            .body(full_body(Bytes::from_static(b"payload too large")))
-                            .unwrap());
-                        }
-                    };
+                let body_bytes = match read_git_request_body(
+                    req,
+                    &subpath,
+                    content_encoding.as_deref(),
+                    max_body_bytes,
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(()) => {
+                        return Ok(add_cors_headers(
+                            Response::builder().status(hyper::StatusCode::PAYLOAD_TOO_LARGE),
+                        )
+                        .body(full_body(Bytes::from_static(b"payload too large")))
+                        .unwrap());
+                    }
+                };
 
                 let result = match (method.as_ref(), subpath.as_str()) {
                     // GET|HEAD /info/refs?service=git-upload-pack or git-receive-pack

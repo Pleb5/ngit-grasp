@@ -45,21 +45,42 @@ fn repo_url(relay: &TestRelay, identifier: &str) -> String {
 }
 
 #[tokio::test]
-async fn git_push_oversized_plain_body_is_rejected_with_413() {
-    let relay = TestRelay::start_with_git_http_max_body_bytes(CAP).await;
-    let client = reqwest::Client::new();
+async fn receive_pack_rejects_oversize_as_soon_as_known() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
 
-    // A plain (non-gzip) body larger than the cap must be rejected before it
-    // is buffered, regardless of whether the repository exists.
-    let oversized = vec![0xAB; CAP + 1];
-    let response = client
-        .post(repo_url(&relay, "some-repo"))
-        .body(oversized)
-        .send()
-        .await
-        .expect("send oversized plain body");
-
-    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    const LIMIT: usize = 1024;
+    let relay = TestRelay::start_with_git_http_max_body_bytes(LIMIT).await;
+    let domain = relay.domain();
+    let npub = Keys::generate().public_key().to_bech32().unwrap();
+    for prefix in ["", "/prs"] {
+        for chunked in [false, true] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut stream = TcpStream::connect(&domain).await.unwrap();
+                let framing = if chunked {
+                    "Transfer-Encoding: chunked".to_string()
+                } else {
+                    format!("Content-Length: {}", LIMIT + 1)
+                };
+                let head = format!(
+                    "POST {prefix}/{npub}/repo.git/git-receive-pack HTTP/1.1\r\nHost: {domain}\r\n{framing}\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                if chunked {
+                    // Cross the cap by one byte and withhold the final zero chunk.
+                    stream.write_all(format!("{:x}\r\n", LIMIT + 1).as_bytes()).await.unwrap();
+                    stream.write_all(&[0; LIMIT + 1]).await.unwrap();
+                    stream.write_all(b"\r\n").await.unwrap();
+                }
+                // For Content-Length we have sent only the headers.
+                let mut status = String::new();
+                BufReader::new(stream).read_line(&mut status).await.unwrap();
+                assert!(status.starts_with("HTTP/1.1 413 "), "{head}: {status}");
+            })
+            .await
+            .expect("receive-pack should reject before the client finishes uploading");
+        }
+    }
     relay.stop().await;
 }
 

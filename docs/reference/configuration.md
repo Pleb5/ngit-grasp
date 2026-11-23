@@ -1636,7 +1636,8 @@ equivalent standard NIP-11 field, so it remains documented configuration only.
 
 #### `NGIT_GIT_HTTP_MAX_BODY_BYTES`
 
-**Description:** Maximum git smart-HTTP request body in bytes. Applied twice: to the raw (on-the-wire, possibly gzip-compressed) body **and** to the decompressed body when the client sends `Content-Encoding: gzip`. A body that exceeds the limit on either measure is rejected with HTTP `413 Payload Too Large` before the relay buffers it in memory. This bounds the memory a single push can force the relay to allocate, defeating both oversized uploads and gzip compression bombs (~1000x expansion).  
+**Description:** Maximum Git smart-HTTP request body in bytes. The relay applies the limit to both the wire body and the decompressed body for `Content-Encoding: gzip`. Ordinary and GRASP-06 receive-pack POSTs with an above-limit `Content-Length` receive HTTP `413 Payload Too Large` before body collection. For chunked uploads the relay checks the limit as bytes arrive. It checks gzip expansion during decompression.
+
 **Type:** Integer  
 **Default:** `536870912` (512 MiB)  
 **Required:** No
