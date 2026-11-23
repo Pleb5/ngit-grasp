@@ -32,6 +32,7 @@
 const PR_TEST_COMMIT_HASH: &str = "5a51b30e4615b572dcd5b9e487861b58605a5c21";
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use crate::specs::grasp01::SpecRef;
 use crate::{
     clone_repo, create_commit, create_deterministic_commit_with_variant, try_push, try_push_to_ref,
@@ -69,13 +70,13 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
     let _ = git_command()
         .args(["clean", "-fd"])
         .current_dir(clone_path)
-        .output();
+        .audit_output();
 
     // Step 2: Create orphan branch (removes all history)
     let output = git_command()
         .args(["checkout", "--orphan", "pr-test-branch"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git checkout --orphan: {}", e))?;
 
     if !output.status.success() {
@@ -89,7 +90,7 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
     let output = git_command()
         .args(["rm", "-rf", "--cached", "."])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git rm: {}", e))?;
 
     // Note: git rm may return error if there are no files to remove, that's OK
@@ -126,7 +127,7 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
     let output = git_command()
         .args(["rev-list", "--max-parents=0", "HEAD"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to check root commit: {}", e))?;
 
     let root_commits = String::from_utf8_lossy(&output.stdout);
@@ -142,12 +143,12 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
     let _ = git_command()
         .args(["branch", "-D", "main"])
         .current_dir(clone_path)
-        .output();
+        .audit_output();
 
     let output = git_command()
         .args(["branch", "-m", "main"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to rename branch: {}", e))?;
 
     if !output.status.success() {
@@ -163,7 +164,7 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
         let tree_output = git_command()
             .args(["ls-tree", "-r", "HEAD"])
             .current_dir(clone_path)
-            .output();
+            .audit_output();
         let tree_info = tree_output
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_else(|_| "Failed to get tree".to_string());
@@ -171,7 +172,7 @@ fn create_pr_test_commit(clone_path: &Path) -> Result<String, String> {
         let cat_output = git_command()
             .args(["cat-file", "-p", "HEAD"])
             .current_dir(clone_path)
-            .output();
+            .audit_output();
         let commit_info = cat_output
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_else(|_| "Failed to get commit".to_string());
@@ -262,7 +263,7 @@ fn push_to_pr_ref(clone_path: &Path, pr_event_id: &str) -> Result<bool, String> 
             &format!("HEAD:refs/nostr/{}", pr_event_id),
         ])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
     Ok(push_output.status.success())
@@ -337,7 +338,7 @@ fn ref_exists_on_remote(clone_path: &Path, ref_name: &str) -> Result<bool, Strin
     let output = git_command()
         .args(["ls-remote", "origin", ref_name])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git ls-remote: {}", e))?;
 
     if !output.status.success() {
@@ -628,7 +629,7 @@ impl PushAuthorizationTests {
         let branch_output = git_command()
             .args(["checkout", "-B", "main"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         match branch_output {
             Err(e) => {
@@ -1579,7 +1580,7 @@ impl PushAuthorizationTests {
         let output = git_command()
             .args(["checkout", "-b", "develop1"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         match output {
             Err(e) => {
@@ -1712,7 +1713,7 @@ mod tests {
         let output = git_command()
             .args(["init"])
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("Failed to init git");
         assert!(
             output.status.success(),
@@ -1724,14 +1725,14 @@ mod tests {
         let output = git_command()
             .args(["config", "user.email", "test@grasp-audit.local"])
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("git config email failed");
         assert!(output.status.success(), "git config email failed");
 
         let output = git_command()
             .args(["config", "user.name", "GRASP Audit Test"])
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("git config name failed");
         assert!(output.status.success(), "git config name failed");
 
@@ -1743,7 +1744,7 @@ mod tests {
         let output = git_command()
             .args(["add", "test.txt"])
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("git add failed");
         assert!(
             output.status.success(),
@@ -1763,7 +1764,7 @@ mod tests {
             .env("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z")
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("git commit failed");
         assert!(
             output.status.success(),
@@ -1775,7 +1776,7 @@ mod tests {
         let output = git_command()
             .args(["rev-parse", "HEAD"])
             .current_dir(path)
-            .output()
+            .audit_output()
             .expect("git rev-parse failed");
         assert!(
             output.status.success(),

@@ -49,6 +49,7 @@
 //! the original 2 s while making the two failure modes attributable.
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use crate::specs::grasp06::SpecRef;
 use crate::{
     create_commit, init_local_repo, try_push_to_ref, AuditClient, FixtureKind, TestContext,
@@ -621,7 +622,7 @@ impl MirroringTests {
             let refname = format!("refs/nostr/{}", pr_event_id);
             let out = git_command()
                 .args(["ls-remote", &prs_url, &refname])
-                .output()
+                .audit_output()
                 .map_err(|e| format!("Failed to execute git ls-remote {}: {}", prs_url, e))?;
 
             if !out.status.success() {
@@ -706,5 +707,5 @@ impl Drop for TempPath {
 /// Run a `git` command in `cwd` and return the [`std::process::Output`]
 /// unchanged. The caller decides whether non-zero exit is failure.
 fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    git_command().args(args).current_dir(cwd).output()
+    git_command().args(args).current_dir(cwd).audit_output()
 }

@@ -16,6 +16,7 @@
 //! ```
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
@@ -114,7 +115,7 @@ impl GitCloneTests {
         let output = git_command()
             .args(["clone", &clone_url, clone_path.to_str().unwrap()])
             .env("GIT_TERMINAL_PROMPT", "0") // Disable password prompts
-            .output();
+            .audit_output();
 
         // Clean up on success or failure
         let cleanup = || {
@@ -241,7 +242,7 @@ impl GitCloneTests {
 
         let output = git_command()
             .args(["clone", &invalid_url, clone_path.to_str().unwrap()])
-            .output()
+            .audit_output()
             .unwrap();
 
         // Cleanup after test

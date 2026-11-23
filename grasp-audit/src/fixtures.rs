@@ -1482,7 +1482,7 @@ impl<'a> TestContext<'a> {
         let checkout_output = git_command()
             .args(["checkout", "-B", "main"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         match checkout_output {
             Err(e) => {
@@ -1654,7 +1654,7 @@ impl<'a> TestContext<'a> {
         let _ = git_command()
             .args(["branch", "-D", "main"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         if let Err(e) = run_fixture_git(&clone_path, &["branch", "-m", "main"]) {
             cleanup(&clone_path);
@@ -1848,7 +1848,7 @@ impl<'a> TestContext<'a> {
         let _ = git_command()
             .args(["branch", "-D", "main"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         if let Err(e) = run_fixture_git(&clone_path, &["branch", "-m", "main"]) {
             cleanup(&clone_path);
@@ -2040,7 +2040,7 @@ impl<'a> TestContext<'a> {
                 &format!("master:refs/nostr/{}", pr_event_id),
             ])
             .current_dir(&clone_path)
-            .output()
+            .audit_output()
             .map_err(|e| {
                 cleanup(&clone_path);
                 anyhow::anyhow!("Failed to execute git push: {}", e)
@@ -2210,7 +2210,7 @@ impl<'a> TestContext<'a> {
                 &format!("pr-branch:refs/nostr/{}", pr_event_id),
             ])
             .current_dir(&clone_path)
-            .output()
+            .audit_output()
             .map_err(|e| {
                 cleanup(&clone_path);
                 anyhow::anyhow!("Failed to execute git push: {}", e)
@@ -2406,6 +2406,7 @@ pub async fn send_and_verify_rejected(
 // ============================================================
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -2419,7 +2420,7 @@ fn run_fixture_git(repo_path: &Path, args: &[&str]) -> Result<(), String> {
     let output = git_command()
         .args(args)
         .current_dir(repo_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("git {} failed to spawn: {}", args.join(" "), e))?;
     if !output.status.success() {
         return Err(format!(
@@ -2466,7 +2467,7 @@ pub fn clone_repo(relay_domain: &str, npub: &str, repo_id: &str) -> Result<PathB
     );
     let output = git_command()
         .args(["clone", &clone_url, clone_path.to_str().unwrap()])
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git clone: {}", e))?;
 
     if !output.status.success() {
@@ -2514,7 +2515,7 @@ pub fn create_commit(clone_path: &Path, message: &str) -> Result<String, String>
     let output = git_command()
         .args(["add", filename])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git add failed: {}", e))?;
 
     if !output.status.success() {
@@ -2524,7 +2525,7 @@ pub fn create_commit(clone_path: &Path, message: &str) -> Result<String, String>
     let output = git_command()
         .args(["-c", "commit.gpgsign=false", "commit", "-m", message])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git commit failed: {}", e))?;
 
     if !output.status.success() {
@@ -2534,7 +2535,7 @@ pub fn create_commit(clone_path: &Path, message: &str) -> Result<String, String>
     let output = git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git rev-parse failed: {}", e))?;
 
     if !output.status.success() {
@@ -2622,7 +2623,7 @@ pub fn create_deterministic_commit_with_variant(
     let output = git_command()
         .args(["add", "test.txt"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git add failed: {}", e))?;
 
     if !output.status.success() {
@@ -2635,7 +2636,7 @@ pub fn create_deterministic_commit_with_variant(
         .env("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2024-01-01T00:00:00Z")
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git commit failed: {}", e))?;
 
     if !output.status.success() {
@@ -2646,7 +2647,7 @@ pub fn create_deterministic_commit_with_variant(
     let output = git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Git rev-parse failed: {}", e))?;
 
     if !output.status.success() {
@@ -2702,7 +2703,7 @@ pub fn try_push(clone_path: &Path) -> Result<bool, String> {
     let output = git_command()
         .args(["push", "origin", "main", "--force"])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
     Ok(output.status.success())
@@ -2739,7 +2740,7 @@ pub fn try_push_to_ref(clone_path: &Path, ref_name: &str) -> Result<bool, String
     let output = git_command()
         .args(["push", "origin", &format!("HEAD:{}", ref_name)])
         .current_dir(clone_path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git push: {}", e))?;
 
     Ok(output.status.success())
@@ -2758,7 +2759,7 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
     // Step 1: git init <path>
     let output = git_command()
         .args(["init", path.to_str().unwrap_or(".")])
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git init: {}", e))?;
 
     if !output.status.success() {
@@ -2770,7 +2771,7 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
     let output = git_command()
         .args(["config", "user.email", "probe@grasp-audit.local"])
         .current_dir(path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to set git user.email: {}", e))?;
 
     if !output.status.success() {
@@ -2782,7 +2783,7 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
     let output = git_command()
         .args(["config", "user.name", "GRASP Probe"])
         .current_dir(path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to set git user.name: {}", e))?;
 
     if !output.status.success() {
@@ -2794,7 +2795,7 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
     let output = git_command()
         .args(["symbolic-ref", "HEAD", "refs/heads/main"])
         .current_dir(path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to set default branch: {}", e))?;
 
     if !output.status.success() {
@@ -2806,7 +2807,7 @@ pub fn init_local_repo(path: &Path, remote_url: &str) -> Result<(), String> {
     let output = git_command()
         .args(["remote", "add", "origin", remote_url])
         .current_dir(path)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to add remote: {}", e))?;
 
     if !output.status.success() {

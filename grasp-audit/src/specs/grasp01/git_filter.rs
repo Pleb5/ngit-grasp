@@ -23,6 +23,7 @@
 //! ```
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
@@ -237,7 +238,7 @@ impl GitFilterTests {
                 &clone_url,
                 clone_path.to_str().unwrap(),
             ])
-            .output();
+            .audit_output();
 
         // Clean up
         let cleanup = || {
@@ -352,7 +353,7 @@ impl GitFilterTests {
                 &clone_url,
                 clone_path.to_str().unwrap(),
             ])
-            .output();
+            .audit_output();
 
         // Clean up
         let cleanup = || {
@@ -373,7 +374,7 @@ impl GitFilterTests {
         let output = git_command()
             .args(["fetch", "--filter=tree:0", "origin"])
             .current_dir(&clone_path)
-            .output();
+            .audit_output();
 
         let output = match output {
             Ok(o) => o,

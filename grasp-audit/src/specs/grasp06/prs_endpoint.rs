@@ -6,6 +6,7 @@
 //! invariant that follows directly from NIP-11 discovery semantics.
 
 use crate::git_command;
+use crate::git_output::AuditGitOutput;
 use crate::specs::grasp06::fixtures::advertises_grasp;
 use crate::specs::grasp06::SpecRef;
 use crate::{
@@ -166,7 +167,7 @@ impl PrsEndpointTests {
 
             let clone_output = git_command()
                 .args(["clone", &clone_url, clone_path.to_str().unwrap()])
-                .output();
+                .audit_output();
 
             let clone_output = match clone_output {
                 Ok(o) => o,
@@ -187,7 +188,7 @@ impl PrsEndpointTests {
             //    which is the spec's "empty bare repository" invariant.
             let refs_output = git_command()
                 .args(["-C", clone_path.to_str().unwrap(), "for-each-ref"])
-                .output();
+                .audit_output();
 
             let refs_output = match refs_output {
                 Ok(o) => o,
@@ -521,7 +522,7 @@ impl PushValidationTests {
             //    failure — the /prs/ endpoint must be reachable.
             let ls_out = git_command()
                 .args(["ls-remote", &prs_url, &refname])
-                .output()
+                .audit_output()
                 .map_err(|e| format!("Failed to execute git ls-remote {}: {}", prs_url, e))?;
 
             if !ls_out.status.success() {
@@ -671,7 +672,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
     let output = git_command()
         .args(args)
         .current_dir(cwd)
-        .output()
+        .audit_output()
         .map_err(|e| format!("Failed to execute git {:?}: {}", args, e))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -687,7 +688,7 @@ fn git_push(cwd: &Path, url: &str, refname: &str) -> std::io::Result<std::proces
     git_command()
         .args(["push", url, &format!("HEAD:{}", refname)])
         .current_dir(cwd)
-        .output()
+        .audit_output()
 }
 
 /// Drive a `git push` and require that it is rejected — but not with a 404.

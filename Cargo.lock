@@ -885,6 +885,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "nostr-sdk",
  "regex",
  "reqwest",

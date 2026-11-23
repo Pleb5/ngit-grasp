@@ -32,6 +32,7 @@ pub mod audit;
 pub mod client;
 pub mod fixtures;
 pub mod git;
+mod git_output;
 pub mod isolation;
 mod pinned_proxy;
 pub mod probe;
