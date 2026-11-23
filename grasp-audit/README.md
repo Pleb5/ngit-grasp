@@ -69,11 +69,12 @@ bodies. They are deliberately read-only and cannot be combined with
 | `git_fetch_refs` | Git HTTP info/refs endpoint responds |
 | `git_refs_match_state` | Git refs match the newest kind:30618 state snapshot (lowest event ID breaks timestamp ties) |
 
-Hardened probes report the newest announcement served and sample up to 32
-announcements, newest first, for the Git checks. They use the first eligible
-same-origin URL among the advertised clone values. If the sample contains no
-eligible URL, both Git checks are skipped. A failed request to a selected
-endpoint still fails the fetch check. The fetch detail identifies that endpoint.
+Hardened probes check the newest announcement returned by the audited service.
+They use an advertised same-origin clone URL when available. A GRASP-05 archive
+can store the repository even when the announcement lists only its upstream.
+In that case the probe checks the canonical local `/<npub>/<identifier>.git`
+path under the service URL. The fetch detail identifies the endpoint checked.
+A failed local fetch fails the check for that repository.
 
 The read-only ref check resolves the selected announcement's confirmed maintainer
 component before choosing state. Same-identifier repositories owned by unrelated

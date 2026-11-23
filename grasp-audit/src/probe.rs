@@ -41,7 +41,6 @@ fn expected_state_refs<'a>(
         .collect()
 }
 
-const MAX_ORIGIN_CANDIDATES: usize = 32;
 const MAX_NIP11_BODY_BYTES: usize = 256 * 1024;
 const MAX_GIT_ADVERTISEMENT_BYTES: usize = 1024 * 1024;
 
@@ -395,29 +394,37 @@ fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-/// Events arrive newest first. Inspect clone values without resolving or
-/// contacting any host until a local endpoint has been selected.
-fn origin_candidate<'a>(
-    mut events: impl Iterator<Item = &'a Event>,
-    origin: &reqwest::Url,
-) -> Option<(&'a Event, &'a str)> {
-    events.find_map(|event| {
-        event
-            .tags
-            .iter()
-            .filter(|tag| tag.kind() == "clone")
-            .flat_map(|tag| tag.as_slice().iter().skip(1))
-            .find(|value| {
-                reqwest::Url::parse(value).is_ok_and(|url| {
-                    same_origin(&url, origin)
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                })
-            })
-            .map(|value| (event, value.as_str()))
-    })
+/// A GRASP-05 archive can serve a local copy without appearing in the
+/// maintainer's signed clone list. Its canonical route uses the same coordinate.
+fn local_clone_url(
+    event: &Event,
+    mut origin: reqwest::Url,
+    npub: &str,
+    identifier: &str,
+) -> String {
+    if let Some(url) = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "clone")
+        .flat_map(|tag| tag.as_slice().iter().skip(1))
+        .filter_map(|value| reqwest::Url::parse(value).ok())
+        .find(|url| {
+            same_origin(url, &origin)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+    {
+        return url.to_string();
+    }
+    origin
+        .path_segments_mut()
+        .expect("validated HTTPS service URL")
+        .pop_if_empty()
+        .push(npub)
+        .push(&format!("{identifier}.git"));
+    origin.to_string()
 }
 
 async fn probe_http_client(
@@ -1283,12 +1290,7 @@ pub async fn run_probe_with_options(
                 ProbeCheckName::ServesLatestAnnouncement
             );
         }
-        let limit = if options.harden_network {
-            MAX_ORIGIN_CANDIDATES
-        } else {
-            1
-        };
-        let filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(limit);
+        let filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(1);
         let existing = client
             .client()
             .fetch_events(filter)
@@ -1300,11 +1302,11 @@ pub async fn run_probe_with_options(
             .await
             .unwrap_or_default();
 
-        let mut candidates = existing.iter().take(limit).peekable();
+        let found_event = existing.iter().next();
 
         if read_only {
             // Explicit check: was an announcement found?
-            match candidates.peek() {
+            match found_event {
                 Some(ev) => {
                     let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
                     let ann_id = ev
@@ -1345,24 +1347,8 @@ pub async fn run_probe_with_options(
             }
         }
 
-        // Hardened availability checks need an advertised endpoint on this service.
-        let candidate = if options.harden_network {
-            reqwest::Url::parse(&http_base).ok().and_then(|origin| {
-                origin_candidate(candidates, &origin).map(|(ev, url)| (ev, Some(url)))
-            })
-        } else {
-            candidates.next().map(|ev| {
-                (
-                    ev,
-                    ev.tags
-                        .iter()
-                        .find(|tag| tag.kind() == "clone")
-                        .and_then(|tag| tag.content()),
-                )
-            })
-        };
-        match candidate {
-            Some((ev, advertised_url)) => {
+        match found_event {
+            Some(ev) => {
                 let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
                 let ann_id = ev
                     .tags
@@ -1372,10 +1358,21 @@ pub async fn run_probe_with_options(
                     .unwrap_or("unknown")
                     .to_string();
 
-                // Prefer the clone tag URL; fall back to constructing from relay
-                let fetch_url = advertised_url
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{}/{}/{}.git", http_base, ann_npub, ann_id));
+                let fetch_url = if options.harden_network {
+                    local_clone_url(
+                        ev,
+                        reqwest::Url::parse(&http_base).expect("validated service URL"),
+                        &ann_npub,
+                        &ann_id,
+                    )
+                } else {
+                    ev.tags
+                        .iter()
+                        .find(|tag| tag.kind() == "clone")
+                        .and_then(|tag| tag.content())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{}/{}/{}.git", http_base, ann_npub, ann_id))
+                };
 
                 if Instant::now() >= deadline {
                     deadline_return!(
@@ -1554,11 +1551,6 @@ pub async fn run_probe_with_options(
                     }
                 }
             }
-            None if options.harden_network => {
-                let reason = "no eligible same-origin clone URL in sampled announcements";
-                checks.push(skipped(ProbeCheckName::GitFetchRefs, reason));
-                checks.push(skipped(ProbeCheckName::GitRefsMatchState, reason));
-            }
             None => {
                 // Not read-only (already handled above) but no repo found
                 checks.push(ProbeCheck {
@@ -1597,8 +1589,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardened_selection_finds_advertised_local_clone_or_skips_mirrors() {
-        let origin = reqwest::Url::parse("https://local.example").unwrap();
+    fn hardened_probe_uses_local_clone_or_canonical_archive_path() {
+        let origin = reqwest::Url::parse("https://local.example/grasp").unwrap();
         let announcement = |urls: &[&str]| {
             EventBuilder::new(Kind::GitRepoAnnouncement, "")
                 .tags([Tag::custom("clone", urls.iter().copied())])
@@ -1615,10 +1607,13 @@ mod tests {
             "https://user@local.example/repo.git",
             local,
         ]);
-        assert!(origin_candidate([&mirror].into_iter(), &origin).is_none());
         assert_eq!(
-            origin_candidate([&mirror, &hosted].into_iter(), &origin),
-            Some((&hosted, local))
+            local_clone_url(&mirror, origin.clone(), "npub", "one repo"),
+            "https://local.example/grasp/npub/one%20repo.git"
+        );
+        assert_eq!(
+            local_clone_url(&hosted, origin, "npub", "one repo"),
+            "https://local.example/repo.git"
         );
     }
 
