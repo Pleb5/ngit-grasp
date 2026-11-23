@@ -279,36 +279,9 @@ pub struct ProbeOptions {
     pub network: NetworkMode,
 }
 
-fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-}
-
-/// A GRASP-05 archive can serve a local copy without appearing in the
-/// maintainer's signed clone list. Its canonical route uses the same coordinate.
-fn local_clone_url(
-    event: &Event,
-    mut origin: reqwest::Url,
-    npub: &str,
-    identifier: &str,
-) -> String {
-    if let Some(url) = event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind() == "clone")
-        .flat_map(|tag| tag.as_slice().iter().skip(1))
-        .filter_map(|value| reqwest::Url::parse(value).ok())
-        .find(|url| {
-            same_origin(url, &origin)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-    {
-        return url.to_string();
-    }
+/// GRASP-01 defines this route for every accepted repository, including
+/// GRASP-05 mirrors. Clone tags may name other mounts on the same origin.
+fn local_clone_url(mut origin: reqwest::Url, npub: &str, identifier: &str) -> String {
     origin
         .path_segments_mut()
         .expect("validated HTTPS service URL")
@@ -316,6 +289,21 @@ fn local_clone_url(
         .push(npub)
         .push(&format!("{identifier}.git"));
     origin.to_string()
+}
+
+fn repository_identifier(event: &Event) -> Result<String, String> {
+    let id = event
+        .tags
+        .identifier()
+        .ok_or("announcement has no repository identifier")?;
+    if id.is_empty()
+        || matches!(id.as_str(), "." | "..")
+        || id.contains(['/', '\\'])
+        || id.chars().any(char::is_control)
+    {
+        return Err("announcement identifier is not a single repository path component".into());
+    }
+    Ok(id)
 }
 
 async fn read_limited_body(
@@ -1055,12 +1043,7 @@ async fn probe_service(
                     .ok_or("no kind:30617 announcements found on service".to_string())
             })
             .and_then(|event| {
-                let identifier = event
-                    .tags
-                    .identifier()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("announcement has no repository identifier")?
-                    .to_owned();
+                let identifier = repository_identifier(&event)?;
                 Ok((event, identifier))
             });
 
@@ -1076,7 +1059,6 @@ async fn probe_service(
                     error: None,
                 });
                 let fetch_url = local_clone_url(
-                    &ev,
                     reqwest::Url::parse(&http_base).expect("validated service URL"),
                     &ann_npub,
                     &ann_id,
@@ -1194,32 +1176,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardened_probe_uses_local_clone_or_canonical_archive_path() {
-        let origin = reqwest::Url::parse("https://local.example/grasp").unwrap();
-        let announcement = |urls: &[&str]| {
-            EventBuilder::new(Kind::GitRepoAnnouncement, "")
-                .tags([Tag::custom("clone", urls.iter().copied())])
-                .finalize(&Keys::generate())
-                .unwrap()
-        };
-        let mirror = announcement(&["https://external.example/repo.git"]);
-        let local = "https://local.example:443/repo.git";
-        let hosted = announcement(&[
-            "https://external.example/repo.git",
-            "https://local.example:444/repo.git",
-            "http://local.example/repo.git",
-            "https://local.example/repo.git?query",
-            "https://user@local.example/repo.git",
-            local,
-        ]);
-        assert_eq!(
-            local_clone_url(&mirror, origin.clone(), "npub", "one repo"),
-            "https://local.example/grasp/npub/one%20repo.git"
-        );
-        assert_eq!(
-            local_clone_url(&hosted, origin, "npub", "one repo"),
-            "https://local.example/repo.git"
-        );
+    fn repository_endpoint_is_the_selected_coordinate_under_the_service_mount() {
+        let origin = reqwest::Url::parse("https://local.example/grasp/").unwrap();
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+        for names in [
+            vec!["https://external.example/repo.git"],
+            vec![
+                "https://external.example/repo.git",
+                "https://local.example/second-service/repo.git",
+            ],
+            vec!["https://local.example/grasp/someone-else/repo.git"],
+        ] {
+            let event = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+                .tags([Tag::identifier("one repo%2F"), Tag::custom("clone", names)])
+                .finalize(&keys)
+                .unwrap();
+            assert_eq!(
+                local_clone_url(
+                    origin.clone(),
+                    &npub,
+                    &repository_identifier(&event).unwrap()
+                ),
+                format!("https://local.example/grasp/{npub}/one%20repo%252F.git")
+            );
+        }
+        for id in ["", ".", "..", "a/b", "a\\b", "a\0b", "\n"] {
+            let event = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+                .tags([Tag::identifier(id)])
+                .finalize(&keys)
+                .unwrap();
+            assert!(repository_identifier(&event).is_err());
+        }
     }
 
     #[test]
@@ -1325,22 +1313,5 @@ mod tests {
             serde_json::to_string(&ProbeCheckName::GitRepoInitialised).unwrap(),
             "\"git_repo_initialised\""
         );
-    }
-
-    #[test]
-    fn origin_comparison_includes_scheme_host_and_port() {
-        let base = reqwest::Url::parse("https://example.com/repo").unwrap();
-        assert!(same_origin(
-            &base,
-            &reqwest::Url::parse("https://example.com/other").unwrap()
-        ));
-        assert!(!same_origin(
-            &base,
-            &reqwest::Url::parse("https://example.net/repo").unwrap()
-        ));
-        assert!(!same_origin(
-            &base,
-            &reqwest::Url::parse("https://example.com:8443/repo").unwrap()
-        ));
     }
 }

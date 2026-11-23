@@ -76,10 +76,11 @@ scheduled probes because public hardening is now the default.
 | `git_refs_match_state` | Git refs match the newest kind:30618 state snapshot (lowest event ID breaks timestamp ties) |
 
 Read-only probes check the newest announcement returned by the audited service.
-They use an advertised same-origin clone URL when available. A GRASP-05 archive
-can store the repository even when the announcement lists only its upstream.
-In that case the probe checks the canonical local `/<npub>/<identifier>.git`
-path under the service URL. The fetch detail identifies the endpoint checked.
+GRASP-01 requires that repository at `/<npub>/<percent-encoded-identifier>.git`
+under the selected service URL. The probe requests that route directly. This
+also checks GRASP-05 mirrors whose announcement names an upstream Git server,
+and keeps services mounted at different paths on one host distinct. The fetch
+detail identifies the endpoint checked.
 A failed local fetch fails the check for that repository.
 
 The read-only ref check resolves the selected announcement's confirmed maintainer
