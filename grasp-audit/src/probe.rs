@@ -4,6 +4,7 @@
 //! human-readable or JSON format. It is designed to be fast and non-destructive
 //! when run in read-only mode.
 
+mod response;
 mod state;
 
 use crate::audit::AuditConfig;
@@ -484,6 +485,45 @@ async fn read_probe_body(
     .map_err(|_| "timeout reading response body".to_string())?
 }
 
+/// Both probe modes require an intact Git advertisement before comparing refs.
+async fn git_fetch_check<E: std::fmt::Display>(
+    result: Result<Result<reqwest::Response, E>, tokio::time::error::Elapsed>,
+    start: Instant,
+    deadline: Instant,
+    timeout_secs: u64,
+    endpoint: Option<String>,
+) -> (ProbeCheck, Option<Vec<(String, String)>>) {
+    let refs = match result {
+        Ok(Ok(response)) if response.status().is_success() => read_probe_body(
+            response,
+            Some(MAX_GIT_ADVERTISEMENT_BYTES),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(timeout_secs).saturating_sub(start.elapsed())),
+        )
+        .await
+        .and_then(|body| response::advertised_refs(&body)),
+        Ok(Ok(response)) => Err(format!("HTTP {}", response.status())),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timeout".into()),
+    };
+    let (refs, error) = match refs {
+        Ok(refs) => (Some(refs), None),
+        Err(error) => (None, Some(error)),
+    };
+    (
+        ProbeCheck {
+            name: ProbeCheckName::GitFetchRefs.as_str(),
+            passed: error.is_none(),
+            skipped: false,
+            duration_ms: start.elapsed().as_millis() as u64,
+            detail: endpoint,
+            error,
+        },
+        refs,
+    )
+}
+
 // ============================================================
 // Main probe function
 // ============================================================
@@ -864,51 +904,19 @@ pub async fn run_probe_with_options(
                         .min(Duration::from_secs(timeout_secs)),
                 )
                 .await;
-                match body {
-                    Ok(body) => {
-                        let detail =
-                            serde_json::from_slice::<serde_json::Value>(&body)
-                                .ok()
-                                .map(|value| {
-                                    let name = value
-                                        .get("name")
-                                        .and_then(|name| name.as_str())
-                                        .unwrap_or("unknown");
-                                    let software = value
-                                        .get("software")
-                                        .and_then(|software| software.as_str())
-                                        .map(|software| {
-                                            software
-                                                .trim_end_matches('/')
-                                                .rsplit('/')
-                                                .next()
-                                                .unwrap_or(software)
-                                        })
-                                        .unwrap_or("unknown");
-                                    let version = value
-                                        .get("version")
-                                        .and_then(|version| version.as_str())
-                                        .unwrap_or("unknown");
-                                    format!("{name} ({software} v{version})")
-                                });
-                        checks.push(ProbeCheck {
-                            name: ProbeCheckName::Nip11Fetch.as_str(),
-                            passed: true,
-                            skipped: false,
-                            duration_ms: step2_ms,
-                            detail,
-                            error: None,
-                        });
-                    }
-                    Err(error) => checks.push(ProbeCheck {
-                        name: ProbeCheckName::Nip11Fetch.as_str(),
-                        passed: false,
-                        skipped: false,
-                        duration_ms: step2_ms,
-                        detail: None,
-                        error: Some(error),
-                    }),
-                }
+                let result = body.and_then(|body| response::nip11_detail(&body));
+                let (detail, error) = match result {
+                    Ok(detail) => (Some(detail), None),
+                    Err(error) => (None, Some(error)),
+                };
+                checks.push(ProbeCheck {
+                    name: ProbeCheckName::Nip11Fetch.as_str(),
+                    passed: error.is_none(),
+                    skipped: false,
+                    duration_ms: step2_start.elapsed().as_millis() as u64,
+                    detail,
+                    error,
+                });
             }
             Ok(Ok(resp)) => {
                 checks.push(ProbeCheck {
@@ -1143,37 +1151,6 @@ pub async fn run_probe_with_options(
     //
     // In read-only mode we also run a find_announcement check first.
 
-    // Helper: parse pkt-line body into a map of refname -> commit hash,
-    // excluding refs/nostr/* entries (only branches and tags).
-    fn parse_refs(body: &str) -> Vec<(String, String)> {
-        let mut refs = Vec::new();
-        for line in body.lines() {
-            // pkt-line: 4-hex-char length prefix, then "<hash> <refname>\0<caps>" or "<hash> <refname>"
-            let content = if line.len() > 4 { &line[4..] } else { continue };
-            // Strip NUL and everything after (capabilities on first line)
-            let content = content.split('\0').next().unwrap_or(content).trim();
-            // Skip flush packets and service lines
-            if content.starts_with('#') || content.is_empty() || content == "0000" {
-                continue;
-            }
-            let mut parts = content.splitn(2, ' ');
-            let hash = match parts.next() {
-                Some(h) if h.len() == 40 => h,
-                _ => continue,
-            };
-            let refname = match parts.next() {
-                Some(r) => r.trim(),
-                None => continue,
-            };
-            // Skip refs/nostr/* — only branches (refs/heads/*) and tags (refs/tags/*)
-            if refname.starts_with("refs/nostr/") {
-                continue;
-            }
-            refs.push((refname.to_string(), hash.to_string()));
-        }
-        refs
-    }
-
     if write_succeeded {
         // ---- Write path ----
         // Step 6a: git_fetch_refs — just verify the endpoint returns 200
@@ -1198,67 +1175,22 @@ pub async fn run_probe_with_options(
             http_client.get(&refs_url).send(),
         )
         .await;
-        let step6_ms = step6_start.elapsed().as_millis() as u64;
+        let (check, fetched_refs) = git_fetch_check(
+            refs_result,
+            step6_start,
+            deadline,
+            timeout_secs,
+            Some(clone_url.clone()),
+        )
+        .await;
+        checks.push(check);
 
-        // Capture body for the next check; only proceed to match check if fetch succeeded
-        let refs_body: Option<String> = match refs_result {
-            Ok(Ok(resp)) if resp.status().is_success() => {
-                let body = resp.text().await.unwrap_or_default();
-                checks.push(ProbeCheck {
-                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                    passed: true,
-                    skipped: false,
-                    duration_ms: step6_ms,
-                    detail: None,
-                    error: None,
-                });
-                Some(body)
-            }
-            Ok(Ok(resp)) => {
-                checks.push(ProbeCheck {
-                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                    passed: false,
-                    skipped: false,
-                    duration_ms: step6_ms,
-                    detail: None,
-                    error: Some(format!("HTTP {}", resp.status())),
-                });
-                None
-            }
-            Ok(Err(e)) => {
-                checks.push(ProbeCheck {
-                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                    passed: false,
-                    skipped: false,
-                    duration_ms: step6_ms,
-                    detail: None,
-                    error: Some(e.to_string()),
-                });
-                None
-            }
-            Err(_) => {
-                checks.push(ProbeCheck {
-                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                    passed: false,
-                    skipped: false,
-                    duration_ms: step6_ms,
-                    detail: None,
-                    error: Some("timeout".to_string()),
-                });
-                None
-            }
-        };
-
-        // Step 6b: git_refs_match_state — compare fetched refs against our state event
-        match refs_body {
-            None => {
-                checks.push(skipped(
-                    ProbeCheckName::GitRefsMatchState,
-                    "git_fetch_refs failed",
-                ));
-            }
-            Some(body) => {
-                let fetched_refs = parse_refs(&body);
+        match fetched_refs {
+            None => checks.push(skipped(
+                ProbeCheckName::GitRefsMatchState,
+                "git_fetch_refs failed",
+            )),
+            Some(fetched_refs) => {
                 let expected = expected_state_refs(state_event_opt.iter());
                 let mismatches = state::ref_mismatches(&expected, &fetched_refs);
 
@@ -1422,96 +1354,21 @@ pub async fn run_probe_with_options(
                     },
                 )
                 .await;
-                let step6_ms = step6_start.elapsed().as_millis() as u64;
-
-                // Capture body for git_refs_match_state if fetch succeeds
-                let endpoint_detail = options.harden_network.then_some(fetch_url);
-                let refs_body_fallback: Option<String> = match refs_result {
-                    Ok(Ok(resp)) if resp.status().is_success() => {
-                        let body = read_probe_body(
-                            resp,
-                            options
-                                .harden_network
-                                .then_some(MAX_GIT_ADVERTISEMENT_BYTES),
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_secs(timeout_secs)),
-                        )
-                        .await
-                        .map(|body| String::from_utf8_lossy(&body).into_owned());
-                        match body {
-                            Ok(body) => {
-                                checks.push(ProbeCheck {
-                                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                                    passed: true,
-                                    skipped: false,
-                                    duration_ms: step6_ms,
-                                    detail: endpoint_detail,
-                                    error: None,
-                                });
-                                Some(body)
-                            }
-                            Err(error) => {
-                                checks.push(ProbeCheck {
-                                    name: ProbeCheckName::GitFetchRefs.as_str(),
-                                    passed: false,
-                                    skipped: false,
-                                    duration_ms: step6_ms,
-                                    detail: endpoint_detail,
-                                    error: Some(error),
-                                });
-                                None
-                            }
-                        }
-                    }
-                    Ok(Ok(resp)) => {
-                        checks.push(ProbeCheck {
-                            name: ProbeCheckName::GitFetchRefs.as_str(),
-                            passed: false,
-                            skipped: false,
-                            duration_ms: step6_ms,
-                            detail: endpoint_detail,
-                            error: Some(format!("HTTP {}", resp.status())),
-                        });
-                        None
-                    }
-                    Ok(Err(e)) => {
-                        checks.push(ProbeCheck {
-                            name: ProbeCheckName::GitFetchRefs.as_str(),
-                            passed: false,
-                            skipped: false,
-                            duration_ms: step6_ms,
-                            detail: endpoint_detail,
-                            error: Some(e.to_string()),
-                        });
-                        None
-                    }
-                    Err(_) => {
-                        checks.push(ProbeCheck {
-                            name: ProbeCheckName::GitFetchRefs.as_str(),
-                            passed: false,
-                            skipped: false,
-                            duration_ms: step6_ms,
-                            detail: endpoint_detail,
-                            error: Some("timeout".to_string()),
-                        });
-                        None
-                    }
-                };
-
-                // git_refs_match_state: fetch all served kind 30618 state events for this
-                // repo (by #d tag), select the newest complete state snapshot
-                // (lowest event ID breaks timestamp ties), then compare its refs.
-                match refs_body_fallback {
-                    None => {
-                        checks.push(skipped(
-                            ProbeCheckName::GitRefsMatchState,
-                            "git_fetch_refs failed",
-                        ));
-                    }
-                    Some(body) => {
-                        let fetched_refs = parse_refs(&body);
-
+                let (check, fetched_refs) = git_fetch_check(
+                    refs_result,
+                    step6_start,
+                    deadline,
+                    timeout_secs,
+                    Some(fetch_url),
+                )
+                .await;
+                checks.push(check);
+                match fetched_refs {
+                    None => checks.push(skipped(
+                        ProbeCheckName::GitRefsMatchState,
+                        "git_fetch_refs failed",
+                    )),
+                    Some(fetched_refs) => {
                         // Resolve authority and state from the same repository-scoped fetch.
                         let filter = Filter::new()
                             .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
