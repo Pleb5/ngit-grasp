@@ -23,7 +23,7 @@ pub struct ServiceNetwork {
     proxy: PinnedSocksProxy,
     http: reqwest::Client,
     protocol: &'static str,
-    git_home: tempfile::TempDir,
+    git_home: Option<tempfile::TempDir>,
 }
 
 tokio::task_local! {
@@ -32,6 +32,15 @@ tokio::task_local! {
 
 impl ServiceNetwork {
     pub async fn prepare(service: &str, mode: NetworkMode, deadline: Instant) -> Result<Self> {
+        Self::prepare_transport(service, mode, deadline, true).await
+    }
+
+    pub(crate) async fn prepare_transport(
+        service: &str,
+        mode: NetworkMode,
+        deadline: Instant,
+        allow_git: bool,
+    ) -> Result<Self> {
         let url = service_url(service)?;
         let protocol = match (url.scheme(), mode) {
             ("wss", _) => "https",
@@ -62,7 +71,11 @@ impl ServiceNetwork {
             proxy,
             http,
             protocol,
-            git_home: tempfile::tempdir()?,
+            git_home: if allow_git {
+                Some(tempfile::tempdir()?)
+            } else {
+                None
+            },
         })
     }
 
@@ -150,6 +163,11 @@ pub(crate) async fn websocket_proxy(
 
 pub(crate) fn configure_git(cmd: &mut Command) {
     let _ = SERVICE.try_with(|network| {
+        let Some(git_home) = &network.git_home else {
+            // A read-only probe has no Git subprocesses or filesystem fixtures.
+            cmd.env("GIT_ALLOW_PROTOCOL", "");
+            return;
+        };
         // Keep libcurl, credential discovery and commands without an explicit
         // fixture cwd independent of the invoking user's checkout and home.
         for (key, _) in std::env::vars_os() {
@@ -157,16 +175,15 @@ pub(crate) fn configure_git(cmd: &mut Command) {
                 cmd.env_remove(key);
             }
         }
-        cmd.current_dir(network.git_home.path())
-            .env("HOME", network.git_home.path())
-            .env("XDG_CONFIG_HOME", network.git_home.path())
+        cmd.current_dir(git_home.path())
+            .env("HOME", git_home.path())
+            .env("XDG_CONFIG_HOME", git_home.path())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env(
                 "GIT_CEILING_DIRECTORIES",
-                network
-                    .git_home
+                git_home
                     .path()
                     .parent()
                     .expect("temp directory has a parent"),
@@ -326,9 +343,9 @@ mod tests {
 
     #[tokio::test]
     async fn http_and_git_stay_on_the_selected_service() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::thread;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = origin.local_addr().unwrap().port();
         let other = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -344,15 +361,23 @@ mod tests {
         .unwrap();
         let location = other_url.clone();
         let server = thread::spawn(move || {
-            for incoming in origin.incoming().take(2) {
-                let mut stream = incoming.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0; 4096];
-                assert!(stream.read(&mut request).unwrap() > 0);
-                write!(stream, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            }
+            origin.set_nonblocking(true).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let origin = tokio::net::TcpListener::from_std(origin).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    for _ in 0..2 {
+                        let (mut stream, _) = origin.accept().await.unwrap();
+                        let mut request = [0; 4096];
+                        assert!(stream.read(&mut request).await.unwrap() > 0);
+                        let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                }).await.unwrap();
+            });
         });
         network
             .run(async {
@@ -365,10 +390,12 @@ mod tests {
                 // Exercise the synchronous Git calls used by fixture helpers on a
                 // current-thread runtime. A separate proxy worker services them.
                 for target in [&origin, &other_url] {
-                    let git = crate::git_command()
-                        .args(["ls-remote", target])
-                        .output()
-                        .unwrap();
+                    let git = crate::git_output::run_bounded(
+                        crate::git_command().args(["ls-remote", target]),
+                        Duration::from_secs(5),
+                        65536,
+                    )
+                    .unwrap();
                     assert!(!git.status.success());
                 }
             })
@@ -424,6 +451,15 @@ mod tests {
                 "{target}"
             );
         }
+        let network = ServiceNetwork::prepare_transport(
+            "ws://127.0.0.1",
+            NetworkMode::Local,
+            Instant::now() + Duration::from_secs(5),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(network.git_home.is_none());
         for target in ["ws://127.0.0.1", "ws://[::1]", "wss://localhost"] {
             ServiceNetwork::prepare(
                 target,

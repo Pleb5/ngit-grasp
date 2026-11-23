@@ -519,25 +519,28 @@ pub async fn run_probe_with_options(
 ) -> ProbeReport {
     let total_start = Instant::now();
     let deadline = total_start + Duration::from_secs(overall_secs);
-    let network = match ServiceNetwork::prepare(relay_url, options.network, deadline).await {
-        Ok(network) => network,
-        Err(error) => {
-            return ProbeReport {
-                relay_url: relay_url.to_string(),
-                timestamp: now_iso8601(),
-                all_passed: false,
-                total_duration_ms: total_start.elapsed().as_millis() as u64,
-                checks: vec![ProbeCheck {
-                    name: ProbeCheckName::Prepare.as_str(),
-                    passed: false,
-                    skipped: false,
-                    duration_ms: total_start.elapsed().as_millis() as u64,
-                    detail: None,
-                    error: Some(error.to_string()),
-                }],
+    let network =
+        match ServiceNetwork::prepare_transport(relay_url, options.network, deadline, !read_only)
+            .await
+        {
+            Ok(network) => network,
+            Err(error) => {
+                return ProbeReport {
+                    relay_url: relay_url.to_string(),
+                    timestamp: now_iso8601(),
+                    all_passed: false,
+                    total_duration_ms: total_start.elapsed().as_millis() as u64,
+                    checks: vec![ProbeCheck {
+                        name: ProbeCheckName::Prepare.as_str(),
+                        passed: false,
+                        skipped: false,
+                        duration_ms: total_start.elapsed().as_millis() as u64,
+                        detail: None,
+                        error: Some(error.to_string()),
+                    }],
+                }
             }
-        }
-    };
+        };
     network
         .run(probe_service(
             relay_url,

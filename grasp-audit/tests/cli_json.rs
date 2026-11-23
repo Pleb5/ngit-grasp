@@ -103,3 +103,30 @@ fn both_commands_enforce_network_policy_before_connecting() {
         }
     }
 }
+
+#[test]
+fn connection_failure_releases_the_audit_git_home() {
+    let scratch = tempfile::tempdir().unwrap();
+    // Retain the listener so this address cannot be reused. Without a
+    // WebSocket handshake, the audit client must hit its connection deadline.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = format!("ws://{}", listener.local_addr().unwrap());
+    let result = Command::new(env!("CARGO_BIN_EXE_grasp-audit"))
+        .args([
+            "audit",
+            "--json",
+            "--local",
+            "--spec",
+            "nip11",
+            "--service",
+            &service,
+        ])
+        .env("TMPDIR", scratch.path())
+        .env_remove("GRASP_AUDIT_NSEC")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["error"].as_str().unwrap().contains("connect"));
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+}

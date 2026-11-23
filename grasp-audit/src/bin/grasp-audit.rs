@@ -319,49 +319,36 @@ async fn run_audit(
         .unwrap_or_else(|error| {
             audit_runtime_error(json, &relay, &run_id, started_at, started, error)
         });
-    network
+    let passed = network
         .run(audit_service(
-            relay, config, keys, spec, json, started_at, started,
+            &relay, config, keys, spec, json, started_at, started,
         ))
         .await
+        .unwrap_or_else(|error| {
+            audit_runtime_error(json, &relay, &run_id, started_at, started, error)
+        });
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 async fn audit_service(
-    relay: String,
+    relay: &str,
     config: AuditConfig,
     keys: Option<Keys>,
     spec: AuditSelection,
     json: bool,
     started_at: u64,
     started: Instant,
-) -> Result<()> {
+) -> Result<bool> {
     let run_id = config.run_id.clone();
-    let relay_domain = AuditClient::ws_to_http_url(&relay)?;
-    let client_result = match keys {
-        Some(keys) => AuditClient::new_with_keys(&relay, config, keys).await,
-        None => AuditClient::new(&relay, config).await,
-    };
-    let client = match client_result {
-        Ok(client) => client,
-        Err(error) => audit_runtime_error(
-            json,
-            &relay,
-            &run_id,
-            started_at,
-            started,
-            anyhow!("Failed to connect to relay: {error}"),
-        ),
-    };
-    if !client.is_connected().await {
-        audit_runtime_error(
-            json,
-            &relay,
-            &run_id,
-            started_at,
-            started,
-            anyhow!("Could not establish connection to relay"),
-        );
+    let relay_domain = AuditClient::ws_to_http_url(relay)?;
+    let client = match keys {
+        Some(keys) => AuditClient::new_with_keys(relay, config, keys).await,
+        None => AuditClient::new(relay, config).await,
     }
+    .map_err(|error| anyhow!("Failed to connect to relay: {error}"))?;
     if !json {
         println!("✓ Connected\n");
     }
@@ -476,7 +463,7 @@ async fn audit_service(
             .iter()
             .map(|(suite, result)| SpecReport::from_result(*suite, result))
             .collect();
-        let report = AuditReport::completed(&relay, &run_id, started_at, started.elapsed(), specs);
+        let report = AuditReport::completed(relay, &run_id, started_at, started.elapsed(), specs);
         println!("{}", serde_json::to_string(&report)?);
     } else {
         for (suite, result) in &results {
@@ -493,10 +480,7 @@ async fn audit_service(
         }
     }
 
-    if !all_passed {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(all_passed)
 }
 
 fn status(json: bool, message: &str) {
