@@ -438,6 +438,33 @@ async fn fetch_service_events(
         .map_err(|error| error.to_string())
 }
 
+/// A successful publication acknowledges receipt. Query the service again after
+/// Git push to verify that its readers can see the signed state and announcement.
+async fn fetch_written_state(
+    client: &AuditClient,
+    service: &str,
+    announcement_id: EventId,
+    state_id: EventId,
+    budget: Duration,
+) -> Result<Event, String> {
+    let filter = Filter::new().ids([announcement_id, state_id]);
+    let wait = async {
+        loop {
+            let events = fetch_service_events(client, service, filter.clone(), 2, budget).await?;
+            let verified = |event: &Event, id| event.id == id && event.verify().is_ok();
+            if events.iter().any(|event| verified(event, announcement_id)) {
+                if let Some(state) = events.into_iter().find(|event| verified(event, state_id)) {
+                    return Ok(state);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(budget, wait).await.map_err(|_| {
+        format!("service did not serve written announcement {announcement_id} and state {state_id} before the deadline")
+    })?
+}
+
 /// Both probe modes require an intact Git advertisement before comparing refs.
 async fn git_fetch_check<E: std::fmt::Display>(
     result: Result<Result<reqwest::Response, E>, tokio::time::error::Elapsed>,
@@ -1033,20 +1060,33 @@ async fn probe_service(
                 "git_fetch_refs failed",
             )),
             Some(fetched_refs) => {
-                let expected = expected_state_refs([&fixture.state]);
-                let mismatches = state::ref_mismatches(&expected, &fetched_refs);
-
+                let start = Instant::now();
+                let budget = deadline
+                    .saturating_duration_since(start)
+                    .min(Duration::from_secs(timeout_secs));
+                let error = match fetch_written_state(
+                    &client,
+                    relay_url,
+                    fixture.announcement.id,
+                    fixture.state.id,
+                    budget,
+                )
+                .await
+                {
+                    Ok(state) => {
+                        let mismatches =
+                            state::ref_mismatches(&expected_state_refs([&state]), &fetched_refs);
+                        (!mismatches.is_empty()).then(|| mismatches.join("; "))
+                    }
+                    Err(error) => Some(error),
+                };
                 checks.push(ProbeCheck {
                     name: ProbeCheckName::GitRefsMatchState.as_str(),
-                    passed: mismatches.is_empty(),
+                    passed: error.is_none(),
                     skipped: false,
-                    duration_ms: 0, // no extra network call; cost already in git_fetch_refs
+                    duration_ms: start.elapsed().as_millis() as u64,
                     detail: None,
-                    error: if mismatches.is_empty() {
-                        None
-                    } else {
-                        Some(mismatches.join("; "))
-                    },
+                    error,
                 });
             }
         }
@@ -1278,6 +1318,46 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn write_check_requires_the_service_to_serve_both_signed_events() {
+        let service = nostr_sdk::local_relay::LocalRelay::new();
+        service.run().await.unwrap();
+        let url = service.url().await.to_string();
+        let client = AuditClient::new(&url, AuditConfig::shared()).await.unwrap();
+        let keys = Keys::generate();
+        let make = |kind| {
+            EventBuilder::new(kind, "")
+                .tag(Tag::identifier("probe"))
+                .finalize(&keys)
+                .unwrap()
+        };
+        let announcement = make(Kind::GitRepoAnnouncement);
+        let state = make(Kind::RepoState);
+        client.send_event(announcement.clone()).await.unwrap();
+        let missing = fetch_written_state(
+            &client,
+            &url,
+            announcement.id,
+            state.id,
+            Duration::from_millis(350),
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.contains(&state.id.to_hex()), "{missing}");
+        client.send_event(state.clone()).await.unwrap();
+        let served = fetch_written_state(
+            &client,
+            &url,
+            announcement.id,
+            state.id,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(served, state);
+        service.shutdown();
     }
 
     #[test]
