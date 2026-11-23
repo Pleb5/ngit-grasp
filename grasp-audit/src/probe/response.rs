@@ -47,9 +47,23 @@ fn packet<'a>(input: &mut &'a [u8]) -> Result<Option<&'a [u8]>, String> {
     Ok(Some(payload))
 }
 
+struct Advertisement {
+    refs: Vec<(String, String)>,
+    capabilities: Vec<String>,
+}
+
+pub(super) fn advertised_refs(input: &[u8]) -> Result<Vec<(String, String)>, String> {
+    Ok(parse_advertisement(input)?.refs)
+}
+
+pub(crate) async fn read_capabilities(response: reqwest::Response) -> Result<Vec<String>, String> {
+    let body = super::read_limited_body(response, super::MAX_GIT_ADVERTISEMENT_BYTES).await?;
+    Ok(parse_advertisement(&body)?.capabilities)
+}
+
 /// Smart HTTP v0 uses length-prefixed binary packets. A flush has no newline
 /// and often sits immediately before the first advertised ref.
-pub(super) fn advertised_refs(mut input: &[u8]) -> Result<Vec<(String, String)>, String> {
+fn parse_advertisement(mut input: &[u8]) -> Result<Advertisement, String> {
     if packet(&mut input)?.map(|line| line.strip_suffix(b"\n").unwrap_or(line))
         != Some(b"# service=git-upload-pack")
         || packet(&mut input)?.is_some()
@@ -57,9 +71,22 @@ pub(super) fn advertised_refs(mut input: &[u8]) -> Result<Vec<(String, String)>,
         return Err("expected a git-upload-pack service advertisement".into());
     }
     let mut refs = Vec::new();
+    let mut capabilities = Vec::new();
+    let mut first = true;
     while let Some(line) = packet(&mut input)? {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let record = line.split(|byte| *byte == 0).next().unwrap_or_default();
+        let record = if let Some(nul) = line.iter().position(|byte| *byte == 0) {
+            if !first {
+                return Err("capability list outside first Git ref record".into());
+            }
+            let caps =
+                std::str::from_utf8(&line[nul + 1..]).map_err(|_| "invalid Git capability list")?;
+            capabilities.extend(caps.split_ascii_whitespace().map(str::to_owned));
+            &line[..nul]
+        } else {
+            line
+        };
+        first = false;
         let separator = record
             .iter()
             .position(|byte| *byte == b' ')
@@ -87,7 +114,7 @@ pub(super) fn advertised_refs(mut input: &[u8]) -> Result<Vec<(String, String)>,
     if !input.is_empty() {
         return Err("unexpected trailing data in Git advertisement".into());
     }
-    Ok(refs)
+    Ok(Advertisement { refs, capabilities })
 }
 
 #[cfg(test)]
@@ -116,6 +143,18 @@ mod tests {
             advertised_refs(&body).unwrap(),
             names.map(|name| (name.to_owned(), hash.clone()))
         );
+    }
+
+    #[test]
+    fn ref_names_and_partial_tokens_do_not_supply_capabilities() {
+        let mut body = Vec::from(&b"001e# service=git-upload-pack\n0000"[..]);
+        let line = format!(
+            "{} refs/heads/filter\0agent=filter allow-tip-sha1-in-want-extra",
+            "a".repeat(40)
+        );
+        body.extend_from_slice(format!("{:04x}{line}0000", line.len() + 4).as_bytes());
+        let caps = parse_advertisement(&body).unwrap().capabilities;
+        assert_eq!(caps, ["agent=filter", "allow-tip-sha1-in-want-extra"]);
     }
 
     #[test]

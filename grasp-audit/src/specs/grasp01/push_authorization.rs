@@ -33,7 +33,7 @@ const PR_TEST_COMMIT_HASH: &str = "5a51b30e4615b572dcd5b9e487861b58605a5c21";
 
 use crate::git_command;
 use crate::git_output::AuditGitOutput;
-use crate::probe::{read_limited_body, MAX_GIT_ADVERTISEMENT_BYTES};
+use crate::probe::response::read_capabilities;
 use crate::specs::grasp01::SpecRef;
 use crate::{
     clone_repo, create_commit, create_deterministic_commit_with_variant, try_push, try_push_to_ref,
@@ -310,27 +310,11 @@ async fn get_default_branch_from_info_refs(
         ));
     }
 
-    let body = read_limited_body(response, MAX_GIT_ADVERTISEMENT_BYTES)
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-    let body = String::from_utf8_lossy(&body);
-    // Parse the git smart HTTP response to find symref=HEAD:refs/heads/xxx
-    // The format is: capabilities are space-separated after the first NUL byte
-    // Example line: 0000000000000000000000000000000000000000 capabilities^{}\0symref=HEAD:refs/heads/master ...
-    for line in body.lines() {
-        if let Some(caps_start) = line.find('\0') {
-            let caps = &line[caps_start + 1..];
-            for cap in caps.split(' ') {
-                if cap.starts_with("symref=HEAD:") {
-                    let branch = cap.trim_start_matches("symref=HEAD:");
-                    return Ok(branch.to_string());
-                }
-            }
-        }
-    }
-
-    Err("No symref=HEAD capability found in info/refs response".to_string())
+    read_capabilities(response)
+        .await?
+        .iter()
+        .find_map(|cap| cap.strip_prefix("symref=HEAD:").map(str::to_owned))
+        .ok_or_else(|| "No symref=HEAD capability found in info/refs response".to_string())
 }
 
 /// Checks if a ref exists on the remote.

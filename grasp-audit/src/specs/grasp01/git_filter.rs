@@ -24,7 +24,7 @@
 
 use crate::git_command;
 use crate::git_output::AuditGitOutput;
-use crate::probe::{read_limited_body, MAX_GIT_ADVERTISEMENT_BYTES};
+use crate::probe::response::read_capabilities;
 use crate::specs::grasp01::SpecRef;
 use crate::{AuditClient, FixtureKind, TestContext, TestResult};
 use nostr_sdk::prelude::*;
@@ -144,7 +144,7 @@ impl GitFilterTests {
         }
 
         // Get response body
-        let body = match read_limited_body(response, MAX_GIT_ADVERTISEMENT_BYTES).await {
+        let capabilities = match read_capabilities(response).await {
             Ok(b) => b,
             Err(e) => {
                 return TestResult::new(
@@ -156,9 +156,8 @@ impl GitFilterTests {
             }
         };
 
-        let body = String::from_utf8_lossy(&body);
         // Check for filter capability
-        if !body.contains("filter") {
+        if !capabilities.iter().any(|cap| cap == "filter") {
             return TestResult::new(
                 test_name,
                 SpecRef::GitIncludeAllowSha1InWant,

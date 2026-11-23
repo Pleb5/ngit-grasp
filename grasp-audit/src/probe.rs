@@ -4,7 +4,7 @@
 //! human-readable or JSON format. It is designed to be fast and non-destructive
 //! when run in read-only mode.
 
-mod response;
+pub(crate) mod response;
 mod state;
 
 use crate::audit::AuditConfig;
