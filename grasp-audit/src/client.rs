@@ -272,13 +272,10 @@ impl AuditClient {
 
     /// check if an event is on the relay
     pub async fn is_event_on_relay(&self, id: EventId) -> Result<bool> {
-        Ok(!self
-            .client
-            .fetch_events(vec![Filter::new().id(id)])
-            .timeout(Duration::from_secs(1))
-            .await
-            .context("error trying to query relay for event")?
-            .is_empty())
+        let events = self
+            .fetch_from_service(Filter::new().id(id), Duration::from_secs(1))
+            .await?;
+        Ok(!events.is_empty())
     }
 
     /// Create an event builder that automatically includes audit tags
@@ -319,24 +316,52 @@ impl AuditClient {
 
     /// Query events, optionally filtered to this audit run
     pub async fn query(&self, mut filter: Filter) -> Result<Vec<Event>> {
-        use nostr_sdk::prelude::SingleLetterTag;
-
-        if self.config.mode == AuditMode::Isolated {
-            // In Isolated mode, only see our own audit events
-            // Filter by "t" tags (hashtags)
-            let t_tag = SingleLetterTag::LOWERCASE_T;
-            filter = filter
-                .custom_tag(t_tag, "grasp-audit-test-event")
-                .custom_tag(t_tag, format!("audit-{}", self.config.run_id));
+        let run_tag = format!("audit-{}", self.config.run_id);
+        let isolated = self.config.mode == AuditMode::Isolated;
+        // NIP-01 values of the same #t filter are ORed. Preserve callers'
+        // own hashtag queries, and enforce the run tag locally in either case.
+        if isolated
+            && !filter
+                .generic_tags
+                .contains_key(&SingleLetterTag::LOWERCASE_T)
+        {
+            filter = filter.custom_tag(SingleLetterTag::LOWERCASE_T, run_tag.clone());
         }
-        // In Production mode, see all events (no filter modification)
-
-        let events = self
-            .client
-            .fetch_events(filter)
-            .timeout(Duration::from_secs(5))
+        let mut events = self
+            .fetch_from_service(filter, Duration::from_secs(5))
             .await?;
+        if isolated {
+            events.retain(|event| {
+                event
+                    .tags
+                    .iter()
+                    .any(|tag| tag.kind() == "t" && tag.content() == Some(&run_tag))
+            });
+        }
+        Ok(events)
+    }
 
+    async fn fetch_from_service(&self, filter: Filter, timeout: Duration) -> Result<Vec<Event>> {
+        let relay = self
+            .client
+            .relays()
+            .await
+            .into_values()
+            .next()
+            .context("No relay configured")?;
+        // The pool absorbs per-relay CLOSED failures; the SDK fetch timeout
+        // returns partial results. A negative assertion needs a completed REQ.
+        let events = tokio::time::timeout(timeout, relay.fetch_events(filter.clone()))
+            .await
+            .context("Timed out waiting for service EOSE")??;
+        if events
+            .iter()
+            .any(|event| !filter.match_event(event, MatchEventOptions::new()))
+        {
+            return Err(anyhow!(
+                "Service returned an event outside its requested filter"
+            ));
+        }
         Ok(events.into_iter().collect())
     }
 
@@ -350,7 +375,7 @@ impl AuditClient {
         let mut all_events = Vec::new();
 
         for filter in filters {
-            let events = self.client.fetch_events(filter).timeout(timeout).await?;
+            let events = self.fetch_from_service(filter, timeout).await?;
             all_events.extend(events);
         }
 

@@ -87,24 +87,7 @@ impl Nip01SmokeTests {
                 .map_err(|e| format!("Failed to query event: {}", e))?;
 
             if events.is_empty() {
-                // Debug: try querying without audit client filtering
-                eprintln!("Event not found with audit client query, trying direct client query...");
-                let direct_filter = Filter::new().kind(Kind::GitRepoAnnouncement).id(event_id);
-                let direct_events = client
-                    .client()
-                    .fetch_events(direct_filter)
-                    .timeout(std::time::Duration::from_secs(5))
-                    .await
-                    .map_err(|e| format!("Direct query failed: {}", e))?;
-                let direct_vec: Vec<Event> = direct_events.into_iter().collect();
-                eprintln!("Direct query found {} events", direct_vec.len());
-                if !direct_vec.is_empty() {
-                    eprintln!("Event tags: {:?}", direct_vec[0].tags);
-                }
-                return Err(format!(
-                    "Event not found after sending (direct query found {})",
-                    direct_vec.len()
-                ));
+                return Err(format!("Event {event_id} was not served after sending"));
             }
 
             if events[0].id != event_id {

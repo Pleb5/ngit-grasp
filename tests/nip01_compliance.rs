@@ -118,3 +118,56 @@ async fn test_parallel_relays() {
     relay1.stop().await;
     relay2.stop().await;
 }
+
+#[tokio::test]
+async fn absent_event_checks_require_a_completed_subscription() {
+    let backend = common::MockRelay::start().await;
+    let blocked = common::req_limiting_proxy::ReqLimitingProxy::start(backend.url(), 0).await;
+    let client = AuditClient::new(blocked.url(), AuditConfig::isolated())
+        .await
+        .unwrap();
+    assert!(client
+        .is_event_on_relay(EventId::from_byte_array([4; 32]))
+        .await
+        .is_err());
+
+    let delayed = common::req_limiting_proxy::ReqLimitingProxy::start_with_eose_delay(
+        backend.url(),
+        1,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    let client = AuditClient::new(delayed.url(), AuditConfig::isolated())
+        .await
+        .unwrap();
+    let result = client
+        .subscribe(
+            vec![Filter::new().limit(1)],
+            Some(std::time::Duration::from_millis(100)),
+        )
+        .await;
+    assert!(result.unwrap_err().to_string().contains("EOSE"));
+}
+
+#[tokio::test]
+async fn isolated_query_excludes_other_runs_with_the_shared_cleanup_tag() {
+    let keys = Keys::generate();
+    let own = AuditConfig::isolated();
+    let other = AuditConfig::isolated();
+    let make_event = |config: AuditConfig| {
+        AuditEventBuilder::new(Kind::TextNote, "fixture", config)
+            .build(&keys)
+            .unwrap()
+    };
+    let expected = make_event(own.clone());
+    let other = make_event(other);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = common::MockRelay::start_on_listener(listener, vec![expected.clone(), other]).await;
+    let client = AuditClient::new(relay.url(), own).await.unwrap();
+    let events = client
+        .query(Filter::new().kind(Kind::TextNote))
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, expected.id);
+}
