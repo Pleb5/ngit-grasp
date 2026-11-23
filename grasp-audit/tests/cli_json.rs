@@ -79,3 +79,27 @@ fn invalid_mode_uses_audit_json_schema_without_connecting() {
     assert_eq!(report["relay_url"], "wss://relay.example");
     assert!(report["error"].as_str().unwrap().contains("Invalid mode"));
 }
+
+#[test]
+fn both_commands_enforce_network_policy_before_connecting() {
+    for (service, local) in [("http://127.0.0.1:9", false), ("https://192.168.1.1", true)] {
+        for command in ["probe", "audit"] {
+            let mut cli = Command::new(env!("CARGO_BIN_EXE_grasp-audit"));
+            cli.args([command, "--service", service, "--json"]);
+            if local {
+                cli.arg("--local");
+            }
+            let result = cli.output().unwrap();
+            assert!(!result.status.success());
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let error = if command == "probe" {
+                assert_eq!(report["checks"][0]["name"], "prepare");
+                &report["checks"][0]["error"]
+            } else {
+                assert_eq!(report["outcome"], "error");
+                &report["error"]
+            };
+            assert!(error.as_str().unwrap().contains("--local"), "{report}");
+        }
+    }
+}

@@ -9,6 +9,12 @@
 
 ### Changed
 
+- Both commands now require a TLS-enabled, publicly addressed service by
+  default. WebSocket, HTTP and Git share the same pinned destination.
+  Remove `--harden-network` and use `--local` for loopback fixtures.
+- Removed the unused `audit --git-data-dir` option. The audit checks the
+  selected service through its network interfaces.
+
 - **Breaking CLI change.** Both `probe` and `audit` now take `--service`.
   Replace `--relay` or `-r` in existing commands. A bare address selects TLS.
   Use `http://` or `ws://` for a plaintext service.

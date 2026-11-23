@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 /// A loopback-only SOCKS5 proxy that connects exclusively to pre-resolved
 /// addresses for one expected origin.
 pub(crate) struct PinnedSocksProxy {
     address: SocketAddr,
-    task: JoinHandle<()>,
+    shutdown: Option<oneshot::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PinnedSocksProxy {
@@ -19,36 +21,44 @@ impl PinnedSocksProxy {
         expected_port: u16,
         addresses: Vec<SocketAddr>,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        // Git fixture helpers can synchronously wait for a subprocess, even
+        // from a single-threaded Tokio runtime. Serve the pin on its own
+        // executor so the subprocess can make progress independently.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (shutdown, mut stop) = oneshot::channel();
         let expected_host: Arc<str> = expected_host.into();
         let addresses = Arc::new(addresses);
-        let task = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            break;
-                        };
-                        let expected_host = Arc::clone(&expected_host);
-                        let addresses = Arc::clone(&addresses);
-                        connections.spawn(async move {
-                            let _ = proxy_connection(
-                                stream,
-                                &expected_host,
-                                expected_port,
-                                &addresses,
-                            )
-                            .await;
-                        });
+        let worker = std::thread::Builder::new().name("grasp-audit-network".into()).spawn(move || {
+            runtime.block_on(async move {
+                let Ok(listener) = TcpListener::from_std(listener) else { return; };
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop => break,
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { break; };
+                            let expected_host = Arc::clone(&expected_host);
+                            let addresses = Arc::clone(&addresses);
+                            connections.spawn(async move {
+                                let _ = proxy_connection(stream, &expected_host, expected_port, &addresses).await;
+                            });
+                        }
                     }
-                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 }
-            }
-        });
-
-        Ok(Self { address, task })
+            });
+        })?;
+        Ok(Self {
+            address,
+            shutdown: Some(shutdown),
+            worker: Some(worker),
+        })
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
@@ -58,7 +68,10 @@ impl PinnedSocksProxy {
 
 impl Drop for PinnedSocksProxy {
     fn drop(&mut self) {
-        self.task.abort();
+        self.shutdown.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

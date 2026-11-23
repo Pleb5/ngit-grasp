@@ -77,7 +77,7 @@ impl PrsEndpointTests {
                 probe_npub
             );
 
-            let http_client = reqwest::Client::new();
+            let http_client = crate::network::http_client();
             let response = http_client
                 .get(&probe_url)
                 .send()

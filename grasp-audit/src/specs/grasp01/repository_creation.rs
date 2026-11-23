@@ -271,7 +271,7 @@ async fn check_repo_accessible_via_http(
         repo_id
     );
 
-    let http_client = reqwest::Client::new();
+    let http_client = crate::network::http_client();
     let response = http_client
         .get(&info_refs_url)
         .send()
@@ -315,7 +315,7 @@ async fn check_webpage_served(relay_domain: &str, npub: &str, repo_id: &str) -> 
         repo_id
     );
 
-    let http_client = reqwest::Client::new();
+    let http_client = crate::network::http_client();
     let response = http_client
         .get(&repo_url)
         .send()
@@ -348,7 +348,7 @@ async fn check_404_for_nonexistent_repo(
         repo_id
     );
 
-    let http_client = reqwest::Client::new();
+    let http_client = crate::network::http_client();
     let response = http_client
         .get(&repo_url)
         .send()

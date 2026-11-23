@@ -45,27 +45,25 @@ grasp-audit probe --service relay.ngit.dev --watch 10
 # Pipe JSON output to a log file
 grasp-audit probe --service relay.ngit.dev --json --watch 10 >> probe.log
 
-# Harden a scheduled read-only probe against untrusted network targets
-grasp-audit probe --service relay.ngit.dev --json --harden-network
-
 # Full write-path check: publish events, git push, verify refs match state
 # (requires write access; use --nsec for whitelisted relays)
 grasp-audit probe --service relay.ngit.dev --create-repo
 grasp-audit probe --service relay.ngit.dev --create-repo --nsec nsec1...
 ```
 
-Both commands take `--service HOST[:PORT][/PATH]`. A bare address, `https://`,
-or `wss://` selects HTTPS and secure WebSocket. For plaintext use `http://`
-or `ws://` explicitly, including on localhost. For example,
-`--service http://localhost:7334` uses plaintext for both protocols.
-Migrate existing `--relay` or `-r` invocations to `--service`.
+Both commands take `--service HOST[:PORT][/PATH]`. Bare hosts, `https://` and
+`wss://` use TLS. Public targets must resolve entirely to public addresses.
+WebSocket, HTTP and Git share one pinned set of addresses for the selected
+service and refuse redirects. A watch iteration resolves the service afresh.
 
-`--harden-network` is opt-in so `ws://localhost` remains available for local
-development. Scheduled probes of discovered servers should enable it. Hardened
-probes require `wss://`, pin validated public addresses for WebSocket and HTTP
-connections, refuse redirects and cross-origin clone URLs, and bound response
-bodies. They are deliberately read-only and cannot be combined with
-`--create-repo`.
+For a loopback fixture, add `--local` and select plaintext explicitly when
+needed, for example `--local --service http://localhost:7334`. Local mode
+accepts only localhost or literal loopback IP addresses. It retains address
+pinning, origin restrictions and HTTP response limits. Fixture sharing
+(`--mode shared|isolated`) is independent of this network choice.
+
+Migrate `--relay` or `-r` to `--service`. Remove `--harden-network` from
+scheduled probes because public hardening is now the default.
 
 **Probe checks (read-only):**
 
@@ -77,7 +75,7 @@ bodies. They are deliberately read-only and cannot be combined with
 | `git_fetch_refs` | Git HTTP info/refs endpoint responds |
 | `git_refs_match_state` | Git refs match the newest kind:30618 state snapshot (lowest event ID breaks timestamp ties) |
 
-Hardened probes check the newest announcement returned by the audited service.
+Read-only probes check the newest announcement returned by the audited service.
 They use an advertised same-origin clone URL when available. A GRASP-05 archive
 can store the repository even when the announcement lists only its upstream.
 In that case the probe checks the canonical local `/<npub>/<identifier>.git`
@@ -111,10 +109,10 @@ entries are excluded from that set.
 grasp-audit audit --service relay.ngit.dev
 
 # Audit local development relay
-grasp-audit audit --service ws://localhost:7334 --spec nip01-smoke
+grasp-audit audit --local --service ws://localhost:7334 --spec nip01-smoke
 
 # Run with isolated fixtures (for testing/debugging)
-grasp-audit audit --service ws://localhost:7334 --mode isolated --spec push-auth
+grasp-audit audit --local --service ws://localhost:7334 --mode isolated --spec push-auth
 
 # Emit one stable JSON document for a scheduled full audit
 grasp-audit audit --service relay.ngit.dev --spec all --json
@@ -148,6 +146,14 @@ GRASP_AUDIT_NSEC=nsec1... grasp-audit audit --service relay.ngit.dev
 ```
 
 ### As a Library (Audit)
+
+`run_probe` uses public networking by default. Pass `ProbeOptions { network:
+NetworkMode::Local }` to `run_probe_with_options` for loopback fixtures.
+For an audit built from the lower-level Rust fixtures, prepare a
+`ServiceNetwork` and wrap client construction and suite execution in
+`network.run(async { ... })` to use the same pinned transports as the CLI.
+Standalone fixture helpers also support direct calls in trusted integration
+tests.
 
 ```rust
 use grasp_audit::*;
@@ -238,7 +244,7 @@ Use this when:
 
 ```bash
 # Use isolated mode explicitly
-grasp-audit audit --service ws://localhost:7334 --mode isolated
+grasp-audit audit --local --service ws://localhost:7334 --mode isolated
 ```
 
 ```rust

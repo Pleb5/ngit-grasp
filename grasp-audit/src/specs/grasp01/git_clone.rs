@@ -338,7 +338,7 @@ impl GitCloneTests {
         );
 
         // Make HTTP request to get the advertisement
-        let http_client = reqwest::Client::new();
+        let http_client = crate::network::http_client();
         let response = match http_client.get(&info_refs_url).send().await {
             Ok(r) => r,
             Err(e) => {

@@ -55,6 +55,7 @@ pub fn git_command() -> Command {
     for name in SIGNING_SECRET_ENV_VARS {
         cmd.env_remove(name);
     }
+    crate::network::configure_git(&mut cmd);
     cmd
 }
 

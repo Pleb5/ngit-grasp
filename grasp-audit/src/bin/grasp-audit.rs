@@ -79,9 +79,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         create_repo: bool,
 
-        /// Restrict read-only probes to pinned public wss/https targets.
-        #[arg(long, default_value_t = false)]
-        harden_network: bool,
+        /// Use a loopback fixture (localhost, 127.0.0.0/8 or ::1). Plaintext requires ws:// or http://.
+        #[arg(long)]
+        local: bool,
     },
 
     /// Run audit tests against a server
@@ -98,9 +98,9 @@ enum Commands {
         #[arg(short, long, value_enum, default_value_t = AuditSelection::All)]
         spec: AuditSelection,
 
-        /// Git data directory (required for cors, git-clone, push-auth, repo-creation specs)
-        #[arg(short, long)]
-        git_data_dir: Option<PathBuf>,
+        /// Use a loopback fixture (localhost, 127.0.0.0/8 or ::1). Plaintext requires ws:// or http://.
+        #[arg(long)]
+        local: bool,
 
         /// Output one stable machine-readable JSON document.
         #[arg(long, default_value_t = false)]
@@ -161,7 +161,7 @@ async fn main() -> Result<()> {
             watch,
             keys,
             create_repo,
-            harden_network,
+            local,
         } => {
             let relay = match service {
                 Some(relay) => relay,
@@ -175,7 +175,9 @@ async fn main() -> Result<()> {
             let keys = load_keys(&keys)?;
             let read_only = !create_repo;
             let overall_secs = watch.map_or(20, |interval| interval.min(20));
-            let options = ProbeOptions { harden_network };
+            let options = ProbeOptions {
+                network: network_mode(local),
+            };
 
             if let Some(interval) = watch {
                 let mut run = 1_u64;
@@ -218,13 +220,21 @@ async fn main() -> Result<()> {
             service,
             mode,
             spec,
-            git_data_dir,
+            local,
             json,
             keys,
-        } => run_audit(service, mode, spec, git_data_dir, json, keys).await?,
+        } => run_audit(service, mode, spec, network_mode(local), json, keys).await?,
     }
 
     Ok(())
+}
+
+fn network_mode(local: bool) -> NetworkMode {
+    if local {
+        NetworkMode::Local
+    } else {
+        NetworkMode::Public
+    }
 }
 
 fn audit_json_requested(args: &[OsString]) -> bool {
@@ -277,7 +287,7 @@ async fn run_audit(
     relay: String,
     mode: String,
     spec: AuditSelection,
-    git_data_dir: Option<PathBuf>,
+    network_mode: NetworkMode,
     json: bool,
     key_args: KeyArgs,
 ) -> Result<()> {
@@ -302,7 +312,6 @@ async fn run_audit(
         Ok(keys) => keys,
         Err(error) => audit_runtime_error(json, &relay, &run_id, started_at, started, error),
     };
-    let relay_domain = AuditClient::ws_to_http_url(&relay)?;
     if !json {
         println!("🔍 GRASP Audit Tool");
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -310,13 +319,33 @@ async fn run_audit(
         println!("Mode:    {mode}");
         println!("Spec:    {spec}");
         println!("Run ID:  {run_id}");
-        if let Some(ref dir) = git_data_dir {
-            println!("Git Dir: {}", dir.display());
-        }
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
         println!("Connecting to relay...");
     }
 
+    let network = ServiceNetwork::prepare(&relay, network_mode, started + Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|error| {
+            audit_runtime_error(json, &relay, &run_id, started_at, started, error)
+        });
+    network
+        .run(audit_service(
+            relay, config, keys, spec, json, started_at, started,
+        ))
+        .await
+}
+
+async fn audit_service(
+    relay: String,
+    config: AuditConfig,
+    keys: Option<Keys>,
+    spec: AuditSelection,
+    json: bool,
+    started_at: u64,
+    started: Instant,
+) -> Result<()> {
+    let run_id = config.run_id.clone();
+    let relay_domain = AuditClient::ws_to_http_url(&relay)?;
     let client_result = match keys {
         Some(keys) => AuditClient::new_with_keys(&relay, config, keys).await,
         None => AuditClient::new(&relay, config).await,

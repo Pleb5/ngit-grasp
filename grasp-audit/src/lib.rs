@@ -34,6 +34,7 @@ pub mod fixtures;
 pub mod git;
 mod git_output;
 pub mod isolation;
+pub mod network;
 mod pinned_proxy;
 pub mod probe;
 pub mod report;
@@ -67,6 +68,7 @@ pub use fixtures::{
     RECURSIVE_MAINTAINER_DETERMINISTIC_COMMIT_HASH,
 };
 pub use git::{git_command, GRASP_AUDIT_NSEC_ENV};
+pub use network::{NetworkMode, ServiceNetwork};
 pub use probe::{
     run_probe, run_probe_with_options, ProbeCheck, ProbeCheckName, ProbeOptions, ProbeReport,
 };

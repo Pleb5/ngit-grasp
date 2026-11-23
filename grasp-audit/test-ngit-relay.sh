@@ -193,13 +193,11 @@ if [ "$MODE" = "audit" ]; then
     # - --service: Command-line parameter for relay address
     # - --mode ci: Continuous integration mode (structured output)
     # - --spec: Which specification to test
-    # - --git-data-dir: Path to git data directory (for git-clone, push-auth, repo-creation)
     # The '|| { }' block provides user-friendly messaging on failure
     RELAY_URL="ws://localhost:$PORT" cargo run -- audit \
-        --service "ws://localhost:$PORT" \
+        --local --service "ws://localhost:$PORT" \
         --mode ci \
-        --spec "$SPEC" \
-        --git-data-dir "$TEST_DIR/repos" || {
+        --spec "$SPEC" || {
         echo "⚠️  Some tests failed (expected for ngit-relay)"
         echo "    Validation tests should have passed"
     }

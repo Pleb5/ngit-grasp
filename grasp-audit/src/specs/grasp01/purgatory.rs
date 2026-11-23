@@ -272,7 +272,7 @@ impl PurgatoryTests {
                 relay_domain, npub, repo_id
             );
 
-            let http_client = reqwest::Client::new();
+            let http_client = crate::network::http_client();
             let response = http_client
                 .get(&info_refs_url)
                 .send()

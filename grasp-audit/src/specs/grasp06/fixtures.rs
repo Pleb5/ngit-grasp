@@ -35,7 +35,7 @@ impl Fixture for Nip11DocFixture {
         let http_url = AuditClient::ws_to_http_url(&ws_url)
             .map_err(|e| anyhow!("Failed to convert WebSocket URL to HTTP: {}", e))?;
 
-        let http_client = reqwest::Client::new();
+        let http_client = crate::network::http_client();
         let response = http_client
             .get(&http_url)
             .header("Accept", "application/nostr+json")

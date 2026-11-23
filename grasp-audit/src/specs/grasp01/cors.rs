@@ -52,7 +52,7 @@ impl CorsTests {
             let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
                 // Test multiple endpoints to verify "ALL responses" requirement
-                let http_client = reqwest::Client::new();
+                let http_client = crate::network::http_client();
 
                 // 1. Test root endpoint
                 let root_url = format!("{}/", http_base);
@@ -97,7 +97,7 @@ impl CorsTests {
         .run(|| {
             let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
-                let http_client = reqwest::Client::new();
+                let http_client = crate::network::http_client();
 
                 // Test root endpoint
                 let root_url = format!("{}/", http_base);
@@ -141,7 +141,7 @@ impl CorsTests {
         .run(|| {
             let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
-                let http_client = reqwest::Client::new();
+                let http_client = crate::network::http_client();
 
                 // Test root endpoint
                 let root_url = format!("{}/", http_base);
@@ -188,7 +188,7 @@ impl CorsTests {
         .run(|| {
             let http_base = crate::client::http_base(relay_domain).into_owned();
             async move {
-                let http_client = reqwest::Client::new();
+                let http_client = crate::network::http_client();
 
                 // 1. Test OPTIONS on root endpoint
                 let root_url = format!("{}/", http_base);
@@ -291,7 +291,7 @@ impl CorsTests {
         };
 
         // Test CORS on real repo endpoint
-        let http_client = reqwest::Client::new();
+        let http_client = crate::network::http_client();
         let info_refs_url = format!(
             "{}/{}/{}.git/info/refs?service=git-upload-pack",
             crate::client::http_base(relay_domain),

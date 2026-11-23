@@ -69,190 +69,34 @@ impl AuditClient {
 
     /// Create a new audit client
     pub async fn new(relay_url: &str, config: AuditConfig) -> Result<Self> {
-        let keys = Keys::generate();
-        let maintainer_keys = Keys::generate();
-        let recursive_maintainer_keys = Keys::generate();
-        let pr_author_keys = Keys::generate();
-        let client = Client::builder()
-            .authenticator(SignerAuthenticator::new(keys.clone()))
-            .build();
-
-        // Add relay and connect
-        client.add_relay(relay_url).await?;
-        client.connect().await;
-
-        // Wait up to ~5s for nostr-sdk's background relay task to finish the
-        // WebSocket handshake. Full audit suites can briefly starve the task
-        // scheduler under load, so the older ~2s window produced flakes even
-        // when the relay was already accepting connections.
-        let mut attempts = 0;
-        let mut connected = false;
-        while attempts < 50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let relays = client.relays().await;
-            connected = relays.values().any(|r| r.status().is_connected());
-
-            if connected {
-                break;
-            }
-
-            attempts += 1;
-        }
-
-        // Verify we actually connected
-        if !connected {
-            return Err(anyhow!(
-                "Failed to connect to relay at '{}'\n\
-                \n\
-                Possible causes:\n\
-                  • Relay is not running at this address\n\
-                  • Network connectivity issues\n\
-                  • Incorrect URL or port\n\
-                \n\
-                To start ngit-relay for testing:\n\
-                  docker run --rm -p 18081:8081 ghcr.io/danconwaydev/ngit-relay:latest\n\
-                \n\
-                Or use the test script:\n\
-                  cd grasp-audit && ./test-ngit-relay.sh",
-                relay_url
-            ));
-        }
-
-        // Give it a bit more time to stabilize
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            client,
-            config,
-            keys,
-            maintainer_keys,
-            recursive_maintainer_keys,
-            pr_author_keys,
-            fixture_cache: Arc::new(Mutex::new(HashMap::new())),
-            typed_fixture_cache: Arc::new(Mutex::new(HashMap::new())),
-        })
+        Self::new_with_keys(relay_url, config, Keys::generate()).await
     }
 
-    /// Create a new audit client with explicit keys
-    ///
-    /// Identical to [`new()`] but accepts an explicit `Keys` parameter instead of
-    /// generating fresh ones. The maintainer, recursive maintainer, and PR author
-    /// keys are still generated fresh internally.
-    ///
-    /// This is useful for probe mode where the caller wants to use a specific
-    /// identity (e.g., from an `nsec` argument) for all events.
+    /// Connect with a caller-supplied signing identity.
     pub async fn new_with_keys(relay_url: &str, config: AuditConfig, keys: Keys) -> Result<Self> {
-        let maintainer_keys = Keys::generate();
-        let recursive_maintainer_keys = Keys::generate();
-        let pr_author_keys = Keys::generate();
-        let client = Client::builder()
-            .authenticator(SignerAuthenticator::new(keys.clone()))
-            .build();
-
-        // Add relay and connect
+        let builder = Client::builder().authenticator(SignerAuthenticator::new(keys.clone()));
+        let client = match crate::network::websocket_proxy() {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder,
+        }
+        .build();
         client.add_relay(relay_url).await?;
         client.connect().await;
-
-        // Wait up to ~5s for nostr-sdk's background relay task to finish the
-        // WebSocket handshake. Full audit suites can briefly starve the task
-        // scheduler under load, so the older ~2s window produced flakes even
-        // when the relay was already accepting connections.
-        let mut attempts = 0;
-        let mut connected = false;
-        while attempts < 50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let relays = client.relays().await;
-            connected = relays.values().any(|r| r.status().is_connected());
-
-            if connected {
-                break;
-            }
-
-            attempts += 1;
+        let relay = client
+            .relay(relay_url)
+            .await?
+            .context("service is missing from relay pool")?;
+        relay.wait_for_connection(Duration::from_secs(5)).await;
+        if !relay.status().is_connected() {
+            return Err(anyhow!("Failed to connect to relay at '{relay_url}'"));
         }
-
-        // Verify we actually connected
-        if !connected {
-            return Err(anyhow!(
-                "Failed to connect to relay at '{}'\n\
-                \n\
-                Possible causes:\n\
-                  • Relay is not running at this address\n\
-                  • Network connectivity issues\n\
-                  • Incorrect URL or port\n\
-                \n\
-                To start ngit-relay for testing:\n\
-                  docker run --rm -p 18081:8081 ghcr.io/danconwaydev/ngit-relay:latest\n\
-                \n\
-                Or use the test script:\n\
-                  cd grasp-audit && ./test-ngit-relay.sh",
-                relay_url
-            ));
-        }
-
-        // Give it a bit more time to stabilize
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
         Ok(Self {
             client,
             config,
             keys,
-            maintainer_keys,
-            recursive_maintainer_keys,
-            pr_author_keys,
-            fixture_cache: Arc::new(Mutex::new(HashMap::new())),
-            typed_fixture_cache: Arc::new(Mutex::new(HashMap::new())),
-        })
-    }
-
-    /// Create a keyed audit client whose relay connection is routed through a
-    /// caller-supplied proxy.
-    pub(crate) async fn new_with_keys_and_proxy(
-        relay_url: &str,
-        config: AuditConfig,
-        keys: Keys,
-        proxy: Proxy,
-    ) -> Result<Self> {
-        let maintainer_keys = Keys::generate();
-        let recursive_maintainer_keys = Keys::generate();
-        let pr_author_keys = Keys::generate();
-        let client = Client::builder()
-            .authenticator(SignerAuthenticator::new(keys.clone()))
-            .proxy(proxy)
-            .build();
-
-        client.add_relay(relay_url).await?;
-        client.connect().await;
-
-        let mut attempts = 0;
-        let mut connected = false;
-        while attempts < 50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let relays = client.relays().await;
-            connected = relays.values().any(|relay| relay.status().is_connected());
-            if connected {
-                break;
-            }
-
-            attempts += 1;
-        }
-
-        if !connected {
-            return Err(anyhow!("Failed to connect to relay at '{}'", relay_url));
-        }
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        Ok(Self {
-            client,
-            config,
-            keys,
-            maintainer_keys,
-            recursive_maintainer_keys,
-            pr_author_keys,
+            maintainer_keys: Keys::generate(),
+            recursive_maintainer_keys: Keys::generate(),
+            pr_author_keys: Keys::generate(),
             fixture_cache: Arc::new(Mutex::new(HashMap::new())),
             typed_fixture_cache: Arc::new(Mutex::new(HashMap::new())),
         })
