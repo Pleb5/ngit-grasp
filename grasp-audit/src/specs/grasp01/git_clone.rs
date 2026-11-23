@@ -167,104 +167,41 @@ impl GitCloneTests {
         .pass()
     }
 
-    /// Test clone URL format validation
-    ///
-    /// Spec: Line 32 of ../grasp/01.md
-    /// This test verifies:
-    /// 1. URLs follow the pattern http://domain/npub/identifier.git
-    /// 2. Invalid URLs are rejected properly
+    /// Verify the hosted fixture's canonical npub/identifier URL serves Git discovery.
     pub async fn test_clone_url_format(client: &AuditClient, relay_domain: &str) -> TestResult {
-        let test_name = "test_clone_url_format";
-        let ctx = TestContext::new(client);
-
-        // Create repository announcement
-        let repo = match ctx.get_fixture(FixtureKind::ValidRepoSent).await {
-            Ok(r) => r,
-            Err(e) => {
-                return TestResult::new(
-                    test_name,
-                    SpecRef::GitServeRepository,
-                    "Clone URL must follow correct format",
-                )
-                .fail(format!("Failed to create repo fixture: {}", e))
-            }
-        };
-
-        // Wait for repository creation
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        let repo_id = repo
-            .tags
-            .iter()
-            .find(|t| t.kind() == "d")
-            .and_then(|t| t.content())
-            .ok_or("Missing d tag")
-            .unwrap()
-            .to_string();
-
-        let npub = repo.pubkey.to_bech32().unwrap();
-
-        // Test valid URL format
-        let valid_url = format!(
-            "{}/{}/{}.git",
-            crate::client::http_base(relay_domain),
-            npub,
-            repo_id
-        );
-
-        // Verify URL contains expected components
-        if !valid_url.contains(&npub) {
-            return TestResult::new(
-                test_name,
-                SpecRef::GitServeRepository,
-                "Clone URL must follow correct format",
-            )
-            .fail("URL missing npub");
-        }
-
-        if !valid_url.contains(&format!("{}.git", repo_id)) {
-            return TestResult::new(
-                test_name,
-                SpecRef::GitServeRepository,
-                "Clone URL must follow correct format",
-            )
-            .fail("URL missing repository identifier");
-        }
-
-        // Test that invalid URL fails (wrong format)
-        let temp_base = std::env::temp_dir();
-        let clone_dir_name = format!("grasp-test-invalid-{}", uuid::Uuid::new_v4());
-        let clone_path = temp_base.join(&clone_dir_name);
-
-        // Ensure clean state
-        let _ = fs::remove_dir_all(&clone_path);
-
-        let invalid_url = format!("{}/invalid/path", crate::client::http_base(relay_domain));
-
-        let output = git_command()
-            .args(["clone", &invalid_url, clone_path.to_str().unwrap()])
-            .audit_output()
-            .unwrap();
-
-        // Cleanup after test
-        let _ = fs::remove_dir_all(&clone_path);
-
-        // Invalid URL should fail
-        if output.status.success() {
-            return TestResult::new(
-                test_name,
-                SpecRef::GitServeRepository,
-                "Clone URL must follow correct format",
-            )
-            .fail("Invalid URL was accepted (should have been rejected)");
-        }
-
         TestResult::new(
-            test_name,
+            "test_clone_url_format",
             SpecRef::GitServeRepository,
-            "Clone URL must follow correct format",
+            "MUST serve a Git repository at the canonical npub/identifier URL",
         )
-        .pass()
+        .run(|| async {
+            let repo = TestContext::new(client)
+                .get_fixture(FixtureKind::ValidRepoServed)
+                .await
+                .map_err(|e| e.to_string())?;
+            let repo_id = repo
+                .tags
+                .identifier()
+                .ok_or("Fixture announcement missing identifier")?;
+            let owner = repo.pubkey.to_bech32().map_err(|e| e.to_string())?;
+            let url = format!(
+                "{}/{owner}/{repo_id}.git/info/refs?service=git-upload-pack",
+                crate::client::http_base(relay_domain)
+            );
+            let response = crate::network::http_client()
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Git discovery at the canonical repository URL returned {}",
+                    response.status()
+                ));
+            }
+            read_capabilities(response).await.map(|_| ())
+        })
+        .await
     }
 
     /// Test that SHA1 capabilities are advertised in git-upload-pack
