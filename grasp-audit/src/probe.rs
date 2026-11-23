@@ -9,7 +9,7 @@ mod state;
 
 use crate::audit::AuditConfig;
 use crate::client::AuditClient;
-use crate::fixtures::{create_commit, init_local_repo, try_push};
+use crate::fixtures::{create_commit, init_local_repo};
 use crate::network::{http_client, NetworkMode, ServiceNetwork};
 use nostr_sdk::prelude::*;
 use std::time::{Duration, Instant};
@@ -390,6 +390,33 @@ impl WriteFixture {
     }
 }
 
+/// A service can take a moment to create the Git repository after accepting
+/// the announcement. Only a valid upload-pack response establishes readiness.
+async fn wait_for_repository(clone_url: &str, budget: Duration) -> Result<(), String> {
+    let http = http_client();
+    let url = format!("{clone_url}/info/refs?service=git-upload-pack");
+    tokio::time::timeout(budget, async {
+        loop {
+            let response = http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(format!("HTTP {}", response.status()));
+            }
+            let body = read_limited_body(response, MAX_GIT_ADVERTISEMENT_BYTES).await?;
+            return response::advertised_refs(&body).map(|_| ());
+        }
+    })
+    .await
+    .map_err(|_| "timeout waiting for Git repository initialization".to_string())?
+}
+
 /// Client-level fetches intentionally suppress per-relay errors. This probe
 /// needs the selected service's own subscription outcome, including timeouts.
 async fn fetch_service_events(
@@ -622,10 +649,14 @@ async fn probe_service(
     }
     let step1_start = Instant::now();
     let connect = AuditClient::new_with_keys(relay_url, config.clone(), keys.clone());
-    let client_result =
-        tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), connect)
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("overall timeout")));
+    let client_result = tokio::time::timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(timeout_secs)),
+        connect,
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("overall timeout")));
     let step1_ms = step1_start.elapsed().as_millis() as u64;
 
     let client = match client_result {
@@ -846,29 +877,13 @@ async fn probe_service(
                 );
             }
             let step4_start = Instant::now();
-            let poll_url = format!("{}/info/refs?service=git-upload-pack", fixture.clone_url);
-            let http_client = http_client();
-            // Cap the poll deadline at both 15s and the overall deadline
-            let poll_deadline = (Instant::now() + Duration::from_secs(15)).min(deadline);
-            let mut repo_ready = false;
-
-            loop {
-                if Instant::now() >= poll_deadline {
-                    break;
-                }
-                match http_client.get(&poll_url).send().await {
-                    Ok(resp) if resp.status().as_u16() != 404 => {
-                        repo_ready = true;
-                        break;
-                    }
-                    _ => {}
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-
+            let poll_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(timeout_secs.min(15)));
+            let initialized = wait_for_repository(&fixture.clone_url, poll_timeout).await;
             let step4_ms = step4_start.elapsed().as_millis() as u64;
 
-            if repo_ready {
+            if initialized.is_ok() {
                 checks.push(ProbeCheck {
                     name: ProbeCheckName::GitRepoInitialised.as_str(),
                     passed: true,
@@ -884,12 +899,12 @@ async fn probe_service(
                     skipped: false,
                     duration_ms: step4_ms,
                     detail: None,
-                    error: Some("timeout waiting for repo to be initialised (15s)".to_string()),
+                    error: initialized.err(),
                 });
                 written = None;
                 checks.push(skipped(
                     ProbeCheckName::GitPush,
-                    "git_repo_initialised timed out",
+                    "git_repo_initialised failed",
                 ));
             }
         }
@@ -909,7 +924,24 @@ async fn probe_service(
                 );
             }
             let step5_start = Instant::now();
-            let push_result = try_push(fixture.repo.path());
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(timeout_secs));
+            // Configure transport while the service network scope is active.
+            let mut command = crate::git_command();
+            command
+                .args(["push", "origin", "main"])
+                .current_dir(fixture.repo.path());
+            let push_result = tokio::task::spawn_blocking(move || {
+                crate::git_output::run_bounded(&mut command, budget, 1024 * 1024)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| {
+                result
+                    .map(|output| output.status.success())
+                    .map_err(|error| error.to_string())
+            });
             let step5_ms = step5_start.elapsed().as_millis() as u64;
 
             match push_result {
@@ -1207,6 +1239,41 @@ mod tests {
                 .finalize(&keys)
                 .unwrap();
             assert!(repository_identifier(&event).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_an_upload_pack_advertisement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let empty = "001e# service=git-upload-pack\n00000000";
+        for (responses, expected_error) in [
+            (vec![("404 Not Found", ""), ("200 OK", empty)], None),
+            (vec![("503 Service Unavailable", "")], Some("HTTP 503")),
+            (vec![("200 OK", "<html>ok</html>")], Some("Git packet")),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let clone_url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 1024];
+                    assert!(stream.read(&mut request).await.unwrap() > 0);
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+            });
+            let result = wait_for_repository(&clone_url, Duration::from_secs(3)).await;
+            match expected_error {
+                None => result.unwrap(),
+                Some(error) => assert!(result.unwrap_err().contains(error)),
+            }
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
