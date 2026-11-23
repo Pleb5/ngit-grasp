@@ -1,11 +1,18 @@
 [[ $NGIT_CI_TRIGGER == push ]] || { echo 'NIP-82 publication requires a tag push' >&2; exit 1; }
 mkdir -p dist
+copy_archive() {
+  local job=$1 archive="$release_package-$version-$2.tar.gz"
+  cp "${NGIT_CI_INPUTS:?}/$job/artifacts/release-archive/$archive" "dist/$archive"
+}
+copy_archive archive x86_64-unknown-linux-musl
 case "$release_package" in
   ngit-grasp) manifest=.ngit/release.yaml ;;
-  grasp-audit) manifest=.ngit/grasp-audit-release.yaml ;;
+  grasp-audit)
+    manifest=.ngit/grasp-audit-release.yaml
+    copy_archive linux-arm64 aarch64-unknown-linux-musl
+    copy_archive macos universal-apple-darwin
+    ;;
 esac
-archive="$release_package-$version-x86_64-unknown-linux-musl.tar.gz"
-cp "${NGIT_CI_INPUTS:?}/archive/artifacts/release-archive/$archive" "dist/$archive"
 if [[ $version == *-* ]]; then
   prerelease=${version#*-}
   channel=${prerelease%%[.+]*}

@@ -28,6 +28,7 @@ publication:
     - wss://relay.ditto.pub
     - wss://relay.dreamith.to
     - wss://relay.primal.net
+  add_application_platforms: true
   strict_metadata: true
 assets:
   # The signed kind-3063 event carries the archive's SHA-256. A separate
@@ -39,3 +40,14 @@ assets:
     platforms:
       - linux-x86_64
     variant: static-musl
+  - file: dist/grasp-audit-{version}-aarch64-unknown-linux-musl.tar.gz
+    mime: application/gzip
+    platforms:
+      - linux-aarch64
+    variant: static-musl
+  - file: dist/grasp-audit-{version}-universal-apple-darwin.tar.gz
+    mime: application/gzip
+    platforms:
+      - darwin-aarch64
+      - darwin-x86_64
+    variant: universal

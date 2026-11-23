@@ -86,7 +86,7 @@ in {
   checks.release-scripts = pkgs.runCommand "ngit-grasp-release-script-tests" {
     nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.pyyaml ])) pkgs.bash pkgs.git pkgs.coreutils ];
   } ''
-    python3 ${./release-tests.py} ${./.}
+    python3 ${./release-tests.py} ${./.} ${../../grasp-audit-release.yaml}
     touch "$out"
   '';
   checks.crates-toolchain = pkgs.runCommand "ngit-grasp-crates-toolchain-check" {} ''

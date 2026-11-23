@@ -65,16 +65,17 @@
 
           doCheck = false;
         };
-        releaseArchive = package: let inherit (package) pname version; in pkgs.runCommand "${pname}-release-archive" {
+        releaseArchive = target: package: let inherit (package) pname version; in pkgs.runCommand "${pname}-release-archive" {
           nativeBuildInputs = [ pkgs.gnutar pkgs.gzip ];
         } ''
-          archive="${pname}-${version}-${pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget}"
+          archive="${pname}-${version}-${target}"
           mkdir -p "$archive" "$out/release"
           cp ${package}/bin/${pname} "$archive/"
           cp ${./LICENSE} "$archive/LICENSE"
           tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
             -czf "$out/release/$archive.tar.gz" "$archive"
         '';
+        muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget;
         ci = import ./.ngit/nix/workflows {
           inherit pkgs referenceBlossomServer;
           blossomServer = if pkgs.stdenv.isLinux then ditto-blossom.packages.${system}.default else null;
@@ -162,8 +163,40 @@
           reference-blossom-fixture = referenceBlossomServer;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           static = staticBinary "ngit-grasp" ngitGraspVersion;
-          release-archive = releaseArchive self.packages.${system}.static;
-          grasp-audit-release-archive = releaseArchive (staticBinary "grasp-audit" auditVersion);
+          release-archive = releaseArchive muslTarget self.packages.${system}.static;
+          grasp-audit-release-archive = releaseArchive muslTarget (staticBinary "grasp-audit" auditVersion);
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          grasp-audit-arm64-release-archive = let
+            arm = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+            target = arm.stdenv.hostPlatform.rust.cargoShortTarget;
+            rust = pkgs.rust-bin.stable.latest.default.override { targets = [ target ]; };
+            # Cargo build scripts and proc macros run on the x86_64 builder.
+            # Scope the cross compiler and OpenSSL to the ARM target only.
+            binary = pkgs.rustPlatform.buildRustPackage {
+              pname = "grasp-audit";
+              version = auditVersion;
+              src = ./.;
+              cargoLock.lockFile = ./Cargo.lock;
+              nativeBuildInputs = [ rust ];
+              buildPhase = ''
+                ${rust}/bin/cargo build --release --offline --locked -p grasp-audit --target ${target}
+              '';
+              installPhase = ''
+                install -Dm755 target/${target}/release/grasp-audit "$out/bin/grasp-audit"
+              '';
+              env = {
+                RUSTC = "${rust}/bin/rustc";
+                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${arm.stdenv.cc}/bin/${target}-cc";
+                CC_aarch64_unknown_linux_musl = "${arm.stdenv.cc}/bin/${target}-cc";
+                AR_aarch64_unknown_linux_musl = "${arm.stdenv.cc.bintools}/bin/${target}-ar";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_STATIC = "1";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_LIB_DIR = "${pkgs.lib.getLib arm.openssl}/lib";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_INCLUDE_DIR = "${arm.openssl.dev}/include";
+              };
+              doCheck = false;
+              dontStrip = true; # native strip cannot process ARM objects
+            };
+          in releaseArchive target binary;
         };
       });
     in {

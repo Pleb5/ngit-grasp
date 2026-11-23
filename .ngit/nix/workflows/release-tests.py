@@ -12,6 +12,7 @@ import unittest
 import yaml
 
 SCRIPTS = Path(sys.argv.pop(1))
+AUDIT_MANIFEST = Path(sys.argv.pop(1))
 SHA = "a" * 40
 
 
@@ -86,12 +87,29 @@ esac''')
         self.env["NGIT_CI_REF"] = f"refs/tags/{tag}"
         (self.root / "grasp-audit").mkdir()
         (self.root / "grasp-audit/Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
-        archive = f"grasp-audit-{version}-x86_64-unknown-linux-musl.tar.gz"
-        (self.root / "inputs/archive/artifacts/release-archive" / archive).write_bytes(b"audit binary")
+        archives = {}
+        for job, target in [
+            ("archive", "x86_64-unknown-linux-musl"),
+            ("linux-arm64", "aarch64-unknown-linux-musl"),
+            ("macos", "universal-apple-darwin"),
+        ]:
+            archive = f"grasp-audit-{version}-{target}.tar.gz"
+            directory = self.root / "inputs" / job / "artifacts/release-archive"
+            directory.mkdir(parents=True, exist_ok=True)
+            self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)
+            self.assertFalse((self.root / "publish-args").exists())
+            archives[archive] = target.encode()
+            (directory / archive).write_bytes(archives[archive])
         result = self.run_script("publish-release.sh", "grasp-audit")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(list((self.root / "dist").iterdir()), [self.root / "dist" / archive])
-        self.assertEqual((self.root / "dist" / archive).read_bytes(), b"audit binary")
+        self.assertEqual({p.name: p.read_bytes() for p in (self.root / "dist").iterdir()}, archives)
+        with AUDIT_MANIFEST.open() as manifest_file:
+            manifest = yaml.safe_load(manifest_file)
+        self.assertEqual({asset["file"].format(version=version) for asset in manifest["assets"]},
+                         {f"dist/{name}" for name in archives})
+        platforms = {p for asset in manifest["assets"] for p in asset["platforms"]}
+        self.assertEqual(platforms, {"linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64"})
+        self.assertTrue(manifest["publication"]["add_application_platforms"])
         args = (self.root / "publish-args").read_text().splitlines()
         self.assertEqual(args[:3], ["release", "publish", version])
         for flag, expected in [("--manifest", ".ngit/grasp-audit-release.yaml"),

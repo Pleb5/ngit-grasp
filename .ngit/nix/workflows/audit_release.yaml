@@ -21,8 +21,24 @@ jobs:
     build: packages.x86_64-linux.grasp-audit-release-archive
     artifacts:
       release-archive: release
+  linux-arm64:
+    requirements:
+      resources:
+        memory-mib: {gte: 4096}
+    build: packages.x86_64-linux.grasp-audit-arm64-release-archive
+    artifacts:
+      release-archive: release
+  macos:
+    system: aarch64-darwin
+    requirements:
+      resources:
+        memory-mib: {gte: 8192}
+    steps:
+      - build
+    artifacts:
+      release-archive: release
   publish:
-    needs: [archive, tests]
+    needs: [archive, linux-arm64, macos, tests]
     steps:
       - tools: {build: packages.x86_64-linux.ci-publisher-tools}
       - publish

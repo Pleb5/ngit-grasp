@@ -22,6 +22,8 @@ in {
     audit_release = {
       tests.test = ci.auditTests;
       publish.publish = release.commands.publish-audit;
+    } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-darwin") {
+      macos.build = ci.auditMacArchive;
     };
     crates_release.publish.publish = release.commands.publish-crates;
     container_backfill = {

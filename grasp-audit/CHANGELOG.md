@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Binary release archives for Linux ARM64 (static musl) and macOS 11 or later
+  (one universal binary for Apple Silicon and Intel), alongside Linux x86-64.
+
 ### Changed
 
 - **Breaking CLI change.** Both `probe` and `audit` now take `--service`.

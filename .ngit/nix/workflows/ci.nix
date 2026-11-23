@@ -51,6 +51,20 @@ in {
     { name = "sources"; path = vendor; }
     { name = "openssl"; path = pkgs.openssl.dev; }
   ] ++ map (tool: { name = tool.name; path = tool; }) tools);
+  auditMacArchive = pkgs.writeShellApplication {
+    name = "build-audit-macos";
+    runtimeInputs = [
+      (pkgs.rust-bin.stable.latest.default.override {
+        targets = [ "aarch64-apple-darwin" "x86_64-apple-darwin" ];
+      })
+      pkgs.coreutils pkgs.gawk pkgs.gnutar pkgs.gzip
+    ];
+    runtimeEnv = {
+      AUDIT_CARGO_VENDOR = vendor;
+      AUDIT_VERSION = (builtins.fromTOML (builtins.readFile (src + "/grasp-audit/Cargo.toml"))).package.version;
+    };
+    text = builtins.readFile ./build-audit-macos.sh;
+  };
   auditTests = rust "audit-tests" "cargo test --locked --offline -p grasp-audit";
   commands = {
     format = command "format" "cargo fmt --all -- --check";
