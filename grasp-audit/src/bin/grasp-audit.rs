@@ -1,6 +1,6 @@
 //! GRASP Audit CLI Tool
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use grasp_audit::*;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ enum Commands {
     Probe {
         /// GRASP service host or URL. Bare hosts use TLS. Use http:// or ws:// for plaintext.
         #[arg(long, value_parser = parse_service)]
-        service: Option<String>,
+        service: String,
 
         /// Output machine-readable JSON
         #[arg(long, default_value_t = false)]
@@ -67,7 +67,7 @@ enum Commands {
         timeout: u64,
 
         /// Re-run every N seconds (watch mode)
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         watch: Option<u64>,
 
         #[command(flatten)]
@@ -155,7 +155,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Probe {
-            service,
+            service: relay,
             json,
             timeout,
             watch,
@@ -163,15 +163,6 @@ async fn main() -> Result<()> {
             create_repo,
             local,
         } => {
-            let relay = match service {
-                Some(relay) => relay,
-                None => {
-                    let mut command = Cli::command();
-                    let _ = command.find_subcommand_mut("probe").unwrap().print_help();
-                    println!();
-                    return Ok(());
-                }
-            };
             let keys = load_keys(&keys)?;
             let read_only = !create_repo;
             let overall_secs = watch.map_or(20, |interval| interval.min(20));
@@ -697,6 +688,32 @@ mod tests {
                 "{subcommand} accepted conflicting key sources"
             );
         }
+    }
+
+    #[test]
+    fn probe_requires_service_and_a_positive_watch_interval() {
+        for args in [
+            vec!["grasp-audit", "probe", "--json"],
+            vec![
+                "grasp-audit",
+                "probe",
+                "--service",
+                "example.org",
+                "--watch",
+                "0",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(Cli::try_parse_from([
+            "grasp-audit",
+            "probe",
+            "--service",
+            "example.org",
+            "--watch",
+            "1"
+        ])
+        .is_ok());
     }
 
     #[test]
