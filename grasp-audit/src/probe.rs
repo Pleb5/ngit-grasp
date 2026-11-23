@@ -41,6 +41,7 @@ fn expected_state_refs<'a>(
         .collect()
 }
 
+const MAX_ORIGIN_CANDIDATES: usize = 32;
 const MAX_NIP11_BODY_BYTES: usize = 256 * 1024;
 const MAX_GIT_ADVERTISEMENT_BYTES: usize = 1024 * 1024;
 
@@ -392,6 +393,31 @@ fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str() == right.host_str()
         && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Events arrive newest first. Inspect clone values without resolving or
+/// contacting any host until a local endpoint has been selected.
+fn origin_candidate<'a>(
+    mut events: impl Iterator<Item = &'a Event>,
+    origin: &reqwest::Url,
+) -> Option<(&'a Event, &'a str)> {
+    events.find_map(|event| {
+        event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "clone")
+            .flat_map(|tag| tag.as_slice().iter().skip(1))
+            .find(|value| {
+                reqwest::Url::parse(value).is_ok_and(|url| {
+                    same_origin(&url, origin)
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                })
+            })
+            .map(|value| (event, value.as_str()))
+    })
 }
 
 async fn probe_http_client(
@@ -1257,7 +1283,12 @@ pub async fn run_probe_with_options(
                 ProbeCheckName::ServesLatestAnnouncement
             );
         }
-        let filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(1);
+        let limit = if options.harden_network {
+            MAX_ORIGIN_CANDIDATES
+        } else {
+            1
+        };
+        let filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(limit);
         let existing = client
             .client()
             .fetch_events(filter)
@@ -1269,11 +1300,11 @@ pub async fn run_probe_with_options(
             .await
             .unwrap_or_default();
 
-        let found_event = existing.into_iter().next();
+        let mut candidates = existing.iter().take(limit).peekable();
 
         if read_only {
             // Explicit check: was an announcement found?
-            match &found_event {
+            match candidates.peek() {
                 Some(ev) => {
                     let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
                     let ann_id = ev
@@ -1314,9 +1345,24 @@ pub async fn run_probe_with_options(
             }
         }
 
-        // Now fetch refs from the found repo
-        match found_event {
-            Some(ev) => {
+        // Hardened availability checks need an advertised endpoint on this service.
+        let candidate = if options.harden_network {
+            reqwest::Url::parse(&http_base).ok().and_then(|origin| {
+                origin_candidate(candidates, &origin).map(|(ev, url)| (ev, Some(url)))
+            })
+        } else {
+            candidates.next().map(|ev| {
+                (
+                    ev,
+                    ev.tags
+                        .iter()
+                        .find(|tag| tag.kind() == "clone")
+                        .and_then(|tag| tag.content()),
+                )
+            })
+        };
+        match candidate {
+            Some((ev, advertised_url)) => {
                 let ann_npub = ev.pubkey.to_bech32().unwrap_or_else(|_| ev.pubkey.to_hex());
                 let ann_id = ev
                     .tags
@@ -1327,11 +1373,7 @@ pub async fn run_probe_with_options(
                     .to_string();
 
                 // Prefer the clone tag URL; fall back to constructing from relay
-                let fetch_url = ev
-                    .tags
-                    .iter()
-                    .find(|t| t.kind() == "clone")
-                    .and_then(|t| t.content())
+                let fetch_url = advertised_url
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("{}/{}/{}.git", http_base, ann_npub, ann_id));
 
@@ -1386,6 +1428,7 @@ pub async fn run_probe_with_options(
                 let step6_ms = step6_start.elapsed().as_millis() as u64;
 
                 // Capture body for git_refs_match_state if fetch succeeds
+                let endpoint_detail = options.harden_network.then_some(fetch_url);
                 let refs_body_fallback: Option<String> = match refs_result {
                     Ok(Ok(resp)) if resp.status().is_success() => {
                         let body = read_probe_body(
@@ -1406,7 +1449,7 @@ pub async fn run_probe_with_options(
                                     passed: true,
                                     skipped: false,
                                     duration_ms: step6_ms,
-                                    detail: None,
+                                    detail: endpoint_detail,
                                     error: None,
                                 });
                                 Some(body)
@@ -1417,7 +1460,7 @@ pub async fn run_probe_with_options(
                                     passed: false,
                                     skipped: false,
                                     duration_ms: step6_ms,
-                                    detail: None,
+                                    detail: endpoint_detail,
                                     error: Some(error),
                                 });
                                 None
@@ -1430,7 +1473,7 @@ pub async fn run_probe_with_options(
                             passed: false,
                             skipped: false,
                             duration_ms: step6_ms,
-                            detail: None,
+                            detail: endpoint_detail,
                             error: Some(format!("HTTP {}", resp.status())),
                         });
                         None
@@ -1441,7 +1484,7 @@ pub async fn run_probe_with_options(
                             passed: false,
                             skipped: false,
                             duration_ms: step6_ms,
-                            detail: None,
+                            detail: endpoint_detail,
                             error: Some(e.to_string()),
                         });
                         None
@@ -1452,7 +1495,7 @@ pub async fn run_probe_with_options(
                             passed: false,
                             skipped: false,
                             duration_ms: step6_ms,
-                            detail: None,
+                            detail: endpoint_detail,
                             error: Some("timeout".to_string()),
                         });
                         None
@@ -1511,6 +1554,11 @@ pub async fn run_probe_with_options(
                     }
                 }
             }
+            None if options.harden_network => {
+                let reason = "no eligible same-origin clone URL in sampled announcements";
+                checks.push(skipped(ProbeCheckName::GitFetchRefs, reason));
+                checks.push(skipped(ProbeCheckName::GitRefsMatchState, reason));
+            }
             None => {
                 // Not read-only (already handled above) but no repo found
                 checks.push(ProbeCheck {
@@ -1547,6 +1595,32 @@ pub async fn run_probe_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardened_selection_finds_advertised_local_clone_or_skips_mirrors() {
+        let origin = reqwest::Url::parse("https://local.example").unwrap();
+        let announcement = |urls: &[&str]| {
+            EventBuilder::new(Kind::GitRepoAnnouncement, "")
+                .tags([Tag::custom("clone", urls.iter().copied())])
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let mirror = announcement(&["https://external.example/repo.git"]);
+        let local = "https://local.example:443/repo.git";
+        let hosted = announcement(&[
+            "https://external.example/repo.git",
+            "https://local.example:444/repo.git",
+            "http://local.example/repo.git",
+            "https://local.example/repo.git?query",
+            "https://user@local.example/repo.git",
+            local,
+        ]);
+        assert!(origin_candidate([&mirror].into_iter(), &origin).is_none());
+        assert_eq!(
+            origin_candidate([&mirror, &hosted].into_iter(), &origin),
+            Some((&hosted, local))
+        );
+    }
 
     fn ref_state(keys: &Keys, timestamp: u64, branch: &str) -> Event {
         EventBuilder::new(Kind::RepoState, "")
