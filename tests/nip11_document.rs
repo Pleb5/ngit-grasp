@@ -71,7 +71,7 @@ async fn audit_rejects_oversized_nip11_before_scoring_fields() {
         "supported_grasps": ["GRASP-01", "GRASP-06"]
     }))
     .await;
-    let client = AuditClient::new(&relay.url(), AuditConfig::isolated())
+    let client = AuditClient::new(relay.url(), AuditConfig::isolated())
         .await
         .unwrap();
     let document = specs::Nip11DocumentTests::test_nip11_document_exists(&client).await;
