@@ -1,4 +1,6 @@
 # Use Apple's compiler, SDK and linker so both slices run outside Nix.
+# Keep the pinned Nix tools first and make Apple developer tools available to build scripts.
+export PATH="$PATH:/usr/bin:/bin"
 export SDKROOT
 SDKROOT=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 export CC=/usr/bin/clang CXX=/usr/bin/clang++
