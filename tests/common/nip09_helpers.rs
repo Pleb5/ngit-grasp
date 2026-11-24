@@ -693,8 +693,9 @@ pub async fn announcement_served_by_coordinate(
         .author(announcement.pubkey)
         .identifier(repo_id);
 
+    // These repo fixtures can publish untagged events. Send the coordinate filter verbatim.
     client
-        .query(filter)
+        .subscribe(vec![filter], None)
         .await
         .expect("query announcement by coordinate")
         .iter()
