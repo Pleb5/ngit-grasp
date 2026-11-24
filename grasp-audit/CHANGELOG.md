@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-23
+
 ### Added
 
 - Binary release archives for Linux ARM64 (static musl) and macOS 11 or later
