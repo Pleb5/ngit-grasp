@@ -27,7 +27,8 @@ nix develop -c cargo test  -p grasp-audit
 > (ngit-grasp's dev-dependencies use grasp-audit). It is co-located only because
 > the audit suite's release cadence is currently driven by ngit-grasp features.
 > It is structured to be split into its own crate/repo if an external consumer
-> ever starts driving its roadmap. Do **not** publish to crates.io yet.
+> ever starts driving its roadmap. Audit version tags publish the crate and ngit binaries
+> in independently retryable jobs.
 
 ## Stable Releases
 

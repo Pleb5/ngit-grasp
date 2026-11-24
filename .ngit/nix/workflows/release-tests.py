@@ -96,8 +96,10 @@ esac''')
         self.assertEqual(prep["jobs"]["macos"]["system"], "aarch64-darwin")
         publisher = workflow("audit_release.yaml")
         self.assertEqual(publisher["needs-workflows"], {"prep": "audit_release_prep.yaml"})
-        self.assertEqual(set(publisher["jobs"]), {"publish"})
-        self.assertEqual(publisher["jobs"]["publish"]["needs"], ["prep.ready"])
+        self.assertEqual(set(publisher["jobs"]), {"publish", "publish-crates"})
+        for job, secret in [("publish", "NGIT_PUBLISHER_NBUNKSEC"), ("publish-crates", "CARGO_REGISTRY_TOKEN")]:
+            self.assertEqual(publisher["jobs"][job]["needs"], ["prep.ready"])
+            self.assertEqual(publisher["jobs"][job]["secrets"], [secret])
 
     def test_audit_publishes_only_its_archive_and_manifest(self):
         version = "0.3.0-rc.1"
@@ -158,6 +160,33 @@ esac''')
         for flag, expected in [("--manifest", ".ngit/grasp-audit-release.yaml"),
                                ("--tag", tag), ("--channel", "rc"), ("--commit", SHA)]:
             self.assertEqual(args[args.index(flag) + 1], expected)
+
+        self.env.update(NGIT_CI_TRIGGER="manual", NGIT_CI_WORKFLOW_PATH=".ngit/nix/workflows/audit_release.yaml")
+        retry = self.run_script("publish-release.sh", "grasp-audit")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_audit_crate_push_and_job_retry(self):
+        self.env.update(NGIT_CI_REF="refs/tags/grasp-audit-v0.3.0",
+                        NGIT_CI_WORKFLOW_PATH=".ngit/nix/workflows/audit_release.yaml")
+        (self.root / "grasp-audit").mkdir()
+        (self.root / "grasp-audit/Cargo.toml").write_text('[package]\nversion = "0.3.0"\n')
+        args = self.root / "publish-args"
+        for trigger in ("push", "manual"):
+            self.env["NGIT_CI_TRIGGER"] = trigger
+            result = self.run_script("publish-crates.sh", "grasp-audit")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(args.read_text().splitlines(),
+                             ["publish", "--locked", "--registry", "crates-io", "--package", "grasp-audit"])
+            args.unlink()
+        for override in ({"TEST_TAG_SHA": "b" * 40}, {"NGIT_CI_REF": "refs/tags/v0.3.0"},
+                         {"NGIT_CI_REF": "refs/tags/grasp-audit-v0.4.0"}, {"NGIT_CI_REF_TYPE": "branch"},
+                         {"NGIT_CI_WORKFLOW_PATH": ".ngit/nix/workflows/container_backfill.yaml"}):
+            with self.subTest(override=override):
+                old = self.env.copy()
+                self.env.update(override)
+                self.assertNotEqual(self.run_script("publish-crates.sh", "grasp-audit").returncode, 0)
+                self.assertFalse(args.exists())
+                self.env = old
 
     def test_publishers_reject_the_other_namespace(self):
         self.assertNotEqual(self.run_script("publish-release.sh", "grasp-audit").returncode, 0)

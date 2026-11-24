@@ -73,6 +73,8 @@ in {
         python3 ${./audit-archives.py} verify
       '' + builtins.readFile ./publish-release.sh;
     };
+    publish-audit-crates = cratesCommand "grasp-audit-publish-crates"
+      (packageContext "grasp-audit" + builtins.readFile ./publish-crates.sh);
     publish-crates = cratesCommand "ngit-grasp-publish-crates"
       (context + builtins.readFile ./publish-crates.sh);
   };

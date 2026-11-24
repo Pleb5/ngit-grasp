@@ -144,7 +144,9 @@ For example, `grasp-audit-v0.3.0-rc.1` selects the audit workflow and its
    --summary "GRASP service health and compliance checks" --platform linux-x86_64
    --license MIT` for a new application. Verify the linked identifier and
    owner with `ngit release app list --linked --json`. CI uses the same
-   `NGIT_PUBLISHER_NBUNKSEC` secret as the relay release.
+   `NGIT_PUBLISHER_NBUNKSEC` secret as the relay release. Configure the
+   repository's `CARGO_REGISTRY_TOKEN` with publish access to both workspace
+   crates, since both workflows use that secret.
 2. Set the version in `grasp-audit/Cargo.toml`, update the workspace
    `Cargo.lock`, and move the audit changelog’s Unreleased entries into a
    `## [<version>] - YYYY-MM-DD` section. Commit those changes.
@@ -180,3 +182,15 @@ retained prep for that commit. It checks the remote tag, crate version,
 prepared commit and digest of each archive before publishing through NIP-82.
 If the candidate changes or its retained artifacts expire, repeat manual prep
 on the intended commit before tagging it.
+
+The tag starts two jobs after `prep.ready`. Job `publish` publishes the ngit
+binaries and job `publish-crates` publishes the tagged `grasp-audit` crate to
+crates.io. After the workflow concludes, retry just the failed job using the
+audit release workflow result from `ngit ci status <tag> --json`:
+
+```bash
+ngit ci rerun "$coordinator_npub" "$release_result" --job publish-crates
+ngit ci status "$tag" --watch
+```
+
+Use `--job publish` for the ngit publisher.

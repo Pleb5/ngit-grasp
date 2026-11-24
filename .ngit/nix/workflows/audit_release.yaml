@@ -1,6 +1,6 @@
 version: 1
 system: x86_64-linux
-name: grasp-audit binary release
+name: grasp-audit release
 reuse: never
 on:
   push:
@@ -14,3 +14,12 @@ jobs:
       - tools: {build: packages.x86_64-linux.ci-publisher-tools}
       - publish
     secrets: [NGIT_PUBLISHER_NBUNKSEC]
+  publish-crates:
+    needs: [prep.ready]
+    requirements:
+      resources:
+        memory-mib: {gte: 4096}
+    steps:
+      - tools: {build: packages.x86_64-linux.ci-publisher-tools}
+      - publish
+    secrets: [CARGO_REGISTRY_TOKEN]

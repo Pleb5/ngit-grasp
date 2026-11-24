@@ -19,7 +19,10 @@ repo=nostr://npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/rel
 timeout 60 git fetch --no-tags --depth=1 "$repo" "$NGIT_CI_REF:$NGIT_CI_REF"
 release_revision=$(git rev-parse "$NGIT_CI_REF^{commit}")
 [[ $release_revision =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid release revision' >&2; exit 1; }
-if [[ $NGIT_CI_TRIGGER == push ]]; then
+# A job rerun carries a manual trigger. Audit publication still requires the
+# exact tagged checkout, including when just one publisher is retried.
+if [[ $NGIT_CI_TRIGGER == push || ( $release_package == grasp-audit &&
+      ${NGIT_CI_WORKFLOW_PATH:-} == .ngit/nix/workflows/audit_release.yaml ) ]]; then
   [[ $release_revision == "$NGIT_CI_COMMIT_SHA" ]] || {
     echo 'Release tag differs from allocated commit' >&2; exit 1;
   }

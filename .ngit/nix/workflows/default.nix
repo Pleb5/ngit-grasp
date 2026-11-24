@@ -20,6 +20,7 @@ in {
       publish-release.publish = release.commands.publish-release;
     };
     audit_release.publish.publish = release.commands.publish-audit;
+    audit_release.publish-crates.publish = release.commands.publish-audit-crates;
     audit_release_prep = {
       tests.test = ci.auditTests;
       ready.collect = release.commands.prepare-audit;

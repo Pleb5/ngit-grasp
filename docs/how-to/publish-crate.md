@@ -3,11 +3,10 @@
 The native Nix workflow `.ngit/nix/workflows/crates_release.yaml` publishes
 `ngit-grasp` after the existing formatting, lint and test steps pass for a `v*` tag push. The tag must exactly match `v` followed by the
 package version in `Cargo.toml`, including any prerelease suffix. Branch pushes
-and pull requests do not publish crates. The unpublished `grasp-audit` workspace
-member is not selected for publication.
+and pull requests do not publish crates. For the audit crate, see the [audit release procedure](publish-release.md#publish-grasp-audit).
 
 Configure the repository's `CARGO_REGISTRY_TOKEN` secret in ngit-ci with a
-crates.io token scoped to publishing `ngit-grasp`. The token is supplied as
+crates.io token scoped to publishing `ngit-grasp` and `grasp-audit`. The token is supplied as
 `$NGIT_CI_SECRETS_DIR/CARGO_REGISTRY_TOKEN` only to the publication command; Cargo
 does not write a login credential file.
 

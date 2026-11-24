@@ -1,4 +1,4 @@
-[[ $NGIT_CI_TRIGGER == push ]] || { echo 'NIP-82 publication requires a tag push' >&2; exit 1; }
+[[ $NGIT_CI_TRIGGER == push || $release_package == grasp-audit ]] || { echo 'NIP-82 publication requires a tag push' >&2; exit 1; }
 mkdir -p dist
 case "$release_package" in
   ngit-grasp)
