@@ -23,7 +23,9 @@ use crate::common::port::{self, PortReservation};
 
 /// How long to wait for the spawned ngit-grasp subprocess to handle HTTP
 /// requests before giving up on a single attempt.
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
+// The native macOS release job starts a freshly linked debug relay in a VM.
+// Keep probing immediately, but allow that first launch a longer deadline.
+const READY_TIMEOUT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 5 });
 /// How often to retry the HTTP probe while waiting for readiness.
 const READY_POLL: Duration = Duration::from_millis(100);
 /// Per-attempt timeout for the HTTP readiness probe once TCP connects.
