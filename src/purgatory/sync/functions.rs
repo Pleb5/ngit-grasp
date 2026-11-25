@@ -596,6 +596,18 @@ pub async fn sync_identifier<C: SyncContext + ?Sized>(
                 }
                 let outcome =
                     sync_identifier_from_urls(ctx, identifier, wave_urls, throttle_manager).await;
+                if outcome.attempted_urls.is_empty() {
+                    // Nothing could be attempted (no local target repository,
+                    // repository data unavailable, or no fetchable URL). The
+                    // next selection would return the same untried URL, so
+                    // retrying here would spin without ever yielding. Leave
+                    // it to the sync queue's backoff instead.
+                    debug!(
+                        identifier = %identifier,
+                        "No URL could be attempted - deferring to backoff"
+                    );
+                    break;
+                }
                 tried_urls.extend(outcome.attempted_urls);
 
                 // Check if sync is now complete
@@ -1307,6 +1319,52 @@ mod tests {
             mock.current_needed_oids().is_empty(),
             "Expected all OIDs to be fetched"
         );
+    }
+
+    /// Events for a repository this relay does not host leave no local
+    /// repository to fetch into, so no URL is attempted. The selection loop
+    /// must return for backoff instead of re-selecting the same untried URL
+    /// forever (which pinned a core per identifier in production).
+    #[test]
+    fn sync_identifier_returns_when_no_url_can_be_attempted() {
+        let mock = Arc::new(
+            MockSyncContext::new()
+                .with_urls(&[
+                    "https://server1.com/repo.git",
+                    "https://server2.com/repo.git",
+                ])
+                .with_needed_oids(&["abc123"])
+                .with_pending_events(true)
+                .without_target_repo(),
+        );
+
+        let throttle_manager = Arc::new(ThrottleManager::new(5, 100));
+        let naughty_list = NaughtyListTracker::with_defaults();
+
+        // The spin never yields and starves a tokio timer, so run the sync on
+        // its own runtime and wait on a plain channel for the test to fail
+        // rather than hang.
+        let task_mock = mock.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let complete = runtime.block_on(sync_identifier(
+                task_mock.as_ref(),
+                "test-repo",
+                &throttle_manager,
+                &naughty_list,
+            ));
+            let _ = tx.send(complete);
+        });
+        let complete = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("sync_identifier must not spin when no URL can be attempted");
+
+        assert!(!complete, "Events remain, so sync is incomplete");
+        assert!(mock.fetch_log().is_empty(), "Nothing can be fetched");
     }
 
     #[tokio::test]

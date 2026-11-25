@@ -2244,6 +2244,12 @@ pub mod mock {
             self
         }
 
+        /// Model an identifier with no local repository to fetch into.
+        pub fn without_target_repo(mut self) -> Self {
+            self.target_repo_path = None;
+            self
+        }
+
         /// Configure whether there are pending events.
         pub fn with_pending_events(self, has_pending: bool) -> Self {
             *self.has_pending.write().unwrap() = has_pending;
