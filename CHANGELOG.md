@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the configured request limit. This applies to ordinary repositories and
   GRASP-06 `/prs/` pushes. For chunked uploads, the relay checks the size as
   bytes arrive.
+- Stop the purgatory sync loop spinning on events for repositories with no
+  local copy. URL selection returned the same untried URL forever without
+  yielding, so each such identifier pinned a runtime worker and never backed
+  off; on one relay this held about five cores busy for weeks. Such
+  identifiers now return to the sync queue's backoff.
 
 ## [3.1.1] - 2026-11-04
 
