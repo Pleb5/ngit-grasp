@@ -1,5 +1,6 @@
 """Exercise release guards and fan-in without network or publishing effects."""
 import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -65,6 +67,61 @@ esac''')
         self.assertIn("--commit\n" + SHA, args)
         self.assertIn("--channel\nmain", args)
         self.assertNotIn("private-", args)
+
+    def test_docs_job_consumes_success_and_retries_only_the_tagged_checkout(self):
+        workflow = yaml.load((SCRIPTS / "release.yaml").read_text(), Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["update-docs"]
+        self.assertEqual(job["needs"], ["publish-release"])
+        self.assertEqual(job["inputs"], [])
+        self.assertEqual(job["secrets"], ["NGIT_PUBLISHER_NBUNKSEC"])
+        self.env.update(NGIT_CI_TRIGGER="manual", NGIT_CI_JOB_ID="update-docs",
+                        NGIT_CI_WORKFLOW_PATH=".ngit/nix/workflows/release.yaml")
+        command = "release_package=ngit-grasp\n" + (SCRIPTS / "release-context.sh").read_text()
+        def check():
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", command], cwd=self.root,
+                                  env=self.env, capture_output=True).returncode
+        self.assertEqual(check(), 0)
+        self.env["TEST_TAG_SHA"] = "b" * 40
+        self.assertNotEqual(check(), 0)
+        self.env.pop("TEST_TAG_SHA")
+        self.env["NGIT_CI_JOB_ID"] = "publish-release"
+        self.assertNotEqual(check(), 0)
+
+    def test_docs_promotion_and_retry(self):
+        spec = importlib.util.spec_from_file_location("docs", SCRIPTS / "update-docs.py")
+        docs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(docs)
+        fixture = self.root / "docs-fixture"
+        git = shutil.which("git")
+        subprocess.run([git, "init", "-q", "-b", "main", fixture], check=True)
+        stable = {"version": "3.0.0", "commit": "b" * 40, "operator_docs": {"ref": "v3.0.0", "commit": "b" * 40}}
+        lock = {"sources": {"ngit-grasp": {"stable": stable}, "other": {"stable": {}}}}
+        (fixture / "sources.lock.json").write_text(json.dumps(lock))
+        subprocess.run([git, "add", "."], cwd=fixture, check=True)
+        subprocess.run([git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-qm", "Seed docs"], cwd=fixture, check=True)
+        remote = self.root / "docs.git"
+        subprocess.run([git, "clone", "--quiet", "--bare", fixture, remote], check=True)
+        destination = lock["sources"]["ngit-grasp"]["stable"]
+        destination.update(version="3.0.1", commit=SHA, operator_docs={"ref": "v3.0.1", "commit": SHA})
+        (self.root / "expected.json").write_text(json.dumps(lock))
+        self.mock("npm", 'case "$2" in docs:sync:ngit-grasp) cp "$FIXTURE/expected.json" sources.lock.json;; esac')
+        self.mock("ngit", 'echo login >> "$FIXTURE/logins"')
+        (self.root / "bin/git").unlink()  # Exercise real local fast-forward pushes.
+        with patch.object(docs, "REPOSITORY", str(remote)), patch.dict(os.environ, FIXTURE=str(self.root), PATH=self.env["PATH"]):
+            for name in ["first", "retry"]:
+                work = self.root / name
+                work.mkdir()
+                docs.promote("3.0.1", SHA, work, self.root / "secrets")
+            self.assertEqual((self.root / "logins").read_text().splitlines(), ["login"])
+            self.assertEqual(json.loads(subprocess.check_output([git, "show", "main:sources.lock.json"], cwd=remote)), lock)
+            lock["sources"]["other"]["stable"]["unexpected"] = True
+            (self.root / "expected.json").write_text(json.dumps(lock))
+            work = self.root / "wrong-source"
+            work.mkdir()
+            with self.assertRaisesRegex(ValueError, "another documentation source"):
+                docs.promote("3.0.1", SHA, work, self.root / "secrets")
+            self.assertEqual((self.root / "logins").read_text().splitlines(), ["login"])
 
     def test_tag_pushes_select_exactly_one_product(self):
         tag_filters = {}

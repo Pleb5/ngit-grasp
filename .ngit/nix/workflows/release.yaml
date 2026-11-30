@@ -74,3 +74,12 @@ jobs:
       - publish
     needs: [archive, verify-container]
     secrets: [NGIT_PUBLISHER_NBUNKSEC]
+  update-docs:
+    needs: [publish-release]
+    inputs: []
+    requirements:
+      resources:
+        memory-mib: {gte: 4096}
+        scratch-mib: {gte: 8192}
+    concurrency: {group: ngit-docs-release, cancel-in-progress: false}
+    secrets: [NGIT_PUBLISHER_NBUNKSEC]

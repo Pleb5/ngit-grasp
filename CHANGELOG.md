@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Stable relay releases update the generated ngit-docs reference and operator guides after binary publication.
+
 ### Fixed
 
 - Return HTTP 413 before reading a Git push whose `Content-Length` exceeds

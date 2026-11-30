@@ -14,6 +14,7 @@ in {
     rust_ci.rust = ci.commands;
     container_deployment.container-deployment.test = ci.container;
     release = {
+      update-docs = release.commands.update-docs;
       container.build = release.commands.release-container;
       publish-container.publish = release.commands.publish-container;
       verify-container.verify = release.commands.verify-container;

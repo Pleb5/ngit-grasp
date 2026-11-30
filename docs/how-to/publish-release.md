@@ -101,6 +101,20 @@ Git servers: inspect any partial failure and finish only the missing updates.
 `stable` tracks the latest stable release commit, not subsequent development or
 documentation commits on `master`. Prerelease tags do not advance `stable`.
 
+## Update ngit-docs
+
+After relay binary publication, the `update-docs` job uses the release
+publisher to advance the stable relay reference and operator guides in
+`ngit-docs`. The publisher must have maintainer access to that repository.
+The job imports the exact final tag, builds the nsite, verifies both pins,
+and pushes the generated changes to docs `main`. The docs site's own CI
+publishes that commit. Prerelease and grasp-audit tags leave the relay
+reference unchanged.
+
+If docs main advances during validation, rerun `update-docs` on the relay
+release result. A retry preserves a reviewed operator-docs pin for the
+same release and skips a newer stable import.
+
 ## Manual container backfill
 
 Replay `.ngit/nix/workflows/container_backfill.yaml` from a commit containing
