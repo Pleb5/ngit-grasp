@@ -59,7 +59,7 @@ in {
     verify-container = containerCommand "ngit-grasp-verify-container" ''
       scripts/verify-published-container.sh "$version"
     '';
-    update-docs = command "ngit-grasp-update-docs" [ pkgs.nodejs pkgs.nix pkgs.cacert ] ''
+    update-docs = command "ngit-grasp-update-docs" [ pkgs.nodejs pkgs.nix pkgs.bash pkgs.diffutils pkgs.cacert ] ''
       exec python3 ${./update-docs.py}
     '';
     publish-container = command "ngit-grasp-publish-container" [] (builtins.readFile ./publish-container.sh);
