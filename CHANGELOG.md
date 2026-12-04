@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   archive settings remain available as deprecated aliases. See the
   [migration table](docs/reference/configuration.md#grasp-05-mirror-configuration).
 - Stable relay releases update the generated ngit-docs reference and operator guides after binary publication.
+- Refresh the workspace dependencies, including Nostr, Tokio, Hyper and rustls.
 
 ### Fixed
 

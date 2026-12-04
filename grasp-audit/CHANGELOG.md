@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Update the Nostr SDK minimum to 0.45.7 and refresh the audit CLI's locked dependencies.
+
 ## [0.3.0] - 2026-11-23
 
 ### Added
