@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 26.05 is the last Nixpkgs release that supports Intel macOS.
+    nixpkgs-intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -17,13 +19,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     release-ngit = {
-      url = "git+https://relay.ngit.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit.git?rev=31e48be58ee3fa2e3c56b1df68b6358c385d5e91&allRefs=1";
+      url = "git+https://relay.ngit.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit.git?rev=2a19ffadb6320cea4f34c6a240c551219642fcb7&allRefs=1";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.nixpkgs-intel-darwin.follows = "nixpkgs-intel-darwin";
       inputs.rust-overlay.follows = "rust-overlay";
+      inputs.crane.follows = "crane";
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, release-ngit, crane, ditto-blossom, reference-blossom }:
+  outputs = { self, nixpkgs, nixpkgs-intel-darwin, rust-overlay, release-ngit, crane, ditto-blossom, reference-blossom }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-linux" "x86_64-linux" "aarch64-darwin" "x86_64-darwin"
@@ -38,11 +42,18 @@
       perSystem = forAllSystems (system:
       let
         overlays = [ (import rust-overlay) ];
-        pkgs = import nixpkgs { inherit system overlays; };
+        packageSet = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
+        pkgs = import packageSet { inherit system overlays; };
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" ];
         };
+        dittoBlossomServer = if pkgs.stdenv.hostPlatform.isLinux then
+          ditto-blossom.packages.${system}.default.overrideAttrs (old: {
+            # Nixpkgs uses system SQLite for the fixture's rusqlite dependency.
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
+          }) else null;
         referenceBlossomServer = if system == "x86_64-linux" then
           reference-blossom.packages.${system}.default.overrideAttrs (old: {
             # Fixture-only: let the kernel choose a port, with no bind/rebind race.
@@ -78,7 +89,7 @@
         muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget;
         ci = import ./.ngit/nix/workflows {
           inherit pkgs referenceBlossomServer;
-          blossomServer = if pkgs.stdenv.isLinux then ditto-blossom.packages.${system}.default else null;
+          blossomServer = dittoBlossomServer;
           rustToolchain = pkgs.rust-bin.stable.latest.default;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
           src = self;
@@ -96,7 +107,7 @@
           buildInputs = with pkgs; [ rustToolchain pkg-config openssl git gitlint ];
 
           REFERENCE_BLOSSOM_BIN = if referenceBlossomServer != null then "${referenceBlossomServer}/bin/blossom-server" else "";
-          DITTO_BLOSSOM_BIN = if pkgs.stdenv.isLinux then "${ditto-blossom.packages.${system}.default}/bin/ditto-blossom" else "";
+          DITTO_BLOSSOM_BIN = if dittoBlossomServer != null then "${dittoBlossomServer}/bin/ditto-blossom" else "";
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
           shellHook = ''

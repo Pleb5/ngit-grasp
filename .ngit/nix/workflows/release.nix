@@ -84,14 +84,12 @@ in {
   checks.release-cli = pkgs.runCommand "ngit-grasp-release-cli-check" {
     nativeBuildInputs = [ ngit ];
   } ''
-    ngit release publish --help > release.txt
-    for option in --nbunksec-file --manifest --channel --tag --commit --released-at --repo-relay-only; do
-      grep -q -- "$option" release.txt
-    done
-    ngit container publish --help > container.txt
-    for option in --nbunksec-file --manifest --defaults --repo-relay-only; do
-      grep -q -- "$option" container.txt
-    done
+    # Parse the publisher invocations. A trailing --help exits before signing.
+    ngit release publish 1.0.0 --repo origin --manifest .ngit/release.yaml \
+      --channel main --tag v1.0.0 --commit 0000000000000000000000000000000000000000 \
+      --released-at 1 --nbunksec-file unused --defaults --repo-relay-only --json --help >/dev/null
+    ngit container publish ngit-grasp --repo origin --manifest .ngit/containers.yaml \
+      --nbunksec-file unused --defaults --repo-relay-only --json --help >/dev/null
     mkdir -p "$out"
     ln -s ${ngit} "$out/ngit"
   '';

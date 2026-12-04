@@ -1366,13 +1366,9 @@ impl Config {
         {
             return Some("/");
         }
-        request_path.strip_prefix(&self.base_path).and_then(|rest| {
-            if rest.starts_with('/') {
-                Some(rest)
-            } else {
-                None
-            }
-        })
+        request_path
+            .strip_prefix(&self.base_path)
+            .filter(|rest| rest.starts_with('/'))
     }
 
     /// Prefix one root-relative application route with the public mount path.

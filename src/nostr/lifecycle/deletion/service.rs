@@ -212,10 +212,7 @@ impl DeletionService {
             .as_secs()
             .checked_add(lifetime)
             .ok_or_else(|| anyhow::anyhow!("deletion-request retention deadline overflow"))?;
-        if now.as_secs() >= deadline {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(now.as_secs() >= deadline)
     }
 
     fn winner_order(
