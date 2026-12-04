@@ -620,7 +620,7 @@ async fn newer_addressable_event_survives_a_tag_deletion() {
     let repo_coord = announcement_coordinate(&announcement, &repo_id);
 
     // Build the addressable coordinate under test: `30078:<pubkey>:<d>`.
-    let addr_d = format!("note-{}", &repo_id);
+    let addr_d = format!("note-{repo_id}");
     let addr_coord = format!(
         "{}:{}:{}",
         ADDRESSABLE_KIND,
