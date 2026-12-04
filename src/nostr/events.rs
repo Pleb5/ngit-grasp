@@ -579,14 +579,14 @@ pub fn validate_identifier(identifier: &str) -> Result<(), String> {
 ///
 /// Returns:
 /// - Accept: Announcement lists our service (GRASP-01) AND matches repository whitelist (if enabled)
-/// - AcceptArchive: Announcement matches archive config (GRASP-05)
+/// - AcceptArchive: Announcement matches mirror config (GRASP-05)
 /// - Reject: Validation failed
 ///
 /// Blacklist takes precedence over all whitelists:
 /// - If blacklisted, always reject with specific reason (npub/identifier/npub+identifier)
 ///
 /// When archive_read_only is true:
-/// - ONLY accept announcements matching archive whitelist/all
+/// - ONLY accept announcements matching mirror whitelist/all
 /// - REJECT announcements listing our service but not in whitelist (read-only sync mode)
 ///
 /// When repository_whitelist is set:
@@ -652,13 +652,13 @@ pub fn validate_announcement(
         return AnnouncementResult::Accept;
     }
 
-    // GRASP-05: Archive mode - accept if announcement matches whitelist
+    // GRASP-05: Mirror mode - accept if announcement matches whitelist
     if archive_config.matches(&npub, &announcement.identifier) {
         return AnnouncementResult::AcceptArchive;
     }
 
-    // GRASP-05: Archive mode - accept if announcement lists any configured GRASP service in clone URLs
-    // Only check clone URLs (not relays) since we're archiving from OTHER services
+    // GRASP-05: Mirror mode - accept if announcement lists any configured GRASP service in clone URLs
+    // Only check clone URLs (not relays) since we're mirroring from OTHER services
     // Check if announcement matches any configured GRASP service domains
     if archive_config
         .grasp_services
@@ -671,13 +671,13 @@ pub fn validate_announcement(
     // Reject with appropriate error message
     if archive_config.read_only {
         AnnouncementResult::Reject(format!(
-            "Archive read-only mode: announcement must match archive whitelist. \
+            "Mirror read-only mode: announcement must match mirror whitelist. \
              Repository {}/{} not in whitelist",
             npub, announcement.identifier
         ))
     } else {
         AnnouncementResult::Reject(format!(
-            "Announcement must list service in both 'clone' and 'relays' tags, or match archive whitelist. \
+            "Announcement must list service in both 'clone' and 'relays' tags, or match mirror whitelist. \
              Found clone URLs: {:?}, relays: {:?}",
             announcement.clone_urls, announcement.relays
         ))
@@ -1708,6 +1708,49 @@ mod tests {
 
         let result = validate_announcement(&event, &config);
         assert!(matches!(result, AnnouncementResult::Reject(_)));
+    }
+
+    #[test]
+    fn alongside_mirrors_do_not_bypass_hosting_whitelist() {
+        use crate::config::Config;
+        use crate::nostr::policy::AnnouncementResult;
+
+        let keys = create_test_keys();
+        let config = Config {
+            domain: "local.example".into(),
+            repository_whitelist: "hosted".into(),
+            archive_whitelist: "upstream".into(),
+            archive_read_only: Some(false),
+            ..Config::for_testing()
+        };
+        for (repo, domain, expected) in [
+            ("hosted", "local.example", AnnouncementResult::Accept),
+            (
+                "upstream",
+                "other.example",
+                AnnouncementResult::AcceptArchive,
+            ),
+        ] {
+            let event = create_announcement_event(
+                &keys,
+                repo,
+                vec![&format!("https://{domain}/owner/{repo}.git")],
+                vec![&format!("wss://{domain}")],
+            );
+            assert_eq!(validate_announcement(&event, &config), expected);
+        }
+        for (repo, domain) in [("upstream", "local.example"), ("hosted", "other.example")] {
+            let event = create_announcement_event(
+                &keys,
+                repo,
+                vec![&format!("https://{domain}/owner/{repo}.git")],
+                vec![&format!("wss://{domain}")],
+            );
+            assert!(matches!(
+                validate_announcement(&event, &config),
+                AnnouncementResult::Reject(_)
+            ));
+        }
     }
 
     #[test]

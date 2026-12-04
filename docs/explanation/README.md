@@ -203,16 +203,16 @@ runtime settings, or quota features
 
 ---
 
-### [GRASP-05 Archive Mode](grasp-05-archive.md)
-**Read-only mirroring of repositories**
+### [GRASP-05 Repository Mirroring](grasp-05-repository-mirroring.md)
+**Dedicated mirrors and mirrors on existing hosts**
 
 **Topics:**
-- Archive whitelist configuration
-- Archive-all mode
-- Read-only mode defaults
-- Use cases for backup/mirror relays
+- Mirror whitelist configuration
+- Mirror-all mode
+- Dedicated mirrors and mirroring alongside hosting
+- Use cases for mirror relays
 
-**Read when:** You want to understand how to run an archive/backup relay
+**Read when:** You want to understand how to run a mirror
 
 ---
 

@@ -116,9 +116,9 @@ fn build_policy_for_history_regression(
         "ngit-grasp-test",
         "--domain",
         "test.example.com",
-        "--archive-all",
-        "--archive-read-only",
-        "false",
+        "--mirror-all",
+        "--mirror-mode",
+        "alongside",
     ]);
     let purgatory = Arc::new(Purgatory::new(git_data_path.to_path_buf()));
 

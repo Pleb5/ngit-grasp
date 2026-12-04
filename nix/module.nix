@@ -24,8 +24,16 @@ let
   relayOwnerNsecCredential = "relay_owner_nsec";
 
   # Per-instance options
-  instanceOptions = { name, ... }: {
+  instanceOptions = { name, config, options, ... }: {
+    imports = [
+      ./legacy-mirror-selectors.nix
+      (mkChangedOptionModule [ "archiveReadOnly" ] [ "mirrorMode" ] (cfg:
+        mkIf (cfg.archiveReadOnly != null) (mkOverride options.archiveReadOnly.highestPrio
+          (if cfg.archiveReadOnly then "only" else "alongside"))))
+    ];
     options = {
+      warnings = mkOption { type = types.listOf types.str; default = [ ]; internal = true; };
+
       enable = mkEnableOption "this ngit-grasp instance";
 
       blossomProxyUrl = mkOption {
@@ -599,50 +607,67 @@ let
         };
       };
 
-      archiveAll = mkOption {
+      mirrorSelectorEnvironment = mkOption {
+        internal = true;
+        readOnly = true;
+        type = types.attrsOf types.str;
+        # Preserve the source spelling so the relay applies its legacy default
+        # only to instances still configured with archive selectors.
+        default = let
+          key = option: suffix: active: let
+            # definitionsWithLocations contains only contributions that survived
+            # priority resolution. An empty list or false contributes no selection.
+            selected = filter (def: active def.value) options.${option}.definitionsWithLocations;
+            legacy = selected != [ ] && all (def: def.file == toString ./legacy-mirror-selectors.nix) selected;
+          in if legacy then "NGIT_ARCHIVE_${suffix}" else "NGIT_MIRROR_${suffix}";
+          nonempty = entries: entries != [ ];
+        in {
+          ${key "mirrorAll" "ALL" id} = boolToString config.mirrorAll;
+          ${key "mirrorWhitelist" "WHITELIST" nonempty} = concatStringsSep "," config.mirrorWhitelist;
+          ${key "mirrorGraspServices" "GRASP_SERVICES" nonempty} = concatStringsSep "," config.mirrorGraspServices;
+        };
+      };
+
+      mirrorAll = mkOption {
         type = types.bool;
         default = false;
         description = ''
-          Enable GRASP-05 archive mode: accept all repository announcements.
+          Enable GRASP-05 mirror mode: accept all repository announcements.
           WARNING: Storage and bandwidth risk.
         '';
       };
 
-      archiveWhitelist = mkOption {
+      mirrorWhitelist = mkOption {
         type = types.listOf types.str;
         default = [ ];
         example = [ "npub1alice..." "npub1bob.../linux" "bitcoin-core" ];
         description = ''
-          GRASP-05 archive whitelist entries.
+          GRASP-05 mirror whitelist entries.
           Formats: <npub>, <npub>/<identifier>, <identifier>
         '';
       };
 
-      archiveGraspServices = mkOption {
+      mirrorGraspServices = mkOption {
         type = types.listOf types.str;
         default = [ ];
         example = [ "git.example.com" "git.nostr.dev" ];
         description = ''
-          GRASP-05 archive GRASP services: list of GRASP server domains to archive.
-          Archives all repositories from the specified GRASP server domains.
+          Source GRASP server domains for GRASP-05 mirroring.
+          Mirrors all repositories from the specified GRASP server domains.
           Must be bare domains only (e.g., git.example.com, NOT wss://git.example.com).
-          Mutually exclusive with archiveAll and archiveWhitelist.
-          Automatically sets archiveReadOnly to true by default.
+          Mutually exclusive with mirrorAll and mirrorWhitelist.
+          Select mirrorMode to enable mirroring.
         '';
       };
 
-      archiveReadOnly = mkOption {
-        type = types.nullOr types.bool;
+      mirrorMode = mkOption {
+        type = types.nullOr (types.enum [ "off" "only" "alongside" ]);
         default = null;
         description = ''
-          Archive read-only mode (relay is read-only sync of archived repositories).
-          When true:
-            - NIP-11 includes GRASP-05 in supported_grasps
-            - NIP-11 curation field describes archive scope
-            - Repository announcements not listing this service are accepted per whitelist/archive-all
-          Default: true if archiveAll, archiveWhitelist, or archiveGraspServices is set, false otherwise
-          Note: Setting to true without archive config causes startup error
-          Note: Cannot be used with repositoryWhitelist (mutually exclusive)
+          Use "only" for a dedicated mirror or "alongside" to keep hosting listed repositories.
+          With no selection the default is "off". A new selection requires an explicit mode.
+          A selection configured entirely with deprecated archive options keeps its old default of "only".
+          With no selection the relay uses ordinary hosting. Explicit "only" requires a selection.
         '';
       };
 
@@ -704,7 +729,7 @@ let
           Repository whitelist for GRASP-01 acceptance.
           Announcements must BOTH list our service AND match this whitelist.
           Formats: <npub>, <npub>/<identifier>, <identifier>
-          Cannot be used with archiveReadOnly=true (mutually exclusive)
+          Use mirrorMode = "alongside" when combining this hosting whitelist with mirroring.
           When set, NIP-11 curation field indicates curated repository acceptance
         '';
       };
@@ -738,7 +763,7 @@ let
         example = [ "npub1spam..." "npub1alice.../bad-repo" "malware" ];
         description = ''
           Repository blacklist for blocking specific repositories/pubkeys/identifiers.
-          Blacklist takes precedence over ALL whitelists (archive and repository).
+          Blacklist takes precedence over ALL whitelists (mirror and repository).
           Formats: <npub>, <npub>/<identifier>, <identifier>
           Blacklisted repos are rejected with specific reasons (npub/identifier/both).
           Does not affect NIP-11 curation field (operational, not curation policy).
@@ -844,7 +869,7 @@ let
     requires = [ "ngit-grasp-${name}-setup.service" ];
     wantedBy = [ "multi-user.target" ];
 
-    environment = {
+    environment = cfg.mirrorSelectorEnvironment // {
       NGIT_BLOSSOM_PROXY_MAX_BODY_BYTES = toString cfg.blossomProxyMaxBodyBytes;
       NGIT_BLOSSOM_PROXY_CONCURRENCY = toString cfg.blossomProxyConcurrency;
       NGIT_BLOSSOM_PROXY_TIMEOUT_SECS = toString cfg.blossomProxyTimeoutSecs;
@@ -913,10 +938,6 @@ let
         toString cfg.deletionRequestRetention.usedServedAfterLastUsedSecs;
       NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS =
         toString cfg.deletionRequestRetention.usedUnservedGatingAdditionalSecs;
-      NGIT_ARCHIVE_ALL = if cfg.archiveAll then "true" else "false";
-      NGIT_ARCHIVE_WHITELIST = concatStringsSep "," cfg.archiveWhitelist;
-      NGIT_ARCHIVE_GRASP_SERVICES =
-        concatStringsSep "," cfg.archiveGraspServices;
       NGIT_REPOSITORY_WHITELIST = concatStringsSep "," cfg.repositoryWhitelist;
       NGIT_REPOSITORY_BLACKLIST = concatStringsSep "," cfg.repositoryBlacklist;
       NGIT_BLACKLIST_AUTO_RESTORE =
@@ -957,8 +978,8 @@ let
         concatStringsSep "," cfg.startupIntegrityIdentifiers;
     } // optionalAttrs (cfg.relayName != null) {
       NGIT_RELAY_NAME = cfg.relayName;
-    } // optionalAttrs (cfg.archiveReadOnly != null) {
-      NGIT_ARCHIVE_READ_ONLY = if cfg.archiveReadOnly then "true" else "false";
+    } // optionalAttrs (cfg.mirrorMode != null) {
+      NGIT_MIRROR_MODE = cfg.mirrorMode;
     } // optionalAttrs cfg.metricsEnabled { NGIT_METRICS_ENABLED = "true"; }
       // optionalAttrs (cfg.syncBootstrapRelayUrl != null) {
         NGIT_SYNC_BOOTSTRAP_RELAY_URL = cfg.syncBootstrapRelayUrl;
@@ -1063,6 +1084,8 @@ in {
   };
 
   config = mkIf (enabledInstances != { }) {
+    warnings = concatLists (mapAttrsToList (_: cfg: cfg.warnings) config.services.ngit-grasp);
+
     # Create users for all enabled instances
     users.users = mapAttrs' (name: cfg:
       nameValuePair cfg.user {

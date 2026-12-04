@@ -74,7 +74,7 @@ struct RelayOptions {
     archive_all: bool,
     archive_read_only: bool,
     /// Comma-separated GRASP service domains whose repositories this relay
-    /// archives (`NGIT_ARCHIVE_GRASP_SERVICES`).
+    /// archives (`NGIT_MIRROR_GRASP_SERVICES`).
     archive_grasp_services: Option<String>,
     grasp06_enable: bool,
     deletion_request_disrespector: bool,
@@ -993,13 +993,15 @@ impl TestRelay {
 
         // Add archive configuration if requested
         if options.archive_all {
-            cmd.env("NGIT_ARCHIVE_ALL", "true");
+            cmd.env("NGIT_MIRROR_ALL", "true");
         }
-        if options.archive_read_only {
-            cmd.env("NGIT_ARCHIVE_READ_ONLY", "true");
+        if options.archive_read_only || options.archive_grasp_services.is_some() {
+            cmd.env("NGIT_MIRROR_MODE", "only");
+        } else if options.archive_all {
+            cmd.env("NGIT_MIRROR_MODE", "alongside");
         }
         if let Some(services) = &options.archive_grasp_services {
-            cmd.env("NGIT_ARCHIVE_GRASP_SERVICES", services);
+            cmd.env("NGIT_MIRROR_GRASP_SERVICES", services);
         }
 
         // Enable GRASP-06 if requested. If the binary does not yet recognise

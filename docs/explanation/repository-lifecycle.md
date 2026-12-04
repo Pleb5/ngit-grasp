@@ -1094,7 +1094,7 @@ scenarios by ensuring at least some relays preserve deleted content.
 - Community archival relays
 - Research/historical preservation
 - Backup/mirror relays
-- GRASP-05 archive mode deployments
+- GRASP-05 mirror mode deployments
 
 ### holding_retention_secs
 

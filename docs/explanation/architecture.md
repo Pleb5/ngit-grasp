@@ -1078,15 +1078,15 @@ provisioning and lifecycle automation are deliberately left to a later change;
 they are deployment conveniences rather than part of the authentication
 boundary implemented here.
 
+## GRASP-05 repository mirroring
+
+Operators can sync repositories whose announcements list other hosts. Mirror selection and hosting modes are described in the [mirror mode guide](grasp-05-repository-mirroring.md).
+
 ## Future Extensions
 
 ### GRASP-02: Proactive Sync
 
 GRASP-02 is only partially implemented. still outstanding is the proactive sync of git data for 1. state event and 2. PRs / PR Update refs.
-
-### GRASP-05: Archive
-
-Relax the write policy to accept all repository announcements regardless of clone/relays tags.
 
 ## Deployment
 

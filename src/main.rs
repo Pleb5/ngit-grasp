@@ -1,7 +1,7 @@
 use std::{ffi::OsStr, io::IsTerminal};
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use tokio::signal;
 use tracing::info;
 use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, EnvFilter, Layer};
@@ -89,7 +89,20 @@ async fn main() -> Result<()> {
         args.insert(1, "serve".to_string());
     }
 
-    match Cli::parse_from(args) {
+    let cli = if args.get(1).is_some_and(|arg| arg == "serve") {
+        let command = Cli::command()
+            .find_subcommand("serve")
+            .expect("serve subcommand")
+            .clone()
+            .bin_name("ngit-grasp serve");
+        Cli::Serve(Box::new(
+            Config::parse_relay_args(command, args.into_iter().skip(1).map(Into::into))
+                .unwrap_or_else(|err| err.exit()),
+        ))
+    } else {
+        Cli::parse_from(args)
+    };
+    match cli {
         Cli::CleanupEmptyRepos(cleanup_args) => cleanup_empty_repos::run(&cleanup_args).await,
         Cli::HoldingEject(eject_args) => nostr::lifecycle::run_holding_eject(eject_args).await,
         Cli::EventIntegrityCheck(args) => nostr::lifecycle::event_integrity::run(&args).await,

@@ -76,7 +76,7 @@ are no longer needed.
 - Only accept announcements that both list your service AND match whitelist
 - Same three formats as blacklist
 
-**Archive Whitelist (GRASP-05):**
+**Mirror Whitelist (GRASP-05):**
 - Mirror specific repositories even if they don't list your service
 - Same three formats as blacklist
 - Default: read-only mode when enabled
@@ -232,7 +232,7 @@ limit.
 | Event blacklist | ✅ Active | Yes | Yes |
 | Repository blacklist | ✅ Active | Yes | Yes |
 | Repository whitelist | ✅ Active | Yes (if set) | Yes |
-| Archive whitelist | ✅ Active | Yes (if set) | Yes |
+| Mirror whitelist | ✅ Active | Yes (if set) | Yes |
 | **Event Validation** |
 | GRASP-01 validation | ✅ Active | Yes | Via WritePolicy |
 | **Relay Sync Protection** |
@@ -250,5 +250,5 @@ limit.
 
 - [Configuration Reference](../reference/configuration.md) - All config options for defensive features
 - [Monitoring Overview](monitoring.md) - Prometheus metrics for tracking abuse
-- [GRASP-05 Archive](grasp-05-archive.md) - Archive whitelist details
+- [GRASP-05 Repository Mirroring](grasp-05-repository-mirroring.md) - Mirror whitelist details
 - [Architecture](architecture.md) - Overall system design

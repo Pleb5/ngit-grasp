@@ -1,10 +1,11 @@
 mod blossom;
 
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, ValueEnum};
 use ipnet::IpNet;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ const DEFAULT_USER_INDEX_RELAYS: &str =
 const DEFAULT_SYNC_PLUS_FALLBACK_RELAYS: &str =
     "wss://relay.ditto.pub,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net";
 
-/// Whitelist entry for repository/archive filtering
+/// Whitelist entry for repository/mirror filtering
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum WhitelistEntry {
@@ -127,7 +128,7 @@ impl WhitelistEntry {
     }
 }
 
-/// GRASP-05 Archive mode configuration
+/// GRASP-05 Mirror mode configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArchiveConfig {
     /// Accept all repository announcements (no filtering)
@@ -137,21 +138,21 @@ pub struct ArchiveConfig {
     #[serde(default)]
     pub archive_all: bool,
 
-    /// Whitelist entries for selective archiving
+    /// Whitelist entries for selective mirroring
     ///
     /// If empty and archive_all is false, GRASP-05 is disabled (GRASP-01 strict mode).
     #[serde(default)]
     pub whitelist: Vec<WhitelistEntry>,
 
-    /// GRASP server domains to archive (archive all repositories from these domains)
+    /// GRASP server domains to mirror (mirror all repositories from these domains)
     ///
-    /// If non-empty, archives all repositories from the specified GRASP server domains.
+    /// If non-empty, mirrors all repositories from the specified GRASP server domains.
     #[serde(default)]
     pub grasp_services: Vec<String>,
 
-    /// Read-only archive mode: relay is a read-only sync of archived repositories
+    /// Read-only mirror mode: relay is a read-only sync of mirrored repositories
     ///
-    /// When true, the relay ONLY accepts announcements matching the archive whitelist/all.
+    /// When true, the relay ONLY accepts announcements matching the mirror whitelist/all.
     /// Announcements listing the relay but not in the whitelist are rejected.
     /// When false, the relay operates in GRASP-01 mode for unwhitelisted repos.
     #[serde(default)]
@@ -164,7 +165,7 @@ impl ArchiveConfig {
         self.archive_all || !self.whitelist.is_empty() || !self.grasp_services.is_empty()
     }
 
-    /// Check if an announcement matches the archive configuration
+    /// Check if an announcement matches the mirror configuration
     ///
     /// Returns true if:
     /// - archive_all is true, OR
@@ -227,7 +228,7 @@ pub struct BlacklistConfig {
     /// Blacklist entries for blocking specific repositories
     ///
     /// If empty, no repositories are blacklisted.
-    /// Blacklist takes precedence over both archive and repository whitelists.
+    /// Blacklist takes precedence over both mirror and repository whitelists.
     #[serde(default)]
     pub blacklist: Vec<WhitelistEntry>,
 }
@@ -292,6 +293,16 @@ impl EventBlacklistConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum MirrorMode {
+    Off,
+    #[value(alias = "true")]
+    Only,
+    #[value(alias = "false")]
+    Alongside,
+}
+
 /// Database backend type for the relay
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -319,7 +330,7 @@ impl std::fmt::Display for DatabaseBackend {
 /// 2. Environment variables (e.g., NGIT_DOMAIN=example.com)
 /// 3. .env file (loaded automatically if present)
 /// 4. Built-in defaults
-#[derive(Debug, Clone, Serialize, Deserialize, Parser)]
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Config {
@@ -807,25 +818,53 @@ pub struct Config {
     )]
     pub deletion_request_retention_used_unserved_gating_additional_secs: u64,
 
-    /// Enable GRASP-05 archive mode: accept all announcements regardless of listing (WARNING: storage risk)
-    #[arg(long, env = "NGIT_ARCHIVE_ALL", default_value_t = false)]
+    /// Enable GRASP-05 mirror mode: accept all announcements regardless of listing (WARNING: storage risk)
+    /// Deprecated aliases: --archive-all and NGIT_ARCHIVE_ALL.
+    #[arg(
+        long = "mirror-all",
+        alias = "archive-all",
+        env = "NGIT_MIRROR_ALL",
+        default_value_t = false
+    )]
     pub archive_all: bool,
 
-    /// GRASP-05 archive whitelist: comma-separated list of npub/identifier/npub/identifier entries
+    /// GRASP-05 mirror whitelist: comma-separated list of npub/identifier/npub/identifier entries
     /// Formats: "npub1...", "npub1.../identifier", "identifier"
-    #[arg(long, env = "NGIT_ARCHIVE_WHITELIST", default_value = "")]
+    /// Deprecated aliases: --archive-whitelist and NGIT_ARCHIVE_WHITELIST.
+    #[arg(
+        long = "mirror-whitelist",
+        alias = "archive-whitelist",
+        env = "NGIT_MIRROR_WHITELIST",
+        default_value = ""
+    )]
     pub archive_whitelist: String,
 
-    /// GRASP-05 archive GRASP services: comma-separated list of GRASP server domains to archive
-    /// When set, archives all repositories from the specified GRASP server domains
-    /// Mutually exclusive with archive_all and archive_whitelist
-    #[arg(long, env = "NGIT_ARCHIVE_GRASP_SERVICES", default_value = "")]
+    /// Mirror repositories whose clone URLs list one of these GRASP server domains (comma-separated)
+    /// Mutually exclusive with --mirror-all and --mirror-whitelist
+    /// Deprecated aliases: --archive-grasp-services and NGIT_ARCHIVE_GRASP_SERVICES.
+    #[arg(
+        long = "mirror-grasp-services",
+        alias = "archive-grasp-services",
+        env = "NGIT_MIRROR_GRASP_SERVICES",
+        default_value = ""
+    )]
     pub archive_grasp_services: String,
 
-    /// Archive read-only mode: relay is a read-only sync of archived repositories
-    /// Defaults to true if archive_all, archive_whitelist, or archive_grasp_services is set, false otherwise
-    /// Throws error if set to true without archive_all, archive_whitelist, or archive_grasp_services
-    #[arg(long, env = "NGIT_ARCHIVE_READ_ONLY")]
+    /// Use 'only' for a dedicated mirror or 'alongside' to also host listed repositories.
+    /// Use 'off' to disable mirroring. New selections require a mode; legacy archive selections default to 'only'.
+    /// Deprecated --archive-read-only and NGIT_ARCHIVE_READ_ONLY accept true (only) or false (alongside).
+    #[arg(
+        long = "mirror-mode",
+        alias = "archive-read-only",
+        env = "NGIT_MIRROR_MODE",
+        value_name = "MODE",
+        value_enum,
+        default_value = "off"
+    )]
+    pub mirror_mode: Option<MirrorMode>,
+
+    /// Read mode from configurations serialized before mirror modes were introduced.
+    #[arg(skip)]
     pub archive_read_only: Option<bool>,
 
     /// Enable GRASP-06 contributor PR submission endpoint at /prs/<npub>/<identifier>.git
@@ -873,7 +912,7 @@ pub struct Config {
 
     /// Repository blacklist: comma-separated list of npub/identifier/npub/identifier entries to reject
     /// Formats: "npub1...", "npub1.../identifier", "identifier"
-    /// Blacklist takes precedence over all whitelists (archive and repository)
+    /// Blacklist takes precedence over all whitelists (mirror and repository)
     #[arg(long, env = "NGIT_REPOSITORY_BLACKLIST", default_value = "")]
     pub repository_blacklist: String,
 
@@ -949,6 +988,42 @@ pub struct Config {
     pub log_level: String,
 }
 
+impl CommandFactory for Config {
+    fn command() -> clap::Command {
+        Self::augment_args(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+
+    fn command_for_update() -> clap::Command {
+        Self::augment_args_for_update(clap::Command::new(env!("CARGO_PKG_NAME")))
+    }
+}
+
+impl Parser for Config {
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        Self::parse_relay_args(Self::command(), args.into_iter().map(Into::into))
+    }
+
+    fn parse_from<I, T>(args: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        Self::try_parse_from(args).unwrap_or_else(|err| err.exit())
+    }
+
+    fn try_parse() -> Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    fn parse() -> Self {
+        Self::parse_from(std::env::args_os())
+    }
+}
+
 impl Config {
     /// Translate operator settings to the standalone retention module.
     pub fn blossom_config(&self) -> crate::blossom::BlossomConfig {
@@ -1003,6 +1078,82 @@ impl Config {
     /// Path to the relay owner key file
     const RELAY_OWNER_KEY_FILE: &'static str = ".relay-owner.nsec";
 
+    /// Parse standalone or serve-subcommand arguments using the same mirror policy.
+    pub fn parse_relay_args(
+        mut command: clap::Command,
+        args: impl IntoIterator<Item = OsString>,
+    ) -> Result<Self, clap::Error> {
+        let args: Vec<_> = args.into_iter().collect();
+        let mut legacy_selectors = Vec::new();
+        for (id, suffix, canonical_env, legacy_env) in [
+            ("archive_all", "all", "NGIT_MIRROR_ALL", "NGIT_ARCHIVE_ALL"),
+            (
+                "archive_whitelist",
+                "whitelist",
+                "NGIT_MIRROR_WHITELIST",
+                "NGIT_ARCHIVE_WHITELIST",
+            ),
+            (
+                "archive_grasp_services",
+                "grasp-services",
+                "NGIT_MIRROR_GRASP_SERVICES",
+                "NGIT_ARCHIVE_GRASP_SERVICES",
+            ),
+            (
+                "mirror_mode",
+                "mode",
+                "NGIT_MIRROR_MODE",
+                "NGIT_ARCHIVE_READ_ONLY",
+            ),
+        ] {
+            let legacy_env_used =
+                std::env::var_os(canonical_env).is_none() && std::env::var_os(legacy_env).is_some();
+            if legacy_env_used {
+                command = command.mut_arg(id, |arg| arg.env(legacy_env));
+            }
+            if id != "mirror_mode" {
+                let canonical = format!("--mirror-{suffix}");
+                let legacy = format!("--archive-{suffix}");
+                let cli_spelling = args
+                    .iter()
+                    .skip(1)
+                    .filter_map(|arg| arg.to_str())
+                    .map(|arg| arg.split_once('=').map_or(arg, |(name, _)| name))
+                    .find(|name| *name == canonical || *name == legacy);
+                if cli_spelling.map_or(legacy_env_used, |name| name == legacy) {
+                    legacy_selectors.push(id);
+                }
+            }
+        }
+        let mut matches = command.try_get_matches_from_mut(args)?;
+        let implicit =
+            matches.value_source("mirror_mode") == Some(clap::parser::ValueSource::DefaultValue);
+        let mut config = Self::from_arg_matches_mut(&mut matches)?;
+        if implicit {
+            let selections = [
+                ("archive_all", config.archive_all),
+                (
+                    "archive_whitelist",
+                    !WhitelistEntry::parse_whitelist(&config.archive_whitelist).is_empty(),
+                ),
+                (
+                    "archive_grasp_services",
+                    !config.parse_archive_grasp_services().is_empty(),
+                ),
+            ];
+            for (id, active) in selections {
+                if active {
+                    if !legacy_selectors.contains(&id) {
+                        return Err(command.error(clap::error::ErrorKind::MissingRequiredArgument,
+                            "Mirror selection requires an explicit NGIT_MIRROR_MODE: choose off to keep the selection inactive, only for a dedicated mirror, or alongside to keep hosting."));
+                    }
+                    config.mirror_mode = Some(MirrorMode::Only);
+                }
+            }
+        }
+        Ok(config)
+    }
+
     /// Load configuration from CLI args, environment variables, and defaults.
     ///
     /// Priority (highest to lowest):
@@ -1014,9 +1165,7 @@ impl Config {
         // Load .env file if present (before clap parses, so env vars are available)
         dotenvy::dotenv().ok();
 
-        // Parse CLI args (clap automatically handles env var fallback)
         let mut config = Self::parse();
-
         config.relay_owner_nsec = Some(Self::load_relay_owner_key()?);
 
         Ok(config)
@@ -1302,36 +1451,23 @@ impl Config {
             }
         }
 
-        // Validate archive configuration
-        let archive_whitelist = WhitelistEntry::parse_whitelist(&self.archive_whitelist);
-        let archive_grasp_services = self.parse_archive_grasp_services();
-        let archive_enabled =
-            self.archive_all || !archive_whitelist.is_empty() || !archive_grasp_services.is_empty();
-
-        // Fatal error: archive_grasp_services cannot be used with archive_all or archive_whitelist
-        if !archive_grasp_services.is_empty() {
-            if self.archive_all {
+        let mirror = self.archive_config();
+        if !mirror.grasp_services.is_empty() {
+            if mirror.archive_all {
                 return Err(anyhow!(
-                    "NGIT_ARCHIVE_GRASP_SERVICES cannot be used with NGIT_ARCHIVE_ALL=true. \
-                     These options are mutually exclusive."
+                    "NGIT_MIRROR_GRASP_SERVICES cannot be used with NGIT_MIRROR_ALL=true. These options are mutually exclusive."
                 ));
             }
-            if !archive_whitelist.is_empty() {
+            if !mirror.whitelist.is_empty() {
                 return Err(anyhow!(
-                    "NGIT_ARCHIVE_GRASP_SERVICES cannot be used with NGIT_ARCHIVE_WHITELIST. \
-                     These options are mutually exclusive."
+                    "NGIT_MIRROR_GRASP_SERVICES cannot be used with NGIT_MIRROR_WHITELIST. These options are mutually exclusive."
                 ));
             }
         }
-
-        // Fatal error: archive_read_only=true without archive mode enabled
-        if let Some(true) = self.archive_read_only {
-            if !archive_enabled {
-                return Err(anyhow!(
-                    "NGIT_ARCHIVE_READ_ONLY=true requires either NGIT_ARCHIVE_ALL=true, \
-                     NGIT_ARCHIVE_WHITELIST, or NGIT_ARCHIVE_GRASP_SERVICES to be set"
-                ));
-            }
+        if mirror.read_only && !mirror.enabled() {
+            return Err(anyhow!(
+                "NGIT_MIRROR_MODE=only requires either NGIT_MIRROR_ALL=true, NGIT_MIRROR_WHITELIST, or NGIT_MIRROR_GRASP_SERVICES to be set"
+            ));
         }
 
         // Validate repository whitelist configuration
@@ -1433,25 +1569,18 @@ impl Config {
             ));
         }
 
-        // Fatal error: repository_whitelist with archive_read_only=true (incompatible)
-        if !repository_whitelist.is_empty() {
-            let read_only = self.archive_read_only.unwrap_or(archive_enabled);
-            if read_only {
-                return Err(anyhow!(
-                    "NGIT_REPOSITORY_WHITELIST cannot be used with NGIT_ARCHIVE_READ_ONLY=true. \
-                     Archive read-only mode rejects announcements that don't match the archive whitelist, \
-                     regardless of service listing. Either set NGIT_ARCHIVE_READ_ONLY=false or use \
-                     NGIT_ARCHIVE_WHITELIST instead of NGIT_REPOSITORY_WHITELIST."
-                ));
-            }
+        if !repository_whitelist.is_empty() && mirror.read_only {
+            return Err(anyhow!(
+                "NGIT_REPOSITORY_WHITELIST cannot be used with NGIT_MIRROR_MODE=only. To keep hosting whitelisted repositories and mirror selected upstreams, set NGIT_MIRROR_MODE=alongside."
+            ));
         }
 
         Ok(())
     }
 
-    /// Parse archive GRASP services from comma-separated string
+    /// Parse mirror GRASP services from comma-separated string
     ///
-    /// Returns a list of domain names (GRASP server domains to archive).
+    /// Returns a list of domain names (GRASP server domains to mirror).
     /// Whitespace is trimmed and empty entries are ignored.
     pub fn parse_archive_grasp_services(&self) -> Vec<String> {
         if self.archive_grasp_services.trim().is_empty() {
@@ -1488,7 +1617,7 @@ impl Config {
 
     /// Parse the GRASP-08 service-wide member whitelist.
     ///
-    /// Unlike repository/archive curation lists, malformed private members are
+    /// Unlike repository/mirror curation lists, malformed private members are
     /// fatal: skipping an access-control entry would silently lock a user out.
     pub fn parse_private_members(&self) -> Result<Vec<PublicKey>> {
         self.private_members
@@ -1508,23 +1637,22 @@ impl Config {
             .collect()
     }
 
-    /// Get parsed archive configuration with computed read-only mode
+    /// Get parsed mirror configuration with computed read-only mode
     ///
-    /// Read-only mode defaults to true if archive mode is enabled, false otherwise.
+    /// Older serialized configurations retain their implicit dedicated-mirror mode.
     /// This method assumes config has been validated - call Config::validate() first!
     pub fn archive_config(&self) -> ArchiveConfig {
+        if self.mirror_mode == Some(MirrorMode::Off) {
+            return ArchiveConfig::default();
+        }
         let whitelist = WhitelistEntry::parse_whitelist(&self.archive_whitelist);
         let archive_grasp_services = self.parse_archive_grasp_services();
         let archive_enabled =
             self.archive_all || !whitelist.is_empty() || !archive_grasp_services.is_empty();
 
-        let read_only = match self.archive_read_only {
-            Some(true) => true, // Already validated in validate()
-            Some(false) => false,
-            None => {
-                // Default: true if archive mode enabled, false otherwise
-                archive_enabled
-            }
+        let read_only = match self.mirror_mode {
+            Some(mode) => mode == MirrorMode::Only,
+            None => self.archive_read_only.unwrap_or(archive_enabled),
         };
 
         ArchiveConfig {
@@ -1708,6 +1836,7 @@ impl Config {
             archive_all: false,
             archive_whitelist: String::new(),
             archive_grasp_services: String::new(),
+            mirror_mode: None,
             archive_read_only: None,
             grasp06_enable: false,
             private_mode: false,
@@ -2494,6 +2623,66 @@ mod tests {
     }
 
     #[test]
+    fn modern_mirror_selection_needs_an_active_mode() {
+        let missing =
+            Config::try_parse_from(["ngit-grasp", "--domain", "relay.example", "--mirror-all"])
+                .unwrap_err();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let legacy =
+            Config::try_parse_from(["ngit-grasp", "--domain", "relay.example", "--archive-all"])
+                .unwrap();
+        assert!(legacy.archive_config().read_only);
+        for (mode, enabled, only) in [
+            (Some("off"), false, false),
+            (Some("only"), true, true),
+            (Some("alongside"), true, false),
+        ] {
+            let mut args = vec!["ngit-grasp", "--domain", "relay.example", "--mirror-all"];
+            if let Some(mode) = mode {
+                args.extend(["--mirror-mode", mode]);
+            }
+            let mirror = Config::try_parse_from(args).unwrap().archive_config();
+            assert_eq!(mirror.enabled(), enabled);
+            assert_eq!(mirror.matches("owner", "project"), enabled);
+            assert_eq!(mirror.read_only, only);
+        }
+    }
+
+    #[test]
+    fn mirror_flags_accept_canonical_and_deprecated_names() {
+        for prefix in ["mirror", "archive"] {
+            let config = Config::try_parse_from([
+                "ngit-grasp",
+                "--domain",
+                "example.com",
+                &format!("--{prefix}-all"),
+                &format!("--{prefix}-whitelist"),
+                "project",
+                &format!("--{prefix}-grasp-services"),
+                "git.example",
+                if prefix == "mirror" {
+                    "--mirror-mode"
+                } else {
+                    "--archive-read-only"
+                },
+                if prefix == "mirror" {
+                    "alongside"
+                } else {
+                    "false"
+                },
+            ])
+            .unwrap();
+            assert!(config.archive_all);
+            assert_eq!(config.archive_whitelist, "project");
+            assert_eq!(config.archive_grasp_services, "git.example");
+            assert_eq!(config.mirror_mode, Some(MirrorMode::Alongside));
+        }
+    }
+
+    #[test]
     fn test_archive_config_matches() {
         let keys = Keys::generate();
         let test_npub = keys.public_key().to_bech32().unwrap();
@@ -2666,7 +2855,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("cannot be used with"));
-        assert!(err.contains("NGIT_ARCHIVE_READ_ONLY=true"));
+        assert!(err.contains("NGIT_MIRROR_MODE=only"));
     }
 
     #[test]
@@ -3004,8 +3193,8 @@ mod tests {
         let result = config.validate();
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("NGIT_ARCHIVE_GRASP_SERVICES"));
-        assert!(err.contains("NGIT_ARCHIVE_ALL"));
+        assert!(err.contains("NGIT_MIRROR_GRASP_SERVICES"));
+        assert!(err.contains("NGIT_MIRROR_ALL"));
         assert!(err.contains("mutually exclusive"));
     }
 
@@ -3021,8 +3210,8 @@ mod tests {
         let result = config.validate();
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("NGIT_ARCHIVE_GRASP_SERVICES"));
-        assert!(err.contains("NGIT_ARCHIVE_WHITELIST"));
+        assert!(err.contains("NGIT_MIRROR_GRASP_SERVICES"));
+        assert!(err.contains("NGIT_MIRROR_WHITELIST"));
         assert!(err.contains("mutually exclusive"));
     }
 

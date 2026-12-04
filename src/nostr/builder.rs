@@ -1283,7 +1283,7 @@ pub async fn create_relay(
     let archive_config = config.archive_config();
     if archive_config.enabled() {
         tracing::info!(
-            "GRASP-05 archive mode enabled: archive_all={}, whitelist_entries={}, read_only={}",
+            "GRASP-05 mirror mode enabled: archive_all={}, whitelist_entries={}, read_only={}",
             archive_config.archive_all,
             archive_config.whitelist.len(),
             archive_config.read_only

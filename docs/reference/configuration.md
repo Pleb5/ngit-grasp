@@ -434,7 +434,7 @@ the relay retains GRASP-02 sync but does not discover NIP-65 inboxes and omits
 **Required:** No
 
 ```bash
-# Exercise branch saturation in a fresh archive or test environment
+# Exercise branch saturation in a fresh mirror or test environment
 NGIT_SYNC_RECURSIVE_DESCENDANT_LIMIT=3
 ```
 
@@ -805,11 +805,28 @@ NGIT_HOLDING_CLEANUP_INTERVAL_SECS=21600
 
 ---
 
-### GRASP-05 Archive Configuration
+<a id="grasp-05-archive-configuration"></a>
 
-These options enable archive/mirror/backup mode per the GRASP-05 specification.
+### GRASP-05 Mirror Configuration
 
-#### `NGIT_ARCHIVE_ALL`
+Use the `NGIT_MIRROR_*` settings to select which repositories this relay mirrors and choose between dedicated mirroring and mirroring alongside hosting.
+
+The former GRASP-05 names are deprecated. Migrate each setting as follows.
+
+| Setting | CLI | Environment | NixOS instance option |
+| --- | --- | --- | --- |
+| All repositories | `--archive-all` → `--mirror-all` | `NGIT_ARCHIVE_ALL` → `NGIT_MIRROR_ALL` | `archiveAll` → `mirrorAll` |
+| Selected repositories | `--archive-whitelist` → `--mirror-whitelist` | `NGIT_ARCHIVE_WHITELIST` → `NGIT_MIRROR_WHITELIST` | `archiveWhitelist` → `mirrorWhitelist` |
+| Source GRASP servers | `--archive-grasp-services` → `--mirror-grasp-services` | `NGIT_ARCHIVE_GRASP_SERVICES` → `NGIT_MIRROR_GRASP_SERVICES` | `archiveGraspServices` → `mirrorGraspServices` |
+| Hosting mode | `--archive-read-only` → `--mirror-mode` | `NGIT_ARCHIVE_READ_ONLY` → `NGIT_MIRROR_MODE` | `archiveReadOnly` → `mirrorMode` |
+
+For the mode setting, migrate `true` to `only` and `false` to `alongside`. When all active selections use deprecated archive names, omitting the mode keeps the historical `only` behavior. Before renaming any active selector, set the desired mode explicitly.
+
+Either CLI spelling takes precedence over environment settings. When both environment names are present, the mirror name wins. Use one spelling per NixOS option. Deletion archives and their retention settings are separate from GRASP-05.
+
+<a id="ngit_archive_all"></a>
+
+#### `NGIT_MIRROR_ALL`
 
 **Description:** Accept all repository announcements regardless of whether they list this instance  
 **Type:** Boolean  
@@ -819,55 +836,60 @@ These options enable archive/mirror/backup mode per the GRASP-05 specification.
 **Examples:**
 
 ```bash
-# Enable archive-all mode (⚠️  WARNING: Storage risk)
-NGIT_ARCHIVE_ALL=true
+NGIT_MIRROR_MODE=only
 
-# Disable (default - GRASP-01 strict mode)
-NGIT_ARCHIVE_ALL=false
+# Enable mirror-all mode (⚠️  WARNING: Storage risk)
+NGIT_MIRROR_ALL=true
 ```
+
+To resume ordinary hosting, set `NGIT_MIRROR_MODE=off`. The selection can stay configured.
 
 **Security Warning:** When enabled, any repository can be mirrored to this relay, potentially causing storage and bandwidth exhaustion. Only enable if you have unlimited resources and trust the relay network.
 
 **Notes:**
 
-- Archived repositories are read-only (pushes rejected)
+- Enable the selection with `NGIT_MIRROR_MODE=only` or `alongside`.
 - Full sync enabled (both git data and Nostr events)
-- Takes precedence over whitelist (accepts everything)
+- In `alongside` mode, announcements listing this service must still pass the hosting whitelist. The repository blacklist applies in every mode.
 
 ---
 
-#### `NGIT_ARCHIVE_WHITELIST`
+<a id="ngit_archive_whitelist"></a>
 
-**Description:** Comma-separated list of repositories/pubkeys/identifiers to archive  
+#### `NGIT_MIRROR_WHITELIST`
+
+**Description:** Comma-separated list of repositories/pubkeys/identifiers to mirror\
 **Type:** String (comma-separated)  
 **Default:** (empty)  
 **Required:** No
 
 **Formats:**
 
-- `<npub>` - Archive all repos from this pubkey
-- `<npub>/<identifier>` - Archive specific repo from specific pubkey
-- `<identifier>` - Archive repos with this identifier from any pubkey
+- `<npub>` - Mirror all repos from this pubkey
+- `<npub>/<identifier>` - Mirror specific repo from specific pubkey
+- `<identifier>` - Mirror repos with this identifier from any pubkey
 
 **Examples:**
 
 ```bash
-# Archive all repos from Alice
-NGIT_ARCHIVE_WHITELIST=npub1alice23
+NGIT_MIRROR_MODE=only
 
-# Archive specific repos
-NGIT_ARCHIVE_WHITELIST=npub1alice23/linux,npub1bob23/bitcoin-core
+# Mirror all repos from Alice
+NGIT_MIRROR_WHITELIST=npub1alice23
 
-# Archive by identifier (any pubkey)
-NGIT_ARCHIVE_WHITELIST=bitcoin-core,linux,rust
+# Mirror specific repos
+NGIT_MIRROR_WHITELIST=npub1alice23/linux,npub1bob23/bitcoin-core
+
+# Mirror by identifier (any pubkey)
+NGIT_MIRROR_WHITELIST=bitcoin-core,linux,rust
 
 # Mixed formats
-NGIT_ARCHIVE_WHITELIST=npub1alice23...,npub1bob23.../linux,bitcoin-core
+NGIT_MIRROR_WHITELIST=npub1alice23...,npub1bob23.../linux,bitcoin-core
 ```
 
 **Validation:**
 
-- Npub entries are validated at startup (invalid npub = server fails to start)
+- The relay skips invalid npub entries with a warning. A dedicated mirror needs at least one active selection to start.
 - Identifier entries accept any string
 - Whitespace is trimmed
 - Empty entries are ignored
@@ -875,35 +897,39 @@ NGIT_ARCHIVE_WHITELIST=npub1alice23...,npub1bob23.../linux,bitcoin-core
 **Security Notes:**
 
 - Identifier-only format (`bitcoin-core`) matches ANY pubkey
-- Use `npub/identifier` format for high-value archives
+- Use `npub/identifier` format for high-value mirrors
 - Whitelist is static (restart required to change)
 - Future: Dynamic management via API
 
 ---
 
-#### `NGIT_ARCHIVE_GRASP_SERVICES`
+<a id="ngit_archive_grasp_services"></a>
 
-**Description:** Comma-separated list of GRASP server domains to archive  
+#### `NGIT_MIRROR_GRASP_SERVICES`
+
+**Description:** Comma-separated list of GRASP server domains to mirror\
 **Type:** String (comma-separated domain names)  
 **Default:** (empty)  
 **Required:** No
 
 **Format:**
-- `<domain>` - Archive all repositories from this GRASP server domain
+- `<domain>` - Mirror all repositories from this GRASP server domain
 - **Must be bare domains only** (e.g., `git.example.com`, NOT `wss://git.example.com`)
 - Matching extracts domains from announcement clone URLs and compares them exactly (case-sensitive)
 
 **Examples:**
 
 ```bash
-# Archive all repos from a single GRASP server
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com
+NGIT_MIRROR_MODE=only
 
-# Archive repos from multiple GRASP servers
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com,git.nostr.dev,relay.gitnostr.com
+# Mirror all repos from a single GRASP server
+NGIT_MIRROR_GRASP_SERVICES=git.example.com
 
-# Archive from localhost (testing)
-NGIT_ARCHIVE_GRASP_SERVICES=localhost:7334
+# Mirror repos from multiple GRASP servers
+NGIT_MIRROR_GRASP_SERVICES=git.example.com,git.nostr.dev,relay.gitnostr.com
+
+# Mirror from localhost (testing)
+NGIT_MIRROR_GRASP_SERVICES=localhost:7334
 ```
 
 **Validation:**
@@ -911,125 +937,62 @@ NGIT_ARCHIVE_GRASP_SERVICES=localhost:7334
 - Domain entries must be bare domains without scheme prefixes (ws://, wss://, https://, etc.)
 - Whitespace is trimmed
 - Empty entries are ignored
-- **Mutually exclusive** with `NGIT_ARCHIVE_ALL` and `NGIT_ARCHIVE_WHITELIST`
+- **Mutually exclusive** with `NGIT_MIRROR_ALL` and `NGIT_MIRROR_WHITELIST`
 
 **Security Notes:**
 
-- Archives ALL repositories from the specified GRASP server domains
-- Use with caution - ensure you trust the GRASP servers you're archiving from
-- Storage requirements depend on the size of repositories on the archived servers
-- Automatically sets `NGIT_ARCHIVE_READ_ONLY=true` by default
+- Mirrors ALL repositories from the specified GRASP server domains
+- Use with caution - ensure you trust the GRASP servers you're mirroring from
+- Storage requirements depend on the size of repositories on the mirrored servers
+- Requires an active mirror mode to mirror repositories
 
 **Error Conditions:**
 
 ```bash
-# ERROR: Cannot use with NGIT_ARCHIVE_ALL
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com
-NGIT_ARCHIVE_ALL=true
-# → Server fails to start: "NGIT_ARCHIVE_GRASP_SERVICES cannot be used with
-#    NGIT_ARCHIVE_ALL=true. These options are mutually exclusive."
+NGIT_MIRROR_MODE=only
 
-# ERROR: Cannot use with NGIT_ARCHIVE_WHITELIST
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com
-NGIT_ARCHIVE_WHITELIST=npub1alice...
-# → Server fails to start: "NGIT_ARCHIVE_GRASP_SERVICES cannot be used with
-#    NGIT_ARCHIVE_WHITELIST. These options are mutually exclusive."
+# ERROR: Cannot use with NGIT_MIRROR_ALL
+NGIT_MIRROR_GRASP_SERVICES=git.example.com
+NGIT_MIRROR_ALL=true
+# → Server fails to start: "NGIT_MIRROR_GRASP_SERVICES cannot be used with
+#    NGIT_MIRROR_ALL=true. These options are mutually exclusive."
+
+# ERROR: Cannot use with NGIT_MIRROR_WHITELIST
+NGIT_MIRROR_GRASP_SERVICES=git.example.com
+NGIT_MIRROR_WHITELIST=npub1alice...
+# → Server fails to start: "NGIT_MIRROR_GRASP_SERVICES cannot be used with
+#    NGIT_MIRROR_WHITELIST. These options are mutually exclusive."
 ```
 
 **Use Cases:**
 
 ```bash
-# Backup/mirror a specific GRASP server
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com
-NGIT_ARCHIVE_READ_ONLY=true  # Default
+NGIT_MIRROR_MODE=only
 
-# Archive multiple trusted GRASP servers
-NGIT_ARCHIVE_GRASP_SERVICES=git.nostr.dev,relay.gitnostr.com
+# Mirror a specific GRASP server
+NGIT_MIRROR_GRASP_SERVICES=git.example.com
+
+# Mirror multiple trusted GRASP servers
+NGIT_MIRROR_GRASP_SERVICES=git.nostr.dev,relay.gitnostr.com
 ```
 
 ---
 
-#### `NGIT_ARCHIVE_READ_ONLY`
+<a id="ngit_archive_read_only"></a>
 
-**Description:** Configure relay as read-only sync of archived repositories  
-**Type:** Boolean  
-**Default:** `true` if `NGIT_ARCHIVE_ALL`, `NGIT_ARCHIVE_WHITELIST`, or `NGIT_ARCHIVE_GRASP_SERVICES` is set, `false` otherwise  
-**Required:** No
+#### `NGIT_MIRROR_MODE`
 
-**Examples:**
+Choose `only` for a dedicated mirror or `alongside` to keep hosting repositories while mirroring selected upstreams. Without a selection the default is `off`. An active selection using a new name requires an explicit mode. In `off` mode the relay continues ordinary hosting and ignores the mirror selection. You can keep selectors configured while mirroring is off. Explicit `only` requires a selection.
 
-```bash
-# Explicitly enable (requires archive mode)
-NGIT_ARCHIVE_READ_ONLY=true
-
-# Explicitly disable (writable archive repos)
-NGIT_ARCHIVE_READ_ONLY=false
-
-# Automatic (default behavior)
-# - If NGIT_ARCHIVE_ALL, NGIT_ARCHIVE_WHITELIST, or NGIT_ARCHIVE_GRASP_SERVICES is set → true
-# - Otherwise → false
-# NGIT_ARCHIVE_READ_ONLY=
-```
-
-**Behavior:**
-
-- When `true`:
-  - NIP-11 document includes `GRASP-05` in `supported_grasps`
-  - NIP-11 `curation` field describes the archive scope
-  - Repository announcements not listing this service are accepted per whitelist/archive-all
-- When `false`:
-  - Archive mode disabled (standard GRASP-01 operation)
-- When unset (default):
-  - Automatically `true` if archive mode configured
-  - Automatically `false` otherwise
-
-**Error Conditions:**
+If you already have a hosting whitelist, add the mode and mirror selection together:
 
 ```bash
-# ERROR: Cannot set read-only without archive config
-NGIT_ARCHIVE_READ_ONLY=true
-NGIT_ARCHIVE_ALL=false
-NGIT_ARCHIVE_WHITELIST=
-NGIT_ARCHIVE_GRASP_SERVICES=
-# → Server fails to start: "NGIT_ARCHIVE_READ_ONLY=true requires either 
-#    NGIT_ARCHIVE_ALL=true, NGIT_ARCHIVE_WHITELIST, or NGIT_ARCHIVE_GRASP_SERVICES to be set"
-
-# ERROR: Cannot use repository whitelist with archive read-only
-NGIT_ARCHIVE_READ_ONLY=true
-NGIT_ARCHIVE_WHITELIST=npub1alice...
-NGIT_REPOSITORY_WHITELIST=npub1bob...
-# → Server fails to start: "NGIT_REPOSITORY_WHITELIST cannot be used with
-#    NGIT_ARCHIVE_READ_ONLY=true"
+NGIT_REPOSITORY_WHITELIST=team-project
+NGIT_MIRROR_MODE=alongside
+NGIT_MIRROR_WHITELIST=upstream-library
 ```
 
-**NIP-11 Impact:**
-
-When `NGIT_ARCHIVE_READ_ONLY=true`:
-- `supported_grasps`: includes `"GRASP-05"`
-- `curation`: Set to one of:
-  - `"Read-only sync of all repositories found on network"` (if `NGIT_ARCHIVE_ALL=true`)
-  - `"Read-only sync of whitelisted repositories and maintainers"` (if `NGIT_ARCHIVE_WHITELIST` set)
-  - `"Read-only sync of repositories from specified GRASP servers"` (if `NGIT_ARCHIVE_GRASP_SERVICES` set)
-
-**Use Cases:**
-
-```bash
-# Public archive of entire ecosystem
-NGIT_ARCHIVE_ALL=true
-NGIT_ARCHIVE_READ_ONLY=true  # Default
-
-# Selective backup of critical projects
-NGIT_ARCHIVE_WHITELIST=npub1torvalds.../linux,npub1satoshi.../bitcoin
-NGIT_ARCHIVE_READ_ONLY=true  # Default
-
-# Writable mirror (advanced, not typical)
-NGIT_ARCHIVE_WHITELIST=npub1alice...
-NGIT_ARCHIVE_READ_ONLY=false
-
-# Archive specific GRASP servers
-NGIT_ARCHIVE_GRASP_SERVICES=git.example.com,git.nostr.dev
-NGIT_ARCHIVE_READ_ONLY=true  # Default
-```
+In this example, a listed `team-project` is hosted. An unlisted `upstream-library` is mirrored. If `upstream-library` lists the service, the hosting whitelist applies and rejects it. A repository blacklist entry wins in either case. A dedicated mirror with a hosting whitelist fails validation at startup, including when legacy archive settings imply `only`.
 
 ---
 
@@ -1143,14 +1106,14 @@ curation. Changing the environment setting requires a service restart.
 **Default:** Empty (all repos listing our service are accepted)  
 **Required:** No
 
-**Format:** Same as `NGIT_ARCHIVE_WHITELIST`:
+**Format:** Same as `NGIT_MIRROR_WHITELIST`:
 - `npub1...` - Accept all repos from this pubkey (if they list our service)
 - `npub1.../identifier` - Accept specific repo (if it lists our service)
 - `identifier` - Accept repos with this identifier (if they list our service)
 
-**Difference from Archive Whitelist:**
+**Difference from Mirror Whitelist:**
 - **Repository whitelist**: Announcements **MUST** list our service **AND** match whitelist
-- **Archive whitelist**: Announcements don't need to list our service, just match whitelist
+- **Mirror whitelist**: Announcements don't need to list our service, just match whitelist
 
 **Examples:**
 
@@ -1168,32 +1131,7 @@ NGIT_REPOSITORY_WHITELIST=bitcoin-core,linux,rust
 NGIT_REPOSITORY_WHITELIST=npub1alice23...,npub1bob23.../linux,bitcoin-core
 ```
 
-**Behavior:**
-
-- When set:
-  - Announcements **must** list our service in both `clone` and `relays` tags (GRASP-01 requirement)
-  - Announcements **must** match the whitelist (pubkey, repo, or identifier)
-  - NIP-11 `curation` field set to: `"Accepts only whitelisted repositories and maintainers that list this service"`
-- When empty (default):
-  - All announcements listing our service are accepted (standard GRASP-01 behavior)
-
-**Error Conditions:**
-
-```bash
-# ERROR: Cannot use with archive read-only mode
-NGIT_ARCHIVE_READ_ONLY=true
-NGIT_ARCHIVE_WHITELIST=npub1archive...
-NGIT_REPOSITORY_WHITELIST=npub1bob...
-# → Server fails to start: "NGIT_REPOSITORY_WHITELIST cannot be used with
-#    NGIT_ARCHIVE_READ_ONLY=true. Either set NGIT_ARCHIVE_READ_ONLY=false
-#    or use NGIT_ARCHIVE_WHITELIST instead"
-```
-
-**NIP-11 Impact:**
-
-When `NGIT_REPOSITORY_WHITELIST` is set:
-- `curation`: `"Accepts only whitelisted repositories and maintainers that list this service"`
-- `supported_grasps`: Does **not** include `GRASP-05` (still GRASP-01 compliant)
+The hosting whitelist applies to announcements listing this service in both `clone` and `relays`. In `alongside` mode, other announcements are checked against the mirror selection. See the [combined configuration example](#ngit_mirror_mode).
 
 **Use Cases:**
 
@@ -1220,9 +1158,9 @@ NGIT_REPOSITORY_WHITELIST=bitcoin-core,npub1alice...
 | Repository whitelist | Yes | Yes | ✅ Accept (GRASP-01) |
 | Repository whitelist | Yes | No | ❌ Reject (not whitelisted) |
 | Repository whitelist | No | Yes | ❌ Reject (doesn't list service) |
-| Archive whitelist (read-only=true) | No | Yes | ✅ Accept (GRASP-05) |
-| Archive whitelist (read-only=false) | Yes | N/A | ✅ Accept (GRASP-01) |
-| Archive whitelist (read-only=false) | No | Yes | ✅ Accept (GRASP-05) |
+| Mirror whitelist (mode=only) | No | Yes | ✅ Accept (GRASP-05) |
+| Mirror whitelist (mode=alongside) | Yes | N/A | ✅ Accept (GRASP-01) |
+| Mirror whitelist (mode=alongside) | No | Yes | ✅ Accept (GRASP-05) |
 
 ---
 
@@ -1241,7 +1179,7 @@ NGIT_REPOSITORY_WHITELIST=bitcoin-core,npub1alice...
 - `identifier` - Block repos with this identifier (any pubkey)
 
 **Precedence:** Blacklist takes precedence over **ALL** whitelists:
-- Blacklisted repos are rejected even if they match archive or repository whitelists
+- Blacklisted repos are rejected even if they match mirror or repository whitelists
 - Blacklisted repos are rejected even if they list our service
 - Blacklist is checked **first** before any other validation
 
@@ -1276,7 +1214,7 @@ These reasons help operators understand why a repository was rejected without ne
 Blacklist is checked **before** all other validation:
 1. Check blacklist → Reject if matched
 2. Check if lists service → Accept if matches repository whitelist (if enabled)
-3. Check archive config → Accept if matches archive whitelist (if enabled)
+3. Check mirror config → Accept if matches mirror whitelist (if enabled)
 4. Reject otherwise
 
 **Use Cases:**
@@ -1302,7 +1240,7 @@ NGIT_REPOSITORY_BLACKLIST=npub1suspicious.../repo-under-review
 | Blacklist only | Yes | N/A | N/A | ❌ Reject (blacklisted) |
 | Blacklist only | No | N/A | Yes | ✅ Accept (GRASP-01) |
 | Blacklist + Repository whitelist | Yes | Yes | Yes | ❌ Reject (blacklist wins) |
-| Blacklist + Archive whitelist | Yes | Yes | No | ❌ Reject (blacklist wins) |
+| Blacklist + Mirror whitelist | Yes | Yes | No | ❌ Reject (blacklist wins) |
 | Blacklist + Both whitelists | Yes | Yes | Yes | ❌ Reject (blacklist wins) |
 | Blacklist only | No | N/A | No | ❌ Reject (no whitelist match) |
 

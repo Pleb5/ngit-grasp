@@ -140,6 +140,7 @@ See [Diátaxis documentation](https://diataxis.fr/) for more guidance.
 **ALPHA** - Under active development. Core functionality working, API may change.
 
 ### Completed
+- ✅ [GRASP-05 repository mirroring](explanation/grasp-05-repository-mirroring.md)
 - ✅ grasp-audit compliance testing tool
 - ✅ Nix flake development environment
 - ✅ nostr-sdk 0.43 upgrade
@@ -151,7 +152,6 @@ See [Diátaxis documentation](https://diataxis.fr/) for more guidance.
 
 ### Planned
 - 🔜 GRASP-02 (Proactive Sync)
-- 🔜 GRASP-05 (Archive)
 
 ---
 

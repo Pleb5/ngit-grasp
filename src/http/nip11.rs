@@ -109,7 +109,7 @@ impl RelayInformationDocument {
         } else if archive_enabled && repository_whitelist_enabled {
             // Both archive (non-read-only) AND repository whitelist enabled
             Some(
-                "Accepts whitelisted repositories (with or without service listing) and whitelisted repositories that list this service"
+                "Hosts whitelisted repositories that list this service and mirrors selected repositories that do not list it"
                     .to_string(),
             )
         } else if repository_whitelist_enabled {
@@ -380,7 +380,7 @@ mod tests {
         assert!(doc.curation.is_some());
         let curation = doc.curation.unwrap();
         assert!(curation.contains("whitelisted repositories"));
-        assert!(curation.contains("with or without service listing"));
+        assert!(curation.contains("mirrors selected repositories that do not list it"));
     }
 
     #[test]

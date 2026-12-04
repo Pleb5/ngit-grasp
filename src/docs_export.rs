@@ -645,9 +645,10 @@ fn constraint_specs() -> Vec<ConstraintSpec> {
         constraint("bind-address-format", "format", "The bind address must be a valid IP address and port.", &["NGIT_BIND_ADDRESS"], ConstraintDetails::Format),
         constraint("startup-integrity-identifiers-valid", "format", "Every startup integrity identifier must be a valid repository identifier.", &["NGIT_STARTUP_INTEGRITY_IDENTIFIERS"], ConstraintDetails::Format),
         constraint("startup-integrity-identifiers-unique", "collection", "Startup integrity identifiers must not contain duplicates.", &["NGIT_STARTUP_INTEGRITY_IDENTIFIERS"], ConstraintDetails::UniqueItems),
-        constraint("archive-services-with-archive-all", "relationship", "Archive GRASP services and archive-all mode are mutually exclusive.", &["NGIT_ARCHIVE_GRASP_SERVICES", "NGIT_ARCHIVE_ALL"], ConstraintDetails::MutuallyExclusive),
-        constraint("archive-services-with-whitelist", "relationship", "Archive GRASP services and the archive whitelist are mutually exclusive.", &["NGIT_ARCHIVE_GRASP_SERVICES", "NGIT_ARCHIVE_WHITELIST"], ConstraintDetails::MutuallyExclusive),
-        constraint("archive-read-only-requires-archive", "relationship", "Explicit read-only archive mode requires archive-all, an archive whitelist, or archive GRASP services.", &["NGIT_ARCHIVE_READ_ONLY", "NGIT_ARCHIVE_ALL", "NGIT_ARCHIVE_WHITELIST", "NGIT_ARCHIVE_GRASP_SERVICES"], ConstraintDetails::RequiresAny),
+        constraint("mirror-selection-requires-mode", "relationship", "An active selection using mirror names requires an explicit mode: off, only, or alongside. Legacy archive-only selections default to only.", &["NGIT_MIRROR_ALL", "NGIT_MIRROR_WHITELIST", "NGIT_MIRROR_GRASP_SERVICES", "NGIT_MIRROR_MODE"], ConstraintDetails::Custom),
+        constraint("archive-services-with-archive-all", "relationship", "Mirror GRASP services and mirror-all mode are mutually exclusive.", &["NGIT_MIRROR_GRASP_SERVICES", "NGIT_MIRROR_ALL"], ConstraintDetails::MutuallyExclusive),
+        constraint("archive-services-with-whitelist", "relationship", "Mirror GRASP services and the mirror whitelist are mutually exclusive.", &["NGIT_MIRROR_GRASP_SERVICES", "NGIT_MIRROR_WHITELIST"], ConstraintDetails::MutuallyExclusive),
+        constraint("archive-read-only-requires-archive", "relationship", "Explicit mirror-only mode requires mirror-all, a mirror whitelist, or mirror GRASP services.", &["NGIT_MIRROR_MODE", "NGIT_MIRROR_ALL", "NGIT_MIRROR_WHITELIST", "NGIT_MIRROR_GRASP_SERVICES"], ConstraintDetails::RequiresAny),
         constraint("private-mode-requires-members", "relationship", "Private mode requires at least one configured member.", &["NGIT_PRIVATE_MODE", "NGIT_PRIVATE_MEMBERS"], ConstraintDetails::Requires),
         constraint("private-members-require-mode", "relationship", "Configured private members require private mode.", &["NGIT_PRIVATE_MEMBERS", "NGIT_PRIVATE_MODE"], ConstraintDetails::Requires),
         constraint("private-mode-with-grasp06", "relationship", "Private mode and the unauthenticated GRASP-06 contributor endpoint are mutually exclusive.", &["NGIT_PRIVATE_MODE", "NGIT_GRASP06_ENABLE"], ConstraintDetails::MutuallyExclusive),
@@ -661,7 +662,7 @@ fn constraint_specs() -> Vec<ConstraintSpec> {
         constraint("used-deletion-retention-sum", "arithmetic", "Used served and additional gating durations must not overflow when combined.", &["NGIT_DELETION_REQUEST_RETENTION_USED_SERVED_AFTER_LAST_USED_SECS", "NGIT_DELETION_REQUEST_RETENTION_USED_UNSERVED_GATING_ADDITIONAL_SECS"], ConstraintDetails::CheckedSum),
         constraint("relay-limits-positive", "range", "Relay subscription, event-size, and filter limits must each be greater than zero.", &["NGIT_RELAY_MAX_SUBSCRIPTIONS", "NGIT_RELAY_MAX_EVENT_SIZE_BYTES", "NGIT_RELAY_FILTER_LIMIT"], ConstraintDetails::GreaterThan { value: 0 }),
         constraint("relay-event-size-websocket-limit", "range", "The relay event-size limit must not exceed the 5 MiB WebSocket message limit.", &["NGIT_RELAY_MAX_EVENT_SIZE_BYTES"], ConstraintDetails::LessThanOrEqual { value: 5 * 1024 * 1024, unit: "bytes" }),
-        constraint("repository-whitelist-with-read-only-archive", "relationship", "A repository whitelist cannot be used when effective archive read-only mode is true; read-only defaults to true whenever any archive mode is enabled.", &["NGIT_REPOSITORY_WHITELIST", "NGIT_ARCHIVE_READ_ONLY", "NGIT_ARCHIVE_ALL", "NGIT_ARCHIVE_WHITELIST", "NGIT_ARCHIVE_GRASP_SERVICES"], ConstraintDetails::Custom),
+        constraint("repository-whitelist-with-read-only-archive", "relationship", "A hosting whitelist can be used with off or alongside mode. Dedicated mirrors cannot use a hosting whitelist.", &["NGIT_REPOSITORY_WHITELIST", "NGIT_MIRROR_MODE", "NGIT_MIRROR_ALL", "NGIT_MIRROR_WHITELIST", "NGIT_MIRROR_GRASP_SERVICES"], ConstraintDetails::Custom),
     ]
 }
 
@@ -878,6 +879,7 @@ mod tests {
             "ngit-grasp.configuration.constraint.bind-address-format",
             "ngit-grasp.configuration.constraint.startup-integrity-identifiers-valid",
             "ngit-grasp.configuration.constraint.startup-integrity-identifiers-unique",
+            "ngit-grasp.configuration.constraint.mirror-selection-requires-mode",
             "ngit-grasp.configuration.constraint.archive-services-with-archive-all",
             "ngit-grasp.configuration.constraint.archive-services-with-whitelist",
             "ngit-grasp.configuration.constraint.archive-read-only-requires-archive",
@@ -910,10 +912,10 @@ mod tests {
         assert_eq!(
             archive_requires["options"],
             serde_json::json!([
-                "ngit-grasp.configuration.environment.NGIT_ARCHIVE_READ_ONLY",
-                "ngit-grasp.configuration.environment.NGIT_ARCHIVE_ALL",
-                "ngit-grasp.configuration.environment.NGIT_ARCHIVE_WHITELIST",
-                "ngit-grasp.configuration.environment.NGIT_ARCHIVE_GRASP_SERVICES"
+                "ngit-grasp.configuration.environment.NGIT_MIRROR_MODE",
+                "ngit-grasp.configuration.environment.NGIT_MIRROR_ALL",
+                "ngit-grasp.configuration.environment.NGIT_MIRROR_WHITELIST",
+                "ngit-grasp.configuration.environment.NGIT_MIRROR_GRASP_SERVICES"
             ])
         );
         for constraint in export["configuration"]["constraints"].as_array().unwrap() {

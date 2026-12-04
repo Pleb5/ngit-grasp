@@ -80,7 +80,7 @@ and upgrade requirements for every supported hosting environment.
 **Contents:**
 - GRASP-01 requirements
 - GRASP-02 (Proactive Sync)
-- GRASP-05 (Archive)
+- GRASP-05 (Repository Mirroring)
 - Event formats
 - Validation rules
 

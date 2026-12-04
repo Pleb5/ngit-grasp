@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Renamed GRASP-05 Archive to Repository Mirroring.** The docs, CLI flags,
+  environment variables, and NixOS options now use mirror terminology. The former
+  archive settings remain available as deprecated aliases. See the
+  [migration table](docs/reference/configuration.md#grasp-05-mirror-configuration).
 - Stable relay releases update the generated ngit-docs reference and operator guides after binary publication.
 
 ### Fixed
