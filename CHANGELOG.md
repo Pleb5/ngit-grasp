@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Nix packages and Linux release archives use OpenSSL 3.5.10. NixOS module
+  deployments obtain OpenSSL from the host's Nixpkgs pin.
+
 ### Changed
 
 - **Renamed GRASP-05 Archive to Repository Mirroring.** The docs, CLI flags,

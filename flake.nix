@@ -44,6 +44,14 @@
         overlays = [ (import rust-overlay) ];
         packageSet = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
         pkgs = import packageSet { inherit system overlays; };
+        # Unstable still has OpenSSL 3.5.9. Borrow the fixed source from
+        # 26.05, preserving the target's trust-store patches and build flags.
+        packageOpenSSL = target:
+          if target.openssl.version == "3.5.9" then let
+            fixed = target.callPackages (nixpkgs-intel-darwin + "/pkgs/development/libraries/openssl") { };
+          in target.openssl.overrideAttrs (_: { inherit (fixed.openssl_3_5) version src; })
+          else target.openssl;
+        openssl = packageOpenSSL pkgs;
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" ];
@@ -72,7 +80,7 @@
 
           cargoBuildFlags = [ "-p" pname ];
           nativeBuildInputs = with pkgs; [ pkg-config ];
-          buildInputs = with pkgs.pkgsStatic; [ openssl ];
+          buildInputs = [ (packageOpenSSL pkgs.pkgsStatic) ];
 
           doCheck = false;
         };
@@ -88,7 +96,8 @@
         '';
         muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget;
         ci = import ./.ngit/nix/workflows {
-          inherit pkgs referenceBlossomServer;
+          inherit referenceBlossomServer;
+          pkgs = pkgs // { inherit openssl; };
           blossomServer = dittoBlossomServer;
           rustToolchain = pkgs.rust-bin.stable.latest.default;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
@@ -104,7 +113,7 @@
         ciCommands = ci.commands;
         devShells.default = pkgs.mkShell {
           # Single dev shell for the whole workspace (ngit-grasp + grasp-audit).
-          buildInputs = with pkgs; [ rustToolchain pkg-config openssl git gitlint ];
+          buildInputs = [ rustToolchain pkgs.pkg-config openssl pkgs.git pkgs.gitlint ];
 
           REFERENCE_BLOSSOM_BIN = if referenceBlossomServer != null then "${referenceBlossomServer}/bin/blossom-server" else "";
           DITTO_BLOSSOM_BIN = if dittoBlossomServer != null then "${dittoBlossomServer}/bin/ditto-blossom" else "";
@@ -145,7 +154,7 @@
 
             nativeBuildInputs = with pkgs; [ pkg-config git ];
 
-            buildInputs = with pkgs; [ openssl ];
+            buildInputs = [ openssl ];
 
             # Run lib tests only; integration tests spawn a live relay and require
             # network access not available in the Nix sandbox.
@@ -165,7 +174,7 @@
 
             nativeBuildInputs = with pkgs; [ pkg-config git ];
 
-            buildInputs = with pkgs; [ openssl ];
+            buildInputs = [ openssl ];
 
             # Audit tests require a running Nostr relay; skip in the sandbox.
             doCheck = false;
@@ -179,6 +188,7 @@
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           grasp-audit-arm64-release-archive = let
             arm = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+            armOpenSSL = packageOpenSSL arm;
             target = arm.stdenv.hostPlatform.rust.cargoShortTarget;
             rust = pkgs.rust-bin.stable.latest.default.override { targets = [ target ]; };
             # Cargo build scripts and proc macros run on the x86_64 builder.
@@ -201,8 +211,8 @@
                 CC_aarch64_unknown_linux_musl = "${arm.stdenv.cc}/bin/${target}-cc";
                 AR_aarch64_unknown_linux_musl = "${arm.stdenv.cc.bintools}/bin/${target}-ar";
                 AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_STATIC = "1";
-                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_LIB_DIR = "${pkgs.lib.getLib arm.openssl}/lib";
-                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_INCLUDE_DIR = "${arm.openssl.dev}/include";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_LIB_DIR = "${pkgs.lib.getLib armOpenSSL}/lib";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_INCLUDE_DIR = "${armOpenSSL.dev}/include";
               };
               doCheck = false;
               dontStrip = true; # native strip cannot process ARM objects
