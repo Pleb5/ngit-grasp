@@ -146,11 +146,7 @@ async fn audit_release_cli_on_local_service() {
     let binary = std::env::var_os("GRASP_AUDIT_TEST_BINARY")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("../grasp-audit")
+            std::path::Path::new(env!("CARGO_BIN_EXE_ngit-grasp")).with_file_name("grasp-audit")
         });
     for args in [
         &["probe", "--create-repo"][..],
