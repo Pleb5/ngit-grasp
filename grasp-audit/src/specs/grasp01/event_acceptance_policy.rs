@@ -368,7 +368,10 @@ impl EventAcceptancePolicyTests {
                     vec![format!(
                         "{}/{}/{}.git",
                         http_url.trim_end_matches('/'),
-                        client.public_key().to_bech32().map_err(|e| e.to_string())?,
+                        client
+                            .public_key()
+                            .to_bech32()
+                            .unwrap_or_else(|never| match never {}),
                         repo_id
                     )],
                 )) // Correct clone

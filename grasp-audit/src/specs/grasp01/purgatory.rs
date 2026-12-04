@@ -693,7 +693,7 @@ impl PurgatoryTests {
             let npub = client
                 .public_key()
                 .to_bech32()
-                .map_err(|e| e.to_string())?;
+                .unwrap_or_else(|never| match never {});
 
             // Stage 2: clone the repo and create a unique commit (not pushed yet)
             let clone_path = clone_repo(&relay_domain, &npub, &repo_id)
@@ -837,7 +837,7 @@ impl PurgatoryTests {
             let npub = client
                 .public_key()
                 .to_bech32()
-                .map_err(|e| e.to_string())?;
+                .unwrap_or_else(|never| match never {});
 
             let replacement_announcement = client
                 .event_builder(Kind::GitRepoAnnouncement, "")
@@ -873,7 +873,7 @@ impl PurgatoryTests {
             let new_maintainer_npub = new_maintainer_keys
                 .public_key()
                 .to_bech32()
-                .map_err(|e| e.to_string())?;
+                .unwrap_or_else(|never| match never {});
             let reciprocal_announcement = client
                 .event_builder(Kind::GitRepoAnnouncement, "")
                 .tag(Tag::identifier(&repo_id))

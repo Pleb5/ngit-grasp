@@ -228,7 +228,10 @@ async fn setup_pr_test_repo(
         .ok_or("No repo identifier in announcement")?
         .to_string();
 
-    let owner_npub = repo_event.pubkey.to_bech32().map_err(|e| e.to_string())?;
+    let owner_npub = repo_event
+        .pubkey
+        .to_bech32()
+        .unwrap_or_else(|never| match never {});
     let pr_event_id = pr_event.id.to_hex();
 
     // Clone the repository
