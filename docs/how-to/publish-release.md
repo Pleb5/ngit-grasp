@@ -69,6 +69,15 @@ publication. Branch or pull-request contexts cannot publish.
    commit, then check the release and crate publication workflows separately.
    Do not report publication complete just because Git accepted the refs.
 
+On a release-prep branch, build the relay archive in CI at the version commit
+before promoting it. The prep job retains the static Linux archive. Rust CI
+and container deployment report their results separately.
+
+```sh
+ngit ci trigger "$coordinator" HEAD --workflow .ngit/nix/workflows/release_prep.yaml \
+  --ref "refs/heads/$(git branch --show-current)" --json
+```
+
 For a new stable release, with a clean tree on `master` at the reviewed release
 commit, replace `vX.Y.Z` with the version being released:
 
