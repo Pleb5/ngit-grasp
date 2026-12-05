@@ -98,10 +98,7 @@ impl ClassRule {
                 return false;
             }
         }
-        if self.hosted_only && !input.any_hosted_repository {
-            return false;
-        }
-        true
+        !self.hosted_only || input.any_hosted_repository
     }
 }
 

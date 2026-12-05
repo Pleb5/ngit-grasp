@@ -239,7 +239,10 @@ impl GitFilterTests {
             .tags
             .identifier()
             .ok_or("Fixture announcement missing identifier")?;
-        let owner = announcement.pubkey.to_bech32().map_err(|e| e.to_string())?;
+        let owner = announcement
+            .pubkey
+            .to_bech32()
+            .unwrap_or_else(|never| match never {});
         Ok(format!(
             "{}/{owner}/{identifier}.git",
             crate::client::http_base(service)

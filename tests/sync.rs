@@ -49,5 +49,6 @@ mod sync {
     pub mod repository_fixture;
     pub mod req_concurrency;
     pub mod stale_connect_result;
+    mod startup_fixture;
     pub mod tag_variations;
 }

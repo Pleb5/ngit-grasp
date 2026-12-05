@@ -846,15 +846,6 @@ impl TestRelay {
             (Some(dir), path)
         };
 
-        // Use the built binary directly (faster than cargo run)
-        let binary_path = std::env::current_exe()
-            .expect("Failed to get current exe")
-            .parent()
-            .expect("Failed to get parent dir")
-            .parent()
-            .expect("Failed to get grandparent dir")
-            .join("ngit-grasp");
-
         // Give the relay a stable signing identity for NIP-11 and NIP-42,
         // reusing the caller-provided identity across restarts.
         let test_keys = options
@@ -869,7 +860,7 @@ impl TestRelay {
         // Build the Command *before* releasing the reservation so that
         // none of the env-setting allocations happen while the listener
         // is held. We release immediately before `spawn`.
-        let mut cmd = Command::new(&binary_path);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ngit-grasp"));
         if let Some(backend) = &options.blossom_proxy_url {
             cmd.env("NGIT_BLOSSOM_PROXY_URL", backend)
                 .env("NGIT_BLOSSOM_PUBLIC_URL", format!("http://{bind_address}/"));

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Nix packages and Linux release archives use OpenSSL 3.5.10. NixOS module
+  deployments obtain OpenSSL from the host's Nixpkgs pin.
+
 ### Changed
 
 - **Renamed GRASP-05 Archive to Repository Mirroring.** The docs, CLI flags,
@@ -14,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   archive settings remain available as deprecated aliases. See the
   [migration table](docs/reference/configuration.md#grasp-05-mirror-configuration).
 - Stable relay releases update the generated ngit-docs reference and operator guides after binary publication.
+- Refresh the workspace dependencies, including Nostr, Tokio, Hyper and rustls.
 
 ### Fixed
 

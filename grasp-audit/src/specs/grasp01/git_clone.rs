@@ -183,7 +183,10 @@ impl GitCloneTests {
                 .tags
                 .identifier()
                 .ok_or("Fixture announcement missing identifier")?;
-            let owner = repo.pubkey.to_bech32().map_err(|e| e.to_string())?;
+            let owner = repo
+                .pubkey
+                .to_bech32()
+                .unwrap_or_else(|never| match never {});
             let url = format!(
                 "{}/{owner}/{repo_id}.git/info/refs?service=git-upload-pack",
                 crate::client::http_base(relay_domain)

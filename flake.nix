@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 26.05 is the last Nixpkgs release that supports Intel macOS.
+    nixpkgs-intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -17,13 +19,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     release-ngit = {
-      url = "git+https://relay.ngit.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit.git?rev=31e48be58ee3fa2e3c56b1df68b6358c385d5e91&allRefs=1";
+      url = "git+https://relay.ngit.dev/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit.git?rev=2a19ffadb6320cea4f34c6a240c551219642fcb7&allRefs=1";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.nixpkgs-intel-darwin.follows = "nixpkgs-intel-darwin";
       inputs.rust-overlay.follows = "rust-overlay";
+      inputs.crane.follows = "crane";
     };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, release-ngit, crane, ditto-blossom, reference-blossom }:
+  outputs = { self, nixpkgs, nixpkgs-intel-darwin, rust-overlay, release-ngit, crane, ditto-blossom, reference-blossom }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-linux" "x86_64-linux" "aarch64-darwin" "x86_64-darwin"
@@ -38,11 +42,26 @@
       perSystem = forAllSystems (system:
       let
         overlays = [ (import rust-overlay) ];
-        pkgs = import nixpkgs { inherit system overlays; };
+        packageSet = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
+        pkgs = import packageSet { inherit system overlays; };
+        # Unstable still has OpenSSL 3.5.9. Borrow the fixed source from
+        # 26.05, preserving the target's trust-store patches and build flags.
+        packageOpenSSL = target:
+          if target.openssl.version == "3.5.9" then let
+            fixed = target.callPackages (nixpkgs-intel-darwin + "/pkgs/development/libraries/openssl") { };
+          in target.openssl.overrideAttrs (_: { inherit (fixed.openssl_3_5) version src; })
+          else target.openssl;
+        openssl = packageOpenSSL pkgs;
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" ];
         };
+        dittoBlossomServer = if pkgs.stdenv.hostPlatform.isLinux then
+          ditto-blossom.packages.${system}.default.overrideAttrs (old: {
+            # Nixpkgs uses system SQLite for the fixture's rusqlite dependency.
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
+          }) else null;
         referenceBlossomServer = if system == "x86_64-linux" then
           reference-blossom.packages.${system}.default.overrideAttrs (old: {
             # Fixture-only: let the kernel choose a port, with no bind/rebind race.
@@ -61,7 +80,7 @@
 
           cargoBuildFlags = [ "-p" pname ];
           nativeBuildInputs = with pkgs; [ pkg-config ];
-          buildInputs = with pkgs.pkgsStatic; [ openssl ];
+          buildInputs = [ (packageOpenSSL pkgs.pkgsStatic) ];
 
           doCheck = false;
         };
@@ -77,8 +96,9 @@
         '';
         muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.cargoShortTarget;
         ci = import ./.ngit/nix/workflows {
-          inherit pkgs referenceBlossomServer;
-          blossomServer = if pkgs.stdenv.isLinux then ditto-blossom.packages.${system}.default else null;
+          inherit referenceBlossomServer;
+          pkgs = pkgs // { inherit openssl; };
+          blossomServer = dittoBlossomServer;
           rustToolchain = pkgs.rust-bin.stable.latest.default;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
           src = self;
@@ -93,10 +113,10 @@
         ciCommands = ci.commands;
         devShells.default = pkgs.mkShell {
           # Single dev shell for the whole workspace (ngit-grasp + grasp-audit).
-          buildInputs = with pkgs; [ rustToolchain pkg-config openssl git gitlint ];
+          buildInputs = [ rustToolchain pkgs.pkg-config openssl pkgs.git pkgs.gitlint ];
 
           REFERENCE_BLOSSOM_BIN = if referenceBlossomServer != null then "${referenceBlossomServer}/bin/blossom-server" else "";
-          DITTO_BLOSSOM_BIN = if pkgs.stdenv.isLinux then "${ditto-blossom.packages.${system}.default}/bin/ditto-blossom" else "";
+          DITTO_BLOSSOM_BIN = if dittoBlossomServer != null then "${dittoBlossomServer}/bin/ditto-blossom" else "";
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
           shellHook = ''
@@ -134,7 +154,7 @@
 
             nativeBuildInputs = with pkgs; [ pkg-config git ];
 
-            buildInputs = with pkgs; [ openssl ];
+            buildInputs = [ openssl ];
 
             # Run lib tests only; integration tests spawn a live relay and require
             # network access not available in the Nix sandbox.
@@ -154,7 +174,7 @@
 
             nativeBuildInputs = with pkgs; [ pkg-config git ];
 
-            buildInputs = with pkgs; [ openssl ];
+            buildInputs = [ openssl ];
 
             # Audit tests require a running Nostr relay; skip in the sandbox.
             doCheck = false;
@@ -168,6 +188,7 @@
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           grasp-audit-arm64-release-archive = let
             arm = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+            armOpenSSL = packageOpenSSL arm;
             target = arm.stdenv.hostPlatform.rust.cargoShortTarget;
             rust = pkgs.rust-bin.stable.latest.default.override { targets = [ target ]; };
             # Cargo build scripts and proc macros run on the x86_64 builder.
@@ -190,8 +211,8 @@
                 CC_aarch64_unknown_linux_musl = "${arm.stdenv.cc}/bin/${target}-cc";
                 AR_aarch64_unknown_linux_musl = "${arm.stdenv.cc.bintools}/bin/${target}-ar";
                 AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_STATIC = "1";
-                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_LIB_DIR = "${pkgs.lib.getLib arm.openssl}/lib";
-                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_INCLUDE_DIR = "${arm.openssl.dev}/include";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_LIB_DIR = "${pkgs.lib.getLib armOpenSSL}/lib";
+                AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_INCLUDE_DIR = "${armOpenSSL.dev}/include";
               };
               doCheck = false;
               dontStrip = true; # native strip cannot process ARM objects
