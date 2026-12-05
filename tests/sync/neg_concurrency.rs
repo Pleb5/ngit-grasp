@@ -15,8 +15,9 @@
 //! limit, rejecting NEG-OPEN frames beyond 4 concurrent rounds. The watched
 //! set is sized so that one historic batch needs more negentropy rounds than
 //! the limit (520 root events → two byte-budgeted chunks × three tag variants
-//! = six filters). Unbounded concurrency draws rejections; the bounded client must
-//! draw none while still overlapping rounds and completing the sync.
+//! = six filters). The target starts from that persisted inventory. It must
+//! fetch source-only replies, complete historic coverage, and stay within the
+//! proxy limit throughout.
 //!
 //! See docs/explanation/sync-scaling-constraints.md for the budget model.
 
@@ -24,12 +25,14 @@ use std::time::Duration;
 
 use nostr_sdk::prelude::*;
 
+use super::startup_fixture::{seed_startup_repository, wait_for_historic_completion};
 use crate::common::neg_limiting_proxy::NegLimitingProxy;
 use crate::common::purgatory_helpers::{
     create_state_event, create_test_repo_with_commit, push_to_relay, CommitVariant,
 };
 use crate::common::sync_helpers::{
-    build_layer2_issue_event, repo_coord, send_to_relay, wait_for_event_on_relay,
+    build_layer2_issue_event, build_layer3_reply_with_e_tag, repo_coord, send_to_relay,
+    wait_for_event_on_relay,
 };
 use crate::common::{port, TestRelay};
 
@@ -47,46 +50,6 @@ const PROXY_NEG_LIMIT: usize = 4;
 /// is required to avoid rejections.
 const ISSUE_COUNT: usize = 520;
 
-/// Wait until the proxy has seen at least `min_total` NEG rounds
-/// (opened + rejected) and the count has been stable for `stable_for`.
-///
-/// Returns the final (opened, rejected) pair, or `None` on deadline.
-async fn wait_for_neg_quiescence(
-    proxy: &NegLimitingProxy,
-    min_total: usize,
-    stable_for: Duration,
-    deadline: Duration,
-) -> Option<(usize, usize)> {
-    let end = tokio::time::Instant::now() + deadline;
-    let mut last_total = 0usize;
-    let mut stable_since = tokio::time::Instant::now();
-    loop {
-        let opened = proxy.opened_count();
-        let rejected = proxy.rejected_count();
-        let total = opened + rejected;
-        if total != last_total {
-            last_total = total;
-            stable_since = tokio::time::Instant::now();
-        } else if total >= min_total && stable_since.elapsed() >= stable_for {
-            return Some((opened, rejected));
-        }
-        if tokio::time::Instant::now() >= end {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-/// Scenario:
-/// 1. Source relay hosts one repository (announcement + state + git data) and
-///    260 historic issues, each a root event of that repository.
-/// 2. A proxy in front of the source enforces the strfry-style limit of 4
-///    concurrent NEG rounds and records peak concurrency and rejections.
-/// 3. The syncing relay bootstraps through the proxy. Syncing the issues
-///    registers 260 root events, whose next historic batch needs six
-///    negentropy rounds — more than the limit.
-/// 4. The syncing relay must complete historic sync without a single
-///    rejection while still running rounds concurrently.
 #[tokio::test]
 async fn startup_historic_sync_stays_within_relay_neg_concurrency_limit() {
     // 1. Pre-allocate the syncing relay port for announcement tags.
@@ -159,51 +122,66 @@ async fn startup_historic_sync_stays_within_relay_neg_concurrency_limit() {
 
     // 4. Seed historic issues; each becomes a tracked root event once synced.
     let coordinate = repo_coord(&keys, "neg-repo");
-    let mut issue_ids = Vec::with_capacity(ISSUE_COUNT);
+    let mut issues = Vec::with_capacity(ISSUE_COUNT);
     for index in 0..ISSUE_COUNT {
         let issue = build_layer2_issue_event(&keys, &coordinate, &format!("Issue {index}"))
             .expect("build issue event");
-        issue_ids.push(issue.id);
         send_to_relay(&source, &issue)
             .await
             .expect("send issue to source");
+        issues.push(issue);
     }
 
-    // 5. Syncing relay bootstraps through the proxy.
-    let syncing = TestRelay::start_on_reservation_with_options(
+    // Reconstruct both root chunks at startup. Incremental discovery can split the
+    // issues into small batches or satisfy them before the proxy sees the work.
+    let (syncing_git_dir, syncing_data_dir) =
+        seed_startup_repository(git_temp_dir.path(), &announcement, &state_event, &issues).await;
+    issues.sort_unstable_by_key(|issue| issue.id);
+    let mut reply_ids = Vec::new();
+    for index in [0, ISSUE_COUNT / 2, ISSUE_COUNT - 1] {
+        let reply = build_layer3_reply_with_e_tag(
+            &keys,
+            &issues[index].id,
+            &format!("Startup descendant {index}"),
+        )
+        .expect("build source-only reply");
+        send_to_relay(&source, &reply)
+            .await
+            .expect("seed source-only reply");
+        reply_ids.push(reply.id);
+    }
+
+    let syncing = TestRelay::start_on_reservation_persistent_sync(
         syncing_reservation,
         Some(proxy.url().to_string()),
         false,
+        syncing_git_dir.path().to_path_buf(),
+        syncing_data_dir.path().to_path_buf(),
     )
     .await;
-
-    // 6. The issues must arrive via the bounded historic sync (sampled ends
-    //    of the range cover both byte-budgeted chunks).
-    for issue_id in [
-        issue_ids[0],
-        issue_ids[ISSUE_COUNT / 2],
-        issue_ids[ISSUE_COUNT - 1],
-    ] {
+    for id in reply_ids {
         assert!(
-            wait_for_event_on_relay(
-                syncing.url(),
-                Filter::new().id(issue_id),
-                Duration::from_secs(90),
-            )
-            .await,
-            "issue should reach the syncing relay through bounded historic sync"
+            wait_for_event_on_relay(syncing.url(), Filter::new().id(id), Duration::from_secs(90))
+                .await,
+            "source-only descendant must arrive through startup historic sync"
         );
     }
+    let (opened, rejected) = wait_for_historic_completion(
+        &syncing,
+        proxy.url(),
+        || (proxy.opened_count(), proxy.rejected_count()),
+        8,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap_or_else(|| {
+        panic!(
+            "startup historic coverage incomplete: {} NEG rounds opened, {} rejected",
+            proxy.opened_count(),
+            proxy.rejected_count()
+        )
+    });
 
-    // 7. Wait for negentropy activity to include the root-event batch and
-    //    settle. Layer-1 plus the repository batch plus the six root-event
-    //    rounds put the floor at eight.
-    let (opened, rejected) =
-        wait_for_neg_quiescence(&proxy, 8, Duration::from_secs(3), Duration::from_secs(60))
-            .await
-            .expect("negentropy rounds should reach the root-event batch and settle");
-
-    // 8. The regression assertions.
     assert_eq!(
         rejected,
         0,

@@ -30,7 +30,7 @@
 
 use std::time::Duration;
 
-use nostr_lmdb::NostrLmdb;
+use super::startup_fixture::{seed_startup_repository, wait_for_historic_completion};
 use nostr_sdk::prelude::*;
 
 use crate::common::purgatory_helpers::{
@@ -38,8 +38,7 @@ use crate::common::purgatory_helpers::{
 };
 use crate::common::req_limiting_proxy::ReqLimitingProxy;
 use crate::common::sync_helpers::{
-    build_layer3_reply_with_e_tag, fetch_metrics, repo_coord, send_to_relay,
-    wait_for_event_on_relay, TestClient,
+    build_layer3_reply_with_e_tag, repo_coord, send_to_relay, wait_for_event_on_relay, TestClient,
 };
 use crate::common::{port, TestRelay};
 
@@ -57,37 +56,6 @@ const PROXY_REQ_LIMIT: usize = 5;
 /// single historic batch, more concurrent REQ subscriptions than the bound,
 /// so bounded scheduling is required to avoid rejections.
 const ISSUE_COUNT: usize = 2500;
-
-/// Wait for confirmed historic coverage, not total network silence. The
-/// responsive actor continues NIP-65 discovery while history is complete.
-async fn wait_for_historic_completion(
-    syncing: &TestRelay,
-    proxy: &ReqLimitingProxy,
-    min_total: usize,
-    deadline: Duration,
-) -> Option<(usize, usize)> {
-    let status_prefix = format!("ngit_sync_relay_connected{{relay=\"{}\"}} ", proxy.url());
-    tokio::time::timeout(deadline, async {
-        loop {
-            let opened = proxy.opened_count();
-            let rejected = proxy.rejected_count();
-            let confirmed = fetch_metrics(syncing.url())
-                .await
-                .ok()
-                .is_some_and(|metrics| {
-                    metrics
-                        .lines()
-                        .any(|line| line.strip_prefix(&status_prefix) == Some("3"))
-                });
-            if confirmed && opened + rejected >= min_total {
-                return (opened, rejected);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .ok()
-}
 
 /// Scenario:
 /// 1. Source relay hosts one repository (announcement + state + git data)
@@ -229,48 +197,8 @@ async fn startup_historic_sync_stays_within_relay_req_concurrency_limit() {
     // persistent database. Incremental discovery of 2500 roots exercises a
     // different path and spends its time rebuilding live/mailbox inventories;
     // requiring that bootstrap here made setup depend on CPU throughput.
-    let syncing_git_dir = tempfile::tempdir().expect("create syncing git dir");
-    let syncing_data_dir = tempfile::tempdir().expect("create syncing relay data dir");
-    let repository_path = syncing_git_dir.path().join(&npub).join("req-repo.git");
-    std::fs::create_dir_all(repository_path.parent().unwrap()).expect("create repository owner");
-    let clone = grasp_audit::git_command()
-        .arg("clone")
-        .arg("--bare")
-        .arg(git_temp_dir.path())
-        .arg(&repository_path)
-        .output()
-        .expect("clone persisted repository");
-    assert!(
-        clone.status.success(),
-        "{}",
-        String::from_utf8_lossy(&clone.stderr)
-    );
-    {
-        let database = NostrLmdb::builder(syncing_data_dir.path())
-            .process_nip09(false)
-            .process_nip62(false)
-            .build()
-            .await
-            .expect("open fixture database");
-        for event in [&announcement, &state_event]
-            .into_iter()
-            .chain(issues.iter())
-        {
-            database
-                .save_event(event)
-                .await
-                .expect("seed persisted event");
-        }
-        let persisted = database
-            .query(Filter::new().ids(issue_ids.clone()))
-            .await
-            .expect("query persisted roots");
-        assert_eq!(
-            persisted.len(),
-            ISSUE_COUNT,
-            "every root must be persisted before startup"
-        );
-    }
+    let (syncing_git_dir, syncing_data_dir) =
+        seed_startup_repository(git_temp_dir.path(), &announcement, &state_event, &issues).await;
 
     // Replies exist only at the source. Their parents span the sorted root
     // inventory, so successful startup must hydrate descendants from its
@@ -311,10 +239,15 @@ async fn startup_historic_sync_stays_within_relay_req_concurrency_limit() {
             "source-only descendant must arrive through startup historic sync"
         );
     }
-    let (opened, rejected) =
-        wait_for_historic_completion(&syncing, &proxy, 7, Duration::from_secs(120))
-            .await
-            .expect("startup historic coverage should be confirmed");
+    let (opened, rejected) = wait_for_historic_completion(
+        &syncing,
+        proxy.url(),
+        || (proxy.opened_count(), proxy.rejected_count()),
+        7,
+        Duration::from_secs(120),
+    )
+    .await
+    .expect("startup historic coverage should be confirmed");
 
     // The regression assertions apply to the populated-index startup.
     assert_eq!(
